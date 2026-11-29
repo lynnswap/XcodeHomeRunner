@@ -180,7 +180,7 @@ struct LocalRunnerMac: RunnerMac {
     }
 
     func configureJobRunner(_ runner: String, repositoryID: Int, labels: [String]) throws {
-        try directory(named: runner).configureJobRunner(repositoryID: repositoryID, labels: labels)
+        try directory(named: runner).configureJobRunner(repositoryID: repositoryID, labels: labels, workloadLabel: RunnerWorkload(labels: labels).rawValue)
     }
 
     func retainRegistration(_ runner: String) throws { try directory(named: runner).clearUnregistering() }

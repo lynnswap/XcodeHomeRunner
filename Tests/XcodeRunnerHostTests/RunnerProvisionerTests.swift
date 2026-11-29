@@ -522,7 +522,7 @@ struct RunnerProvisionerTests {
         try await client.addRunner(repository: secondRepository, identifier: 11, name: "starting")
         let installation = HostInstallation(homeDirectory: root)
         let directory = RunnerDirectory(url: installation.runnersRoot.appending(path: "starting"))
-        let name = try directory.configureJobRunner(repositoryID: secondRepository.id, labels: []).name
+        let name = try directory.configureJobRunner(repositoryID: secondRepository.id, labels: [], workloadLabel: nil).name
         try reservations.begin(directory, installation: installation)
         let statuses = try await provisioner.reconcile(repositories: [], unlinked: [secondRepository], capacity: 1, token: "access-token")
         #expect(statuses.first?.busyCount == 1)
@@ -542,7 +542,7 @@ struct RunnerProvisionerTests {
         try await client.addRunner(repository: GitHubRepository(id: 3, fullName: "example/Manual"), identifier: 21, name: "manual")
         let runners = HostInstallation(homeDirectory: root).runnersRoot
 
-        let jobName = try RunnerDirectory(url: runners.appending(path: "idle")).configureJobRunner(repositoryID: secondRepository.id, labels: []).name
+        let jobName = try RunnerDirectory(url: runners.appending(path: "idle")).configureJobRunner(repositoryID: secondRepository.id, labels: [], workloadLabel: nil).name
         let statuses = try await provisioner.reconcile(
             repositories: [firstRepository], unlinked: [secondRepository], capacity: 1, token: "access-token"
         )
