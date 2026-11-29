@@ -254,14 +254,24 @@ final class RemoteOperations {
             throw RemoteOperationFailure("The workflow helper is missing.")
         }
         let encoded = try JSONEncoder().encode(workflow)
-        let plan = try await Subprocess.run(.path("/usr/bin/python3"),
-            arguments: .init([script.path, "plan", workflowEngine.path] + labels),
-            environment: environment, input: .string(String(decoding: encoded, as: UTF8.self)),
-            output: .string(limit: 1 << 20), error: .string(limit: 4096))
-        guard plan.terminationStatus.isSuccess else {
-            throw HostAvailability.unavailable((plan.standardOutput + plan.standardError).trimmingCharacters(in: .whitespacesAndNewlines))
+        let minimum = workflow.workloadLabel.flatMap(RunnerWorkload.init(rawValue:)) ?? .simulator
+        let groups = RunnerWorkload.allCases
+        for kind in groups.reversed() {
+            guard let index = groups.firstIndex(of: kind), groups[index...].contains(minimum) else { continue }
+            let allowed = labels.filter { label in
+                if label.lowercased() == "xcode-runnerkit" { return kind == .simulator }
+                guard let role = RunnerWorkload(rawValue: label.lowercased()) else { return true }
+                return groups[index...].contains(role)
+            }
+            let plan = try await Subprocess.run(.path("/usr/bin/python3"),
+                arguments: .init([script.path, "plan", workflowEngine.path] + allowed),
+                environment: environment, input: .string(String(decoding: encoded, as: UTF8.self)),
+                output: .string(limit: 1 << 20), error: .string(limit: 4096))
+            if plan.terminationStatus.isSuccess { return (allowed, kind) }
+            let message = (plan.standardOutput + plan.standardError).trimmingCharacters(in: .whitespacesAndNewlines)
+            if kind == .simulator || !message.contains("no native runner for label") { throw HostAvailability.unavailable(message) }
         }
-        return (labels, workflow.workloadLabel.flatMap(RunnerWorkload.init(rawValue:)) ?? .simulator)
+        throw HostAvailability.unavailable("No eligible workflow runner.")
     }
 
     /// Runs the command in the checkout and sends its output, its exit status, and its log and result bundles.
@@ -521,7 +531,7 @@ extension RemoteOperation {
         let options = arguments.prefix { $0 != "--" }
         if options.contains(where: { $0.hasPrefix("--simulator-runtime=") }) { return .simulator }
         let destination = options.last { $0.hasPrefix("--destination=") }.map { String($0.dropFirst("--destination=".count)) }
-        return RunnerWorkload(destination: destination ?? "platform=macOS")
+        return RunnerWorkload(destination: destination ?? "platform=macOS", additionalArguments: Array(arguments.dropFirst(options.count + 1)))
     }
 
     /// The dashboard joins each option to its value, except for empty values, which ArgumentParser reads separately.

@@ -633,9 +633,17 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
         let removed = try scan.directories.filter { try $0.isRemoved() }
         let requested = try scan.directories.filter { try $0.isHosted() && $0.hasRegistration() && !removed.contains($0) }
         var registrations: [URL: RunnerDirectory.JobRegistration] = [:]
+        var disabled: Set<URL> = []
         var problems: [URL: String] = [:]
+        let limits = try settings.pool.configuration()
         for runner in requested {
-            do { registrations[runner.url] = try runner.jobRegistration() }
+            do {
+                if let registration = try runner.jobRegistration() {
+                    let kind = registration.workloadLabel.flatMap(RunnerWorkload.init(rawValue:)) ?? .simulator
+                    if limits?.limit(for: kind) == 0 { disabled.insert(runner.url) }
+                    else { registrations[runner.url] = registration }
+                }
+            }
             catch { problems[runner.url] = error.localizedDescription }
         }
         for (directory, runner) in runners where settings.isPaused || registrations[directory] != runner.registration || runner.state == .stopped {
@@ -671,7 +679,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
             } else if let hosted = runners[runner.url] {
                 hosted.state
             } else {
-                individual.contains(runner.url) ? .individualService : (isPaused ? .paused : .starting)
+                individual.contains(runner.url) ? .individualService : (isPaused || disabled.contains(runner.url) ? .paused : .starting)
             }
             var problem = problems[runner.url] ?? runners[runner.url]?.problem
             if state == .starting, registrations[runner.url] == nil, settings.management.manager != nil {

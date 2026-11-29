@@ -154,7 +154,13 @@ struct Checkout: Equatable, Sendable {
                 unless job.key?("uses")
                   labels = job["runs-on"]
                   labels = labels["labels"] if labels.is_a?(Hash)
-                  runs_on << Array(labels).map(&:to_s)
+                  labels = Array(labels).map(&:to_s)
+                  # act defers jobs whose routing depends on unavailable step outputs. Reserve enough capacity
+                  # for those jobs, and keep ordinary unlabelled workflows on the legacy Simulator queue.
+                  routing = [job["if"], job.dig("strategy", "matrix"), labels]
+                  deferred = routing.to_s.match?(/\bneeds\b/i)
+                  explicit = labels.any? { |label| label =~ /\$\{\{|^xcode-runnerkit-(simulator|macos|checks)$/i }
+                  runs_on << labels if deferred || !explicit
                 end
                 path = job["uses"].to_s.delete_prefix("./")
                 next unless job["uses"].to_s.start_with?("./.github/workflows/")
@@ -173,9 +179,9 @@ struct Checkout: Equatable, Sendable {
             let labels: [[String]]
         }
         let workflows = try JSONDecoder().decode(Workflows.self, from: Data(references.standardOutput.utf8))
-        // Include conditional jobs, even when their needs outputs do not exist during preflight.
+        // The host planner selects the smallest eligible pool above this minimum.
         let kinds = workflows.labels.map { RunnerWorkload(labels: $0) }
-        let workload = RunnerWorkload.allCases.first(where: kinds.contains) ?? .simulator
+        let workload = RunnerWorkload.allCases.first(where: kinds.contains) ?? .checks
         let localWorkflows = workflows.definitions
         return WorkflowInvocation(
             file: file, event: event, repository: repository,

@@ -310,7 +310,13 @@ actor RunnerProvisioner {
                 jobRunners = remote.filter { jobNames.contains($0.name) }
                 // Existing runners get the Mac's labels and lose those that left its list. Their other labels stay.
                 let roles = local.reduce(into: [String: RunnerWorkload]()) { roles, runner in
-                    roles[runner.name] = runner.job?.workloadLabel.flatMap(RunnerWorkload.init(rawValue:)) ?? .simulator
+                    if let job = runner.job {
+                        roles[runner.name] = job.workloadLabel.flatMap(RunnerWorkload.init(rawValue:)) ?? .simulator
+                    } else if let registered = knownRunners.first(where: runner.matches) {
+                        // A new bootstrap can register before the next inventory refresh writes its job record.
+                        let labels = Self.customLabels(of: registered)
+                        roles[runner.name] = labels.contains("xcode-runnerkit") ? .simulator : RunnerWorkload(labels: labels.sorted())
+                    }
                 }
                 for runner in knownRunners {
                     let current = Self.customLabels(of: runner)

@@ -948,7 +948,7 @@ final class HostSettingsModel: HostSettingsDisplay {
         do {
             let saved = try pool.configuration()
             if saved?.macOSJobs == nil || saved?.checkJobs == nil {
-                try await settingsService.configurePool(maximumConcurrentJobs: saved?.maximumConcurrentJobs ?? HostInstallation.defaultMaximumConcurrentJobs)
+                try await pool.configureHosted(defaultMaximum: HostInstallation.defaultMaximumConcurrentJobs)
             }
         } catch is CancellationError {
         } catch {

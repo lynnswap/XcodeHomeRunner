@@ -11,13 +11,23 @@ package enum RunnerWorkload: String, CaseIterable, Sendable {
         self = labels.compactMap { Self(rawValue: $0.lowercased()) }.first ?? .simulator
     }
 
-    package init(destination: String?) {
-        let platform = destination?.split(separator: ",").compactMap { part -> String? in
+    package init(destination: String, additionalArguments: [String]) {
+        let forwarded = additionalArguments.indices.compactMap { index -> String? in
+            let argument = additionalArguments[index]
+            if argument.hasPrefix("-destination=") { return String(argument.dropFirst("-destination=".count)) }
+            guard argument == "-destination", index + 1 < additionalArguments.count else { return nil }
+            return additionalArguments[index + 1]
+        }
+        self = ([destination] + forwarded).allSatisfy(Self.isMacDestination) ? .macOS : .simulator
+    }
+
+    private static func isMacDestination(_ destination: String) -> Bool {
+        let platform = destination.split(separator: ",").compactMap { part -> String? in
             let field = part.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
             guard field.count == 2, field[0] == "platform" || field[0] == "generic/platform" else { return nil }
             return field[1]
         }.first
-        self = platform == "macOS" ? .macOS : .simulator
+        return platform == "macOS"
     }
 
     package func pool(in base: HostExecutionPool) -> HostExecutionPool {
@@ -189,15 +199,15 @@ public struct HostExecutionPool: Sendable {
 
     @discardableResult
     package func configureHosted(maximumConcurrentJobs: Int? = nil, macOSJobs: Int? = nil, checkJobs: Int? = nil,
-                                 simulatorRetention: SimulatorRetention? = nil) async throws -> Configuration {
+                                 simulatorRetention: SimulatorRetention? = nil, defaultMaximum: Int? = nil) async throws -> Configuration {
         try await configure(maximumConcurrentJobs: maximumConcurrentJobs, simulatorRetention: simulatorRetention,
-                            executableURL: URL(filePath: "/usr/bin/xcrun"), macOSJobs: macOSJobs, checkJobs: checkJobs, hosted: true)
+                            executableURL: URL(filePath: "/usr/bin/xcrun"), macOSJobs: macOSJobs, checkJobs: checkJobs, hosted: true, defaultMaximum: defaultMaximum)
     }
 
     @discardableResult
     func configure(
         maximumConcurrentJobs: Int? = nil, simulatorRetention: SimulatorRetention? = nil, executableURL: URL,
-        macOSJobs: Int? = nil, checkJobs: Int? = nil, hosted: Bool = false
+        macOSJobs: Int? = nil, checkJobs: Int? = nil, hosted: Bool = false, defaultMaximum: Int? = nil
     ) async throws -> Configuration {
         try Task.checkCancellation()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -206,7 +216,7 @@ public struct HostExecutionPool: Sendable {
         do {
             try await Self.lock(coordinator)
             let current = try configuration()
-            guard let capacity = maximumConcurrentJobs ?? current?.maximumConcurrentJobs else {
+            guard let capacity = maximumConcurrentJobs ?? current?.maximumConcurrentJobs ?? defaultMaximum else {
                 throw ConfigurationError.notConfigured(directory: directory)
             }
             saved = Configuration(

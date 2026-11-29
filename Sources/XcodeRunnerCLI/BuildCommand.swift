@@ -153,7 +153,7 @@ struct BuildOptions: ParsableArguments {
         )
         runner.buildServiceExecutableURL = buildServicePath.map(Self.url) ?? host?.buildServiceExecutableURL
         let requestedPool = poolDirectory.map(Self.url)
-        let workload = simulatorRuntime == nil ? RunnerWorkload(destination: destination ?? "platform=macOS") : .simulator
+        let workload = simulatorRuntime == nil ? RunnerWorkload(destination: destination ?? "platform=macOS", additionalArguments: request.arguments) : .simulator
         if let host, let job = ProcessInfo.processInfo.environment["XCODE_RUNNER_GITHUB_JOB"],
            requestedPool == nil || requestedPool?.resolvingSymlinksInPath().standardizedFileURL.pathComponents == host.poolDirectory.resolvingSymlinksInPath().standardizedFileURL.pathComponents,
            let reserved = try HostExecutionPool(directory: host.poolDirectory).workloadForGitHubJob(job) {
