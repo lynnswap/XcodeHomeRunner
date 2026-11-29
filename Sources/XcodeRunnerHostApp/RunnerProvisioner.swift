@@ -309,15 +309,14 @@ actor RunnerProvisioner {
                 let jobNames = Set(local.compactMap { $0.job?.name })
                 jobRunners = remote.filter { jobNames.contains($0.name) }
                 // Existing runners get the Mac's labels and lose those that left its list. Their other labels stay.
-                func workload(of runner: GitHubRunner) -> RunnerWorkload {
-                    let record = local.first(where: { $0.matches(runner) })?.job
-                    return record?.workloadLabel.flatMap(RunnerWorkload.init(rawValue:)) ?? .simulator
+                let roles = local.reduce(into: [String: RunnerWorkload]()) { roles, runner in
+                    roles[runner.name] = runner.job?.workloadLabel.flatMap(RunnerWorkload.init(rawValue:)) ?? .simulator
                 }
                 for runner in knownRunners {
                     let current = Self.customLabels(of: runner)
                     var next = current.subtracting(retiredLabels).union(macLabels)
                     if !extraCapacity.isEmpty {
-                        let kind = workload(of: runner)
+                        let kind = roles[runner.name, default: .simulator]
                         next.subtract(workloadLabels)
                         next.insert(kind.rawValue)
                         if kind != .simulator { next.remove("xcode-runnerkit") }
@@ -349,9 +348,10 @@ actor RunnerProvisioner {
 
                 // Report a change of policy even when every runner is already registered.
                 try await client.requireForkApproval(for: repository, accessToken: token)
+                let counts = Dictionary(grouping: knownRunners) { roles[$0.name, default: .simulator] }.mapValues(\.count)
                 let missing = RunnerWorkload.allCases.lazy.flatMap { kind in
                     let desired = kind == .simulator ? simulatorCapacity : extraCapacity[kind.rawValue, default: 0]
-                    let actual = knownRunners.count { workload(of: $0) == kind }
+                    let actual = counts[kind, default: 0]
                     return repeatElement(kind, count: max(0, desired - actual))
                 }
                 if !missing.isEmpty {
