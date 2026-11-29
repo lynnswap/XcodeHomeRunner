@@ -157,6 +157,7 @@ struct WorkflowInvocation: Codable, Equatable, Sendable {
     let definition: String
     let localWorkflows: [String: String]
     var output: WorkflowOutput = .concise
+    var workloadLabel: String? = nil
 }
 
 enum WorkflowOutput: String, Codable, Sendable {

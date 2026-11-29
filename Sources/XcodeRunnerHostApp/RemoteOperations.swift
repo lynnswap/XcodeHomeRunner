@@ -236,7 +236,7 @@ final class RemoteOperations {
         guard FileManager.default.isExecutableFile(atPath: workflowEngine.path) else {
             throw HostAvailability.unavailable("Install the workflow engine on this Mac with Scripts/install-workflow-engine.sh.")
         }
-        var labels = try installation.runnerLabels() + ["macOS", "macos-latest", "self-hosted"]
+        var labels = try installation.runnerLabels() + RunnerWorkload.allCases.map(\.rawValue) + ["macOS", "macos-latest", "self-hosted", "xcode-runnerkit"]
         #if arch(arm64)
         labels.append("arm64")
         #else
@@ -254,26 +254,14 @@ final class RemoteOperations {
             throw RemoteOperationFailure("The workflow helper is missing.")
         }
         let encoded = try JSONEncoder().encode(workflow)
-        // Use the engine's evaluated labels, including matrix entries and called workflows.
-        // A whole workflow holds one slot, so any Simulator job requires the Simulator queue.
-        var required: Set<RunnerWorkload> = []
-        while true {
-            let plan = try await Subprocess.run(.path("/usr/bin/python3"),
-                arguments: .init([script.path, "plan", workflowEngine.path] + labels),
-                environment: environment, input: .string(String(decoding: encoded, as: UTF8.self)),
-                output: .string(limit: 1 << 20), error: .string(limit: 4096))
-            if plan.terminationStatus.isSuccess {
-                let workload = RunnerWorkload.allCases.first(where: required.contains) ?? .simulator
-                return (labels, workload)
-            }
-            let reason = (plan.standardOutput + plan.standardError).trimmingCharacters(in: .whitespacesAndNewlines)
-            let known = RunnerWorkload.allCases.map(\.rawValue) + ["xcode-runnerkit"]
-            guard let missing = known.first(where: {
-                !labels.contains($0) && reason.lowercased().contains("no native runner for label \"\($0)\"")
-            }) else { throw HostAvailability.unavailable(reason) }
-            labels.append(missing)
-            required.insert(RunnerWorkload(rawValue: missing) ?? .simulator)
+        let plan = try await Subprocess.run(.path("/usr/bin/python3"),
+            arguments: .init([script.path, "plan", workflowEngine.path] + labels),
+            environment: environment, input: .string(String(decoding: encoded, as: UTF8.self)),
+            output: .string(limit: 1 << 20), error: .string(limit: 4096))
+        guard plan.terminationStatus.isSuccess else {
+            throw HostAvailability.unavailable((plan.standardOutput + plan.standardError).trimmingCharacters(in: .whitespacesAndNewlines))
         }
+        return (labels, workflow.workloadLabel.flatMap(RunnerWorkload.init(rawValue:)) ?? .simulator)
     }
 
     /// Runs the command in the checkout and sends its output, its exit status, and its log and result bundles.

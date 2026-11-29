@@ -4,6 +4,7 @@ import Network
 import Subprocess
 import Synchronization
 import XcodeRunnerHostSupport
+import XcodeRunnerKit
 
 /// A Git checkout on this Mac whose files a host builds.
 struct Checkout: Equatable, Sendable {
@@ -141,7 +142,7 @@ struct Checkout: Equatable, Sendable {
                 register(node, node.value)
               end
             end
-            queue, seen, definitions = [entry], {}, {}
+            queue, seen, definitions, runs_on = [entry], {}, {}, []
             until queue.empty?
               file = queue.pop
               next if seen[file]
@@ -150,6 +151,11 @@ struct Checkout: Equatable, Sendable {
               definitions[File.basename(file)] = text unless file == entry
               workflow = WorkflowStrings.new(Psych::ScalarScanner.new(loader), loader).accept(Psych.parse(text))
               (workflow.fetch("jobs", {}) || {}).each_value do |job|
+                unless job.key?("uses")
+                  labels = job["runs-on"]
+                  labels = labels["labels"] if labels.is_a?(Hash)
+                  runs_on << Array(labels).map(&:to_s)
+                end
                 path = job["uses"].to_s.delete_prefix("./")
                 next unless job["uses"].to_s.start_with?("./.github/workflows/")
                 raise "Unavailable local workflow: #{path}" unless allowed.include?(path) &&
@@ -157,15 +163,23 @@ struct Checkout: Equatable, Sendable {
                 queue << path
               end
             end
-            print JSON.generate(definitions)
+            print JSON.generate({definitions: definitions, labels: runs_on})
             """#, root.path, file]),
             input: .string(String(decoding: try JSONEncoder().encode(allowed), as: UTF8.self)),
             output: .string(limit: 1 << 24), error: .string(limit: 4096))
         guard references.terminationStatus.isSuccess else { throw RemoteOperationFailure(references.standardError) }
-        let localWorkflows = try JSONDecoder().decode([String: String].self, from: Data(references.standardOutput.utf8))
+        struct Workflows: Decodable {
+            let definitions: [String: String]
+            let labels: [[String]]
+        }
+        let workflows = try JSONDecoder().decode(Workflows.self, from: Data(references.standardOutput.utf8))
+        // Include conditional jobs, even when their needs outputs do not exist during preflight.
+        let kinds = workflows.labels.map { RunnerWorkload(labels: $0) }
+        let workload = RunnerWorkload.allCases.first(where: kinds.contains) ?? .simulator
+        let localWorkflows = workflows.definitions
         return WorkflowInvocation(
             file: file, event: event, repository: repository,
-            sha: sha, ref: ref, base: base, definition: definition, localWorkflows: localWorkflows
+            sha: sha, ref: ref, base: base, definition: definition, localWorkflows: localWorkflows, workloadLabel: workload.rawValue
         )
     }
 

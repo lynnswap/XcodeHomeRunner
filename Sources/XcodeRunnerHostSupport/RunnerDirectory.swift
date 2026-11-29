@@ -1,4 +1,5 @@
 import Foundation
+import XcodeRunnerKit
 
 /// A runner installation folder under HostInstallation.runnersRoot.
 ///
@@ -48,6 +49,7 @@ package struct RunnerDirectory: Sendable, Hashable {
         package let name: String
         package let repositoryID: Int
         package let labels: [String]
+        package var workloadLabel: String? = nil
     }
 
     package func jobRegistration() throws -> JobRegistration? {
@@ -59,7 +61,7 @@ package struct RunnerDirectory: Sendable, Hashable {
         let existing = try jobRegistration()
         let suffix = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(16)
         let value = JobRegistration(name: existing?.name ?? "\(name.prefix(42))-ci-\(suffix)",
-                                    repositoryID: repositoryID, labels: labels)
+                                    repositoryID: repositoryID, labels: labels, workloadLabel: RunnerWorkload(labels: labels).rawValue)
         if value != existing {
             try JSONEncoder().encode(value).write(to: url.appending(path: ".xcode-home-runner-job.json"), options: .atomic)
         }

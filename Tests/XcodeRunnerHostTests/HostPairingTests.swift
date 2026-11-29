@@ -1426,7 +1426,7 @@ struct HostPairingTests {
         try git("remote", "add", "origin", "git@github.com:owner/project.git", in: root)
         let workflows = root.appending(path: ".github/workflows")
         try FileManager.default.createDirectory(at: workflows, withIntermediateDirectories: true)
-        let shared = "jobs: {test: {runs-on: fast, steps: []}}"
+        let shared = "jobs: {test: {runs-on: [macOS, xcode-runnerkit-checks], steps: []}}"
         try Data(shared.utf8).write(to: workflows.appending(path: "shared.yml"))
         try Data().write(to: workflows.appending(path: "unrelated.yml"))
         let caller = #"""
@@ -1443,6 +1443,7 @@ struct HostPairingTests {
         #expect(workflow.repository == "owner/project")
         #expect(workflow.ref == "refs/heads/feature")
         #expect(workflow.localWorkflows == ["shared.yml": shared])
+        #expect(workflow.workloadLabel == "xcode-runnerkit-checks")
         try Data("shared.yml\n".utf8).write(to: root.appending(path: ".gitignore"))
         await #expect(throws: RemoteOperationFailure.self) {
             try await checkout.workflow(file: "../ci.yml", event: "push")

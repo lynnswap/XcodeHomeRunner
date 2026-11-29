@@ -468,7 +468,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
                 await settings.refreshPoolStatus()
                 for (kind, offers) in githubCapacity {
                     var listening: [Int: [String]] = [:]
-                    for runner in runners.values where runner.state == .listening && RunnerWorkload(labels: runner.registration.labels) == kind {
+                    for runner in runners.values where runner.state == .listening && (runner.registration.workloadLabel.flatMap(RunnerWorkload.init(rawValue:)) ?? .simulator) == kind {
                         listening[runner.registration.repositoryID, default: []].append(runner.registration.name)
                     }
                     let status = kind == .simulator ? settings.poolStatus : settings.additionalPoolStatus[kind.rawValue]
@@ -782,7 +782,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
                 runners[directory.url]?.state = .listening
                 runners[directory.url]?.problem = nil
                 do {
-                    let kind = RunnerWorkload(labels: registration.labels)
+                    let kind = registration.workloadLabel.flatMap(RunnerWorkload.init(rawValue:)) ?? .simulator
                     try await set.listen(pool: kind.pool(in: settings.pool), hasCapacity: {
                         self.githubCapacity[kind]?.offered.contains(name) == true
                     }, workerIsRunning: {

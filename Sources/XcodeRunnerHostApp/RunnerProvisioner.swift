@@ -262,7 +262,8 @@ actor RunnerProvisioner {
         let sharedLabels = Self.commonCustomLabels(of: sharedRunners)
         // The Mac's own labels, and the labels of its earlier lists that its runners can still have. GitHub compares
         // labels without regard to case.
-        var macLabels = Set(inventory.labels.map { $0.lowercased() })
+        let workloadLabels = RunnerWorkload.allCases.map(\.rawValue)
+        var macLabels = Set(inventory.labels.map { $0.lowercased() }).subtracting(workloadLabels)
         let appliedLabels = Set(inventory.appliedLabels.map { $0.lowercased() })
         var retiredLabels = appliedLabels.subtracting(macLabels)
         // A runner whose installation stopped after it registered has labels, and is compared once it is installed.
@@ -308,11 +309,16 @@ actor RunnerProvisioner {
                 let jobNames = Set(local.compactMap { $0.job?.name })
                 jobRunners = remote.filter { jobNames.contains($0.name) }
                 // Existing runners get the Mac's labels and lose those that left its list. Their other labels stay.
+                func workload(of runner: GitHubRunner) -> RunnerWorkload {
+                    let record = local.first(where: { $0.matches(runner) })?.job
+                    return record?.workloadLabel.flatMap(RunnerWorkload.init(rawValue:)) ?? .simulator
+                }
                 for runner in knownRunners {
                     let current = Self.customLabels(of: runner)
                     var next = current.subtracting(retiredLabels).union(macLabels)
                     if !extraCapacity.isEmpty {
-                        let kind = RunnerWorkload(labels: runner.labels.map(\.name))
+                        let kind = workload(of: runner)
+                        next.subtract(workloadLabels)
                         next.insert(kind.rawValue)
                         if kind != .simulator { next.remove("xcode-runnerkit") }
                     }
@@ -345,7 +351,7 @@ actor RunnerProvisioner {
                 try await client.requireForkApproval(for: repository, accessToken: token)
                 let missing = RunnerWorkload.allCases.lazy.flatMap { kind in
                     let desired = kind == .simulator ? simulatorCapacity : extraCapacity[kind.rawValue, default: 0]
-                    let actual = knownRunners.count { RunnerWorkload(labels: $0.labels.map(\.name)) == kind }
+                    let actual = knownRunners.count { workload(of: $0) == kind }
                     return repeatElement(kind, count: max(0, desired - actual))
                 }
                 if !missing.isEmpty {
@@ -543,7 +549,7 @@ actor RunnerProvisioner {
 
     private func configureJobRunner(_ runner: LocalRunner, repository: GitHubRepository, labels: [String]) async throws {
         // Older paired Macs continue to run their original service until they upgrade.
-        if runner.folder.supportsJobRegistration, runner.job?.labels != labels {
+        if runner.folder.supportsJobRegistration, runner.job?.labels != labels || (runner.job?.workloadLabel == nil && labels.contains(where: { RunnerWorkload(rawValue: $0) != nil })) {
             try await mac.configureJobRunner(runner.folder.name, repositoryID: repository.id, labels: labels)
         }
     }

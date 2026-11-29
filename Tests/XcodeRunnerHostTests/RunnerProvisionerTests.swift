@@ -473,6 +473,8 @@ struct RunnerProvisionerTests {
         let base = HostExecutionPool(directory: HostInstallation(homeDirectory: root).poolDirectory)
         try await client.addRunner(repository: firstRepository, identifier: 1, name: "existing",
                                    labels: ["self-hosted", "macOS", "ARM64", "xcode-runnerkit"])
+        // A custom Mac label saved before workload routing must not move legacy Simulator jobs into the check queue.
+        try HostInstallation(homeDirectory: root).saveRunnerLabels([RunnerWorkload.checks.rawValue])
         _ = try await base.configureHosted(maximumConcurrentJobs: 1, macOSJobs: 1, checkJobs: 3)
         let first = try await provisioner.reconcile(repositories: [firstRepository], capacity: 1, token: "token")
         #expect(first.first?.registeredCount == 5 && first.first?.desiredCount == 5)
