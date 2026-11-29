@@ -79,7 +79,8 @@ enum RunnerLabels {
             guard !label.isEmpty, !label.contains(","), !label.contains(where: \.isNewline) else {
                 throw HostSettingsError("A runner label cannot be empty or contain a comma.")
             }
-            guard !["self-hosted", "macos", "arm64", "xcode-runnerkit"].contains(label) else {
+            guard !["self-hosted", "macos", "arm64", "xcode-runnerkit"].contains(label),
+                  RunnerWorkload(rawValue: label) == nil else {
                 throw HostSettingsError("Every runner already has the label \(label).")
             }
             result.append(label)
@@ -94,11 +95,16 @@ struct PoolSettingsDraft: Equatable {
     struct Changes: Codable, Equatable, Sendable {
         var maximumConcurrentJobs: Int?
         var simulatorRetention: HostExecutionPool.SimulatorRetention?
+        var macOSJobs: Int?
+        var checkJobs: Int?
+        var changesLimits: Bool { maximumConcurrentJobs != nil || macOSJobs != nil || checkJobs != nil }
     }
 
     /// The saved settings that the inputs were last updated from.
     private(set) var base = HostExecutionPool.Configuration(maximumConcurrentJobs: HostInstallation.defaultMaximumConcurrentJobs)
     var capacityInput = String(HostInstallation.defaultMaximumConcurrentJobs)
+    var macOSInput = "0"
+    var checksInput = "0"
     var keepsSimulatorsForever = false
     var simulatorIdleRetentionInput = "20"
 
@@ -108,12 +114,17 @@ struct PoolSettingsDraft: Equatable {
         if saved != nil, capacityInput == String(base.maximumConcurrentJobs) {
             capacityInput = String(next.maximumConcurrentJobs)
         }
+        if macOSInput == String(base.macOSJobs ?? 0) { macOSInput = String(next.macOSJobs ?? 0) }
+        if checksInput == String(base.checkJobs ?? 0) { checksInput = String(next.checkJobs ?? 0) }
         if shows(base.simulatorRetention) { show(next.simulatorRetention) }
         base = next
     }
 
     /// Whether an input differs from the saved settings.
-    var isEdited: Bool { capacityInput != String(base.maximumConcurrentJobs) || !shows(base.simulatorRetention) }
+    var isEdited: Bool {
+        capacityInput != String(base.maximumConcurrentJobs) || macOSInput != String(base.macOSJobs ?? 0)
+            || checksInput != String(base.checkJobs ?? 0) || !shows(base.simulatorRetention)
+    }
 
     /// Shows the saved settings in every input again, which drops the edits.
     mutating func revert() { reset(to: base) }
@@ -121,6 +132,8 @@ struct PoolSettingsDraft: Equatable {
     /// Shows the settings that Save saved in every input.
     mutating func reset(to saved: HostExecutionPool.Configuration) {
         capacityInput = String(saved.maximumConcurrentJobs)
+        macOSInput = String(saved.macOSJobs ?? 0)
+        checksInput = String(saved.checkJobs ?? 0)
         show(saved.simulatorRetention)
         base = saved
     }
@@ -129,8 +142,9 @@ struct PoolSettingsDraft: Equatable {
     ///
     /// - Parameter isNewPool: Whether every setting is included, because the pool has none saved.
     func changes(isNewPool: Bool) throws(HostSettingsError) -> Changes {
-        guard let capacity = Int(capacityInput), capacity > 0 else {
-            throw HostSettingsError("Enter a positive whole number of concurrent jobs.")
+        guard let capacity = Int(capacityInput), capacity >= 0, let macOS = Int(macOSInput), macOS >= 0,
+              let checks = Int(checksInput), checks >= 0 else {
+            throw HostSettingsError("Enter a whole number of zero or more for each job limit.")
         }
         let retention: HostExecutionPool.SimulatorRetention
         if keepsSimulatorsForever {
@@ -143,7 +157,9 @@ struct PoolSettingsDraft: Equatable {
         }
         return Changes(
             maximumConcurrentJobs: isNewPool || capacity != base.maximumConcurrentJobs ? capacity : nil,
-            simulatorRetention: isNewPool || retention != base.simulatorRetention ? retention : nil
+            simulatorRetention: isNewPool || retention != base.simulatorRetention ? retention : nil,
+            macOSJobs: macOS != (base.macOSJobs ?? 0) ? macOS : nil,
+            checkJobs: checks != (base.checkJobs ?? 0) ? checks : nil
         )
     }
 
@@ -175,6 +191,7 @@ protocol HostSettingsDisplay {
     var runners: [RunnerSettingsRow] { get }
     var runnerScanError: String? { get }
     var poolStatus: HostExecutionPool.Status? { get }
+    var workloadStatuses: [String: HostExecutionPool.Status] { get }
     var hasLoadedPoolStatus: Bool { get }
     var poolError: String? { get }
     var simulatorPoolError: String? { get }
@@ -204,12 +221,19 @@ extension HostSettingsDisplay {
     /// Whether Save saves every pool setting, because the pool has none saved.
     var isNewPool: Bool { poolStatus == nil && poolError == nil }
 
+    var jobCounts: (active: Int, waiting: Int, limit: Int)? {
+        guard let poolStatus else { return nil }
+        let statuses = [poolStatus] + Array(workloadStatuses.values)
+        return (statuses.reduce(0) { $0 + $1.activeJobCount }, statuses.reduce(0) { $0 + $1.waitingJobCount },
+                statuses.reduce(0) { $0 + $1.configuration.maximumConcurrentJobs })
+    }
+
     var jobSummary: String {
-        guard let status = poolStatus else {
+        guard let counts = jobCounts else {
             if !hasLoadedPoolStatus { return "Checking…" }
             return poolError == nil ? "Not configured" : "Unavailable"
         }
-        return "\(status.activeJobCount) running · \(status.waitingJobCount) waiting · Limit \(status.configuration.maximumConcurrentJobs)"
+        return "\(counts.active) running · \(counts.waiting) waiting · Limit \(counts.limit)"
     }
 
     /// Whether the host runs and takes no new jobs, which is not a problem to solve.
@@ -220,6 +244,7 @@ extension HostSettingsDisplay {
         if !hasLoadedPoolStatus { return "Checking the execution pool…" }
         if poolError != nil { return "The execution pool is unavailable." }
         guard let poolStatus else { return "Set a limit to configure the shared execution pool." }
+        if workloadStatuses.values.contains(where: { $0.configuration.maximumConcurrentJobs > 0 }) { return "Each job uses a slot for its workload." }
         if poolStatus.activeJobCount > poolStatus.configuration.maximumConcurrentJobs {
             return "Existing jobs will finish. New jobs wait until the running count falls below the limit."
         }
@@ -251,6 +276,7 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
     let resourceSample: RunnerMetricSample?
     /// Older runners and relays only pass the latest sample in their settings reports.
     let supportsActivityHistory: Bool?
+    let additionalPoolStatus: [String: HostExecutionPool.Status]?
     let hostState: HostState
     let isPaused: Bool
     let runnerLabels: [String]
@@ -285,6 +311,7 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
     @MainActor init(_ settings: HostSettingsModel) {
         runnerSlots = settings.runnerSlots
         resourceSample = settings.resourceHistory.samples.last
+        additionalPoolStatus = settings.additionalPoolStatus
         supportsActivityHistory = true
         hostState = settings.hostState
         isPaused = settings.isPaused
@@ -317,7 +344,9 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
 
 // Conforming in the type's declaration would isolate the report to the main actor, where network connections do not
 // encode and decode it.
-extension HostSettingsReport: HostSettingsDisplay {}
+extension HostSettingsReport: HostSettingsDisplay {
+    var workloadStatuses: [String: HostExecutionPool.Status] { additionalPoolStatus ?? [:] }
+}
 
 /// One Mac's save. A new window can read the same pending settings while the writes finish in order.
 @MainActor @Observable
@@ -393,6 +422,8 @@ final class HostSettingsModel: HostSettingsDisplay {
     private(set) var runnerLabelsError: String?
     var runners: [RunnerSettingsRow] = []
     var runnerScanError: String?
+    private(set) var additionalPoolStatus: [String: HostExecutionPool.Status] = [:]
+    var workloadStatuses: [String: HostExecutionPool.Status] { additionalPoolStatus }
     private(set) var poolStatus: HostExecutionPool.Status?
     private(set) var poolError: String?
     private(set) var simulatorPoolError: String?
@@ -820,6 +851,11 @@ final class HostSettingsModel: HostSettingsDisplay {
                 startRunnerSlotSample()
                 status = try await pool.status()
             }
+            var additional: [String: HostExecutionPool.Status] = [:]
+            for kind in RunnerWorkload.allCases where kind != .simulator {
+                additional[kind.rawValue] = try await kind.pool(in: pool).status()
+            }
+            additionalPoolStatus = additional
             poolStatus = status
             poolError = nil
             hasLoadedPoolStatus = true
@@ -827,6 +863,7 @@ final class HostSettingsModel: HostSettingsDisplay {
         } catch is CancellationError {
             return
         } catch {
+            additionalPoolStatus = [:]
             poolStatus = nil
             poolError = "Could not read the execution pool: \(error.localizedDescription)"
             hasLoadedPoolStatus = true
@@ -876,7 +913,11 @@ final class HostSettingsModel: HostSettingsDisplay {
             let storageError = await readRunnerStorageError()
             do {
                 let status = try await pool.status(waitForLock: false)
-                sampledSlots = RunnerSlots(pool: status, poolError: nil, storageError: storageError)
+                var additional: [HostExecutionPool.Status] = []
+                for kind in RunnerWorkload.allCases where kind != .simulator {
+                    if let sample = try await kind.pool(in: pool).status(waitForLock: false) { additional.append(sample) }
+                }
+                sampledSlots = RunnerSlots(pool: status, additional: additional, poolError: nil, storageError: storageError)
             } catch {
                 let reason = (error as? POSIXError)?.code == .EWOULDBLOCK ? RunnerSlots.contended.reason : error.localizedDescription
                 sampledSlots = RunnerSlots(pool: nil, poolError: reason, storageError: storageError)
@@ -905,8 +946,10 @@ final class HostSettingsModel: HostSettingsDisplay {
     /// Saves the default limit on a new host, so runners can register and jobs can start before the limit is edited.
     func configureDefaultPool() async {
         do {
-            guard try await pool.status() == nil else { return }
-            try await settingsService.configurePool(maximumConcurrentJobs: HostInstallation.defaultMaximumConcurrentJobs)
+            let saved = try pool.configuration()
+            if saved?.macOSJobs == nil || saved?.checkJobs == nil {
+                try await settingsService.configurePool(maximumConcurrentJobs: saved?.maximumConcurrentJobs ?? HostInstallation.defaultMaximumConcurrentJobs)
+            }
         } catch is CancellationError {
         } catch {
             saveError = "Could not save the default execution pool settings: \(error.localizedDescription)"
@@ -926,7 +969,7 @@ final class HostSettingsModel: HostSettingsDisplay {
             saveError = error.localizedDescription
             return
         }
-        let previousCapacity = poolStatus?.configuration.maximumConcurrentJobs
+        let changesLimits = changes.changesLimits
         isSaving = true
         defer { isSaving = false }
         do {
@@ -934,7 +977,7 @@ final class HostSettingsModel: HostSettingsDisplay {
             saveError = nil
             poolDraft.reset(to: saved)
             await refreshPoolStatus()
-            if previousCapacity != saved.maximumConcurrentJobs { await github.synchronize() }
+            if changesLimits { await github.synchronize() }
         } catch {
             saveError = "Could not save the execution pool settings: \(error.localizedDescription)"
         }
@@ -1000,7 +1043,7 @@ final class HostSettingsModel: HostSettingsDisplay {
     func finish(_ request: HostSettingsRequest, answeredWith answer: HostLinkReply, registersRunners: Bool) async {
         guard case .settings = answer else { return }
         let registrationsChanged = switch request {
-        case .configurePool(let changes): changes.maximumConcurrentJobs != nil
+        case .configurePool(let changes): changes.changesLimits
         case .saveRunnerLabels: true
         default: false
         }
@@ -1019,7 +1062,8 @@ final class HostSettingsModel: HostSettingsDisplay {
     private func savePoolConfiguration(_ changes: PoolSettingsDraft.Changes) async throws -> HostExecutionPool.Configuration {
         do {
             let saved = try await settingsService.configurePool(
-                maximumConcurrentJobs: changes.maximumConcurrentJobs, simulatorRetention: changes.simulatorRetention
+                maximumConcurrentJobs: changes.maximumConcurrentJobs, simulatorRetention: changes.simulatorRetention,
+                macOSJobs: changes.macOSJobs, checkJobs: changes.checkJobs
             )
             configurationCleanupError = nil
             return saved

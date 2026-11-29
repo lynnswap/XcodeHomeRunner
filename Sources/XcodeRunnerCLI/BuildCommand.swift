@@ -153,21 +153,28 @@ struct BuildOptions: ParsableArguments {
         )
         runner.buildServiceExecutableURL = buildServicePath.map(Self.url) ?? host?.buildServiceExecutableURL
         let requestedPool = poolDirectory.map(Self.url)
+        let workload = simulatorRuntime == nil ? RunnerWorkload(destination: destination ?? "platform=macOS") : .simulator
         if let host, let job = ProcessInfo.processInfo.environment["XCODE_RUNNER_GITHUB_JOB"],
            requestedPool == nil || requestedPool?.resolvingSymlinksInPath().standardizedFileURL.pathComponents == host.poolDirectory.resolvingSymlinksInPath().standardizedFileURL.pathComponents,
-           try HostExecutionPool(directory: host.poolDirectory).hasGitHubJob(job) {
-            runner.simulatorPool = HostExecutionPool(directory: host.poolDirectory).simulatorPool
+           let reserved = try HostExecutionPool(directory: host.poolDirectory).workloadForGitHubJob(job) {
+            let base = HostExecutionPool(directory: host.poolDirectory)
+            if workload == .simulator, reserved != .simulator {
+                runner.executionPool = base
+            } else {
+                runner.simulatorPool = base.simulatorPool
+            }
         } else if let requestedPool {
             runner.executionPool = HostExecutionPool(directory: requestedPool)
         } else if let host {
             let pool = HostExecutionPool(directory: host.poolDirectory)
             if let reservedSlot {
-                try pool.useInheritedSlot(reservedSlot)
+                try pool.useHostedSlot(reservedSlot)
                 runner.simulatorPool = pool.simulatorPool
             } else if host.isWorkflow {
                 runner.simulatorPool = pool.simulatorPool
             } else {
-                runner.executionPool = pool
+                let selected = workload.pool(in: pool)
+                runner.executionPool = try selected.configuration() == nil ? pool : selected
             }
         }
         let configuredRunner = runner

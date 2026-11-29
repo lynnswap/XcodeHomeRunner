@@ -66,9 +66,15 @@ private struct OverviewSection: View {
                         .font(.callout).foregroundStyle(.secondary)
                 }
                 if let error = model.pauseError { ErrorText(error) }
-                TextField("Maximum concurrent jobs", text: $model.poolDraft.capacityInput)
+                TextField(report.additionalPoolStatus == nil ? "Maximum concurrent jobs" : "Simulator jobs", text: $model.poolDraft.capacityInput)
                     .disabled(model.isApplyingPoolConfiguration)
                     .accessibilityIdentifier("execution-limit")
+                if report.additionalPoolStatus != nil {
+                    TextField("macOS builds and tests", text: $model.poolDraft.macOSInput)
+                        .disabled(model.isApplyingPoolConfiguration)
+                    TextField("Short checks", text: $model.poolDraft.checksInput)
+                        .disabled(model.isApplyingPoolConfiguration)
+                }
                 if let error = model.poolConfigurationError { ErrorText(error) }
                 if let error = report.configurationCleanupError { ErrorText(error) }
                 TextField("Runner labels", text: $model.runnerLabelsInput, prompt: Text("None"))
@@ -235,7 +241,7 @@ private struct StorageSection: View {
     /// execution pool, which a restart leaves running, and a job can have started since.
     private var runningJobs: String {
         let mac = model.mac.object
-        return switch report.poolStatus?.activeJobCount {
+        return switch report.jobCounts?.active {
         case nil: "The Xcode jobs running on \(mac) are unknown."
         case 0?: "No Xcode jobs were running on \(mac) at the last read."
         case 1?: "1 Xcode job was running on \(mac) at the last read."

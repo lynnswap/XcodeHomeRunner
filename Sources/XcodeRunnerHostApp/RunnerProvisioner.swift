@@ -210,6 +210,9 @@ actor RunnerProvisioner {
                 Self.status(repository: $0, capacity: capacity, runners: [], problems: [.failed(error.localizedDescription)])
             } + unlinked.map { Self.removalStatus(repository: $0, problems: [.failed(error.localizedDescription)]) }
         }
+        let simulatorCapacity = capacity
+        let extraCapacity = inventory.additionalCapacity ?? [:]
+        let capacity = simulatorCapacity + extraCapacity.values.reduce(0, +)
         let initialScan = Self.localRunners(in: inventory)
         let initialLocal = initialScan.runners
         var snapshots: [Int: Result<[GitHubRunner], any Error>] = [:]
@@ -307,7 +310,12 @@ actor RunnerProvisioner {
                 // Existing runners get the Mac's labels and lose those that left its list. Their other labels stay.
                 for runner in knownRunners {
                     let current = Self.customLabels(of: runner)
-                    let next = current.subtracting(retiredLabels).union(macLabels)
+                    var next = current.subtracting(retiredLabels).union(macLabels)
+                    if !extraCapacity.isEmpty {
+                        let kind = RunnerWorkload(labels: runner.labels.map(\.name))
+                        next.insert(kind.rawValue)
+                        if kind != .simulator { next.remove("xcode-runnerkit") }
+                    }
                     if next != current, remote.contains(where: { $0.id == runner.id }) {
                         try await client.setCustomLabels(next.sorted(), ofRunner: runner.id, in: repository, accessToken: token)
                     }
@@ -319,7 +327,8 @@ actor RunnerProvisioner {
                 hasItsLabels = true
                 runnersWithTheirLabels.formUnion(knownRunners.map(\.name))
                 let inheritedLabels = knownRunners.isEmpty ? sharedLabels : Self.commonCustomLabels(of: knownRunners)
-                let labels = Set(inheritedLabels).subtracting(retiredLabels).union(macLabels).union(["xcode-runnerkit"]).sorted()
+                let commonLabels = Set(inheritedLabels).subtracting(retiredLabels).union(macLabels)
+                    .subtracting(RunnerWorkload.allCases.map(\.rawValue)).subtracting(["xcode-runnerkit"])
                 let individualCount = local.count(where: { $0.hasIndividualService })
                 if individualCount > 0 {
                     problems.append(.individualServices(count: individualCount))
@@ -334,8 +343,12 @@ actor RunnerProvisioner {
 
                 // Report a change of policy even when every runner is already registered.
                 try await client.requireForkApproval(for: repository, accessToken: token)
-                let missing = max(0, capacity - knownRunners.count)
-                if missing > 0 {
+                let missing = RunnerWorkload.allCases.lazy.flatMap { kind in
+                    let desired = kind == .simulator ? simulatorCapacity : extraCapacity[kind.rawValue, default: 0]
+                    let actual = knownRunners.count { RunnerWorkload(labels: $0.labels.map(\.name)) == kind }
+                    return repeatElement(kind, count: max(0, desired - actual))
+                }
+                if !missing.isEmpty {
                     let archiveResult: Result<PreparedArchive, any Error>
                     if let archive {
                         archiveResult = archive
@@ -354,7 +367,10 @@ actor RunnerProvisioner {
                     let registrationToken = try await client.registrationToken(repository: repository, accessToken: token)
                     var nextSlot = 1
                     do {
-                        for index in 0..<missing {
+                        for (index, kind) in missing.enumerated() {
+                            var labels = commonLabels
+                            if kind == .simulator { labels.insert("xcode-runnerkit") }
+                            if !extraCapacity.isEmpty { labels.insert(kind.rawValue) }
                             try Task.checkCancellation()
                             if index > 0 {
                                 try await client.requireForkApproval(for: repository, accessToken: token)
@@ -377,7 +393,7 @@ actor RunnerProvisioner {
                             }
                             try await mac.install(InstallationRequest(
                                 repository: repository, runnerName: name, archive: prepared.url,
-                                sha256Checksum: prepared.checksum, registrationToken: registrationToken, labels: labels,
+                                sha256Checksum: prepared.checksum, registrationToken: registrationToken, labels: labels.sorted(),
                                 replaceRegistration: replaceRegistration
                             ))
                         }

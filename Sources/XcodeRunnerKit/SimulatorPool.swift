@@ -223,7 +223,9 @@ public struct SimulatorPool: Sendable {
                 try await removeAbandonedOrExpiredSimulators(
                     retention: configuration?.simulatorRetention ?? .idleTimeout(minutes: 20), tool: tool
                 )
-                let capacity = configuration?.maximumConcurrentJobs
+                // Disabling admission must let already admitted jobs finish acquiring a device.
+                // Idle maintenance still uses the saved limit and retires the last idle device.
+                let capacity = configuration.map { max(1, $0.maximumConcurrentJobs) }
                 try FileManager.default.createDirectory(at: keyDirectory, withIntermediateDirectories: true)
                 let existing: Lease? = try await Self.withKeyLock(keyDirectory) {
                     try JSONEncoder().encode(key).write(to: keyDirectory.appending(path: "configuration.json"), options: .atomic)

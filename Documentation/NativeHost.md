@@ -174,11 +174,25 @@ still use the Mac's available slots.
 
 ### Set a concurrency limit
 
-In the runner’s pane, set **Maximum concurrent jobs** and choose **Save**.
-GitHub jobs and direct submissions share the same slots on that Mac. When all
-slots are occupied, new GitHub jobs stay queued on GitHub. The host reserves a
-slot before accepting a job and releases it after the runner finishes its
-post-job steps. An idle registration uses no slot.
+In the runner’s pane, set **Simulator jobs**, **macOS builds and tests**, and
+**Short checks**, then choose **Save**. Each limit applies across all repositories
+on that Mac. Set a limit to zero to stop taking new jobs of that kind. Running
+jobs finish, including post-job cleanup. The existing limit becomes the
+Simulator limit on upgrade. Both macOS limits start at zero.
+
+A direct build or test for `platform=macOS` uses the macOS build queue. Managed
+Simulators and other destinations use the Simulator queue. In GitHub Actions,
+select a queue per job with a `runs-on` label:
+
+| Label | Jobs |
+| --- | --- |
+| `xcode-runnerkit-simulator` | Simulator builds and tests. The existing `xcode-runnerkit` label also routes here. |
+| `xcode-runnerkit-macos` | Native macOS builds and tests |
+| `xcode-runnerkit-checks` | Short macOS checks selected by the workflow author |
+
+Replace the old `xcode-runnerkit` label when selecting a macOS queue. Keep any
+OS, architecture and Mac labels the job requires. When its queue is full, a
+GitHub job waits on GitHub. Each accepted job holds its slot through cleanup.
 
 Each managed registration has a GitHub runner scale set with its routing
 labels. The host starts a one-job runner for an accepted job. It uses the
@@ -301,7 +315,8 @@ xcode-runner host restart         # stop the host and start it again
 `configure` changes what a Mac's pane saves with **Save**:
 
 ```sh
-xcode-runner host configure --maximum-jobs 2 --simulator-retention 20   # minutes, or forever
+xcode-runner host configure --simulator-jobs 3 --macos-jobs 1 --check-jobs 3
+xcode-runner host configure --maximum-jobs 2 --simulator-retention 20   # legacy Simulator limit option
 xcode-runner host configure --xcode /Applications/Xcode.app/Contents/Developer   # or system
 xcode-runner host configure --build-service /path/to/SWBBuildServiceBundle   # or none
 xcode-runner host configure --storage /path/to/JobData

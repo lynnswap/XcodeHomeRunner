@@ -44,12 +44,14 @@ struct RunnerSlots: Codable, Equatable, Sendable {
         self.reason = reason
     }
 
-    init(pool: HostExecutionPool.Status?, poolError: String?, storageError: String?) {
-        let limit = pool?.configuration.maximumConcurrentJobs
+    init(pool: HostExecutionPool.Status?, additional: [HostExecutionPool.Status] = [], poolError: String?, storageError: String?) {
+        let limit = pool.map { $0.configuration.maximumConcurrentJobs + additional.reduce(0) { $0 + $1.configuration.maximumConcurrentJobs } }
         if let storageError {
             self.init(state: "unavailable", limit: limit, reason: storageError)
         } else if let pool, let limit {
-            let free = pool.waitingJobCount == 0 ? max(0, limit - pool.activeJobCount) : 0
+            let free = ([pool] + additional).reduce(0) { count, status in
+                count + (status.waitingJobCount == 0 ? max(0, status.configuration.maximumConcurrentJobs - status.activeJobCount) : 0)
+            }
             self.init(state: free > 0 ? "available" : "busy", available: free, limit: limit)
         } else {
             self.init(state: "unknown", available: nil, reason: poolError ?? "No pool status.")

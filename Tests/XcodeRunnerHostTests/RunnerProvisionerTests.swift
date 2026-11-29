@@ -467,6 +467,22 @@ struct RunnerProvisionerTests {
         #expect(await client.archiveRequests == 0)
     }
 
+    @Test func registersMacOSWorkloadsSeparatelyFromExistingSimulatorRunners() async throws {
+        let (root, client, provisioner) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let base = HostExecutionPool(directory: HostInstallation(homeDirectory: root).poolDirectory)
+        try await client.addRunner(repository: firstRepository, identifier: 1, name: "existing",
+                                   labels: ["self-hosted", "macOS", "ARM64", "xcode-runnerkit"])
+        _ = try await base.configureHosted(maximumConcurrentJobs: 1, macOSJobs: 1, checkJobs: 3)
+        let first = try await provisioner.reconcile(repositories: [firstRepository], capacity: 1, token: "token")
+        #expect(first.first?.registeredCount == 5 && first.first?.desiredCount == 5)
+        _ = try await provisioner.reconcile(repositories: [firstRepository], capacity: 1, token: "token")
+        let requests = await client.installations
+        #expect(requests.count(where: { $0.labels.contains(RunnerWorkload.checks.rawValue) }) == 3)
+        #expect(requests.count(where: { $0.labels.contains(RunnerWorkload.macOS.rawValue) }) == 1)
+        #expect(requests.allSatisfy { !$0.labels.contains("xcode-runnerkit") })
+    }
+
     @MainActor @Test func oneFreeSlotIsOfferedToOneRepositoryAtATime() {
         let capacity = GitHubJobCapacity()
         let listeners = [1: ["first-a", "first-b"], 2: ["second"]]
