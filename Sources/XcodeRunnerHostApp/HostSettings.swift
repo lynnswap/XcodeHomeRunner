@@ -83,6 +83,9 @@ enum RunnerLabels {
                   RunnerWorkload(rawValue: label) == nil else {
                 throw HostSettingsError("Every runner already has the label \(label).")
             }
+            guard !RunnerEnvironment.isVersionLabel(label) else {
+                throw HostSettingsError("The runner detects the environment label \(label) automatically.")
+            }
             result.append(label)
         }
         return result

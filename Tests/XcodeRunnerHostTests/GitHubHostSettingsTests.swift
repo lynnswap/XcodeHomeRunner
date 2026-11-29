@@ -65,7 +65,7 @@ struct GitHubHostSettingsTests {
             let body = #"{"error":"incorrect_client_credentials","error_description":"The Client ID is incorrect."}"#
             return (Data(body.utf8), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
         })
-        let model = GitHubHostSettings(
+        let model = GitHubHostSettings(detectEnvironment: { _ in [] },
             installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory),
             client: client, authentication: GitHubAuthentication(clientID: "app", client: client, store: MemorySecretStore()),
             openURL: { _ in Issue.record("Authorization should fail before opening a browser."); return false }
@@ -96,7 +96,7 @@ struct GitHubHostSettingsTests {
         let client = await transport.client
         let authentication = GitHubAuthentication(clientID: "app", client: client, store: MemorySecretStore(), sleep: { _ in })
         var opened: [URL] = []
-        let model = GitHubHostSettings(
+        let model = GitHubHostSettings(detectEnvironment: { _ in [] },
             installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory),
             app: GitHubApp(clientID: "app", slug: "host-app"), client: client, authentication: authentication,
             openURL: { opened.append($0); return true }
@@ -151,7 +151,7 @@ struct GitHubHostSettingsTests {
         let client = await transport.client
         let pool = HostExecutionPool(directory: installation.poolDirectory)
         try await pool.configure(maximumConcurrentJobs: 1)
-        let model = GitHubHostSettings(
+        let model = GitHubHostSettings(detectEnvironment: { _ in [] },
             installation: installation, pool: pool, client: client,
             authentication: GitHubAuthentication(clientID: "app", client: client, store: store)
         )
@@ -207,7 +207,7 @@ struct GitHubHostSettingsTests {
         let client = await transport.client
         let pool = HostExecutionPool(directory: installation.poolDirectory)
         try await pool.configure(maximumConcurrentJobs: 1)
-        let model = GitHubHostSettings(
+        let model = GitHubHostSettings(detectEnvironment: { _ in [] },
             installation: installation, pool: pool, client: client,
             authentication: GitHubAuthentication(clientID: "app", client: client, store: store)
         )
@@ -253,7 +253,7 @@ struct GitHubHostSettingsTests {
         })
         let pool = HostExecutionPool(directory: installation.poolDirectory)
         try await pool.configure(maximumConcurrentJobs: 24)
-        let model = GitHubHostSettings(
+        let model = GitHubHostSettings(detectEnvironment: { _ in [] },
             installation: installation, pool: pool, client: client,
             authentication: GitHubAuthentication(clientID: "app", client: client, store: store)
         )
@@ -298,7 +298,7 @@ struct GitHubHostSettingsTests {
         let client = await transport.client
         let pool = HostExecutionPool(directory: installation.poolDirectory)
         try await pool.configure(maximumConcurrentJobs: 1)
-        let model = GitHubHostSettings(
+        let model = GitHubHostSettings(detectEnvironment: { _ in [] },
             installation: installation, pool: pool, client: client,
             authentication: GitHubAuthentication(clientID: "app", client: client, store: store)
         )
@@ -333,7 +333,7 @@ struct GitHubHostSettingsTests {
             (Data(#"{"message":"Bad credentials"}"#.utf8),
              HTTPURLResponse(url: request.url!, statusCode: 401, httpVersion: nil, headerFields: nil)!)
         })
-        let model = GitHubHostSettings(
+        let model = GitHubHostSettings(detectEnvironment: { _ in [] },
             installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory),
             client: client, authentication: GitHubAuthentication(clientID: "app", client: client, store: store)
         )
@@ -360,7 +360,7 @@ struct GitHubHostSettingsTests {
             (Data(#"{"message":"Network unavailable"}"#.utf8),
              HTTPURLResponse(url: request.url!, statusCode: 503, httpVersion: nil, headerFields: nil)!)
         })
-        let model = GitHubHostSettings(
+        let model = GitHubHostSettings(detectEnvironment: { _ in [] },
             installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory),
             client: client, authentication: GitHubAuthentication(clientID: "app", client: client, store: store)
         )
