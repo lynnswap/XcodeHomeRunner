@@ -31,6 +31,32 @@ actor GitHubTestTransport {
 }
 
 struct GitHubClientTests {
+    @Test(arguments: [0, 1])
+    func replacesStaleScaleSetLabelsAfterRegisteredRunnersFinish(_ registered: Int) async throws {
+        let sets = "/_apis/runtime/runnerscalesets"
+        let old = #"{"id":1,"labels":[{"type":"System","name":"old"}]}"#
+        let fresh = #"{"id":2,"labels":[{"type":"System","name":"new"}]}"#
+        var replies: [GitHubTestTransport.Reply] = [
+            .init(path: "/actions/runner-registration", body: #"{"url":"https://example.com","token":"admin"}"#),
+            .init(path: sets, body: #"{"value":[\#(old)]}"#),
+            .init(path: sets + "/1", body: old),
+            .init(path: sets + "/1", body: #"{"statistics":{"totalAvailableJobs":0,"totalAcquiredJobs":0,"totalAssignedJobs":0,"totalRunningJobs":0,"totalRegisteredRunners":\#(registered)}}"#),
+        ]
+        if registered == 0 {
+            replies += [.init(path: sets + "/1", body: "", status: 204), .init(path: sets, body: fresh)]
+        }
+        let selected = registered == 0 ? 2 : 1
+        replies.append(.init(path: sets + "/\(selected)/sessions", body: #"{"sessionId":"00000000-0000-0000-0000-000000000001","messageQueueUrl":"https://example.com/queue","messageQueueAccessToken":"queue"}"#))
+        let transport = GitHubTestTransport(replies)
+        let grant = GitHubRunnerScaleSet.Grant(repository: "example/project", registrationToken: "test")
+        let session = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: session) }
+        _ = try await GitHubRunnerScaleSet.connect(grant: grant, name: "runner", labels: ["new"], owner: "runner",
+            sessionFile: session, renewGrant: { grant }, transport: { try await transport.send($0) })
+        let requests = await transport.requests
+        #expect(requests.contains { $0.httpMethod == "DELETE" } == (registered == 0))
+    }
+
     @Test func repositoryLookupUsesTheRegistrationNameAndReturnsTheStableIdentifier() async throws {
         let transport = GitHubTestTransport([
             .init(path: "/repos/example/Previous", body: #"{"id":1,"full_name":"example/Renamed"}"#),
