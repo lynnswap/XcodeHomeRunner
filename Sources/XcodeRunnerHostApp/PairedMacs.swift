@@ -123,7 +123,10 @@ final class PairedMacSettings {
             saveError = error.localizedDescription
             return false
         }
-        let previousCapacity = report.poolStatus?.configuration.maximumConcurrentJobs
+        if (changes.macOSJobs != nil || changes.checkJobs != nil), report.additionalPoolStatus == nil {
+            saveError = "Update XcodeHomeRunner on \(macName) to configure macOS jobs."
+            return false
+        }
         isSaving = true
         beginChange()
         defer {
@@ -136,7 +139,7 @@ final class PairedMacSettings {
             show(report)
             guard let saved = report.poolStatus?.configuration else { return false }
             poolDraft.reset(to: saved)
-            return saved.maximumConcurrentJobs != previousCapacity
+            return changes.changesLimits
         } catch {
             saveError = Self.changeFailure(error, on: macName)
             return false

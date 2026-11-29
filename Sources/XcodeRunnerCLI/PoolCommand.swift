@@ -54,7 +54,7 @@ struct Pool: AsyncParsableCommand {
             default: throw ValidationError("Expected forever or idleTimeout for --simulator-retention.")
             }
             guard maximumConcurrentJobs != nil || retention != nil else { throw ValidationError("Specify a pool setting to configure.") }
-            try await HostSettingsService(pool: pool).configurePool(maximumConcurrentJobs: maximumConcurrentJobs, simulatorRetention: retention)
+            try await pool.configure(maximumConcurrentJobs: maximumConcurrentJobs, simulatorRetention: retention)
             try report(await pool.status(), json: json)
         }
     }

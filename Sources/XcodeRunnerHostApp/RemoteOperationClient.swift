@@ -4,6 +4,7 @@ import Network
 import Subprocess
 import Synchronization
 import XcodeRunnerHostSupport
+import XcodeRunnerKit
 
 /// A Git checkout on this Mac whose files a host builds.
 struct Checkout: Equatable, Sendable {
@@ -141,31 +142,58 @@ struct Checkout: Equatable, Sendable {
                 register(node, node.value)
               end
             end
-            queue, seen, definitions = [entry], {}, {}
+            queue, seen, definitions, runs_on = [[entry, false]], {}, {}, []
+            role = /\Axcode-runnerkit-(simulator|macos|checks)\z/i
             until queue.empty?
-              file = queue.pop
-              next if seen[file]
-              seen[file] = true
+              file, inherited_defer = queue.pop
+              next if seen[[file, inherited_defer]]
+              seen[[file, inherited_defer]] = true
               text = File.read(File.join(root, file))
               definitions[File.basename(file)] = text unless file == entry
               workflow = WorkflowStrings.new(Psych::ScalarScanner.new(loader), loader).accept(Psych.parse(text))
               (workflow.fetch("jobs", {}) || {}).each_value do |job|
+                routing = [job["if"], job["runs-on"], job.dig("strategy", "matrix")]
+                deferred = inherited_defer || routing.to_s.match?(/\bneeds\b/i)
+                unless job.key?("uses")
+                  labels = job["runs-on"]
+                  labels = labels["labels"] if labels.is_a?(Hash)
+                  labels = Array(labels).map(&:to_s)
+                  # act defers jobs whose routing depends on unavailable step outputs. Reserve enough capacity
+                  # for those jobs, and keep ordinary unlabelled workflows on the legacy Simulator queue.
+                  matrix = job.dig("strategy", "matrix")
+                  explicit = labels.any? do |label|
+                    next true if role.match?(label)
+                    axis = label.match(/\A\$\{\{\s*matrix\.([\w-]+)\s*\}\}\z/i)
+                    next false unless axis && matrix.is_a?(Hash)
+                    values = Array(matrix[axis[1]]) + Array(matrix["include"]).map { |row| row[axis[1]] if row.is_a?(Hash) }.compact
+                    !values.empty? && values.all? { |value| role.match?(value.to_s) }
+                  end
+                  runs_on << labels if deferred || !explicit
+                end
                 path = job["uses"].to_s.delete_prefix("./")
                 next unless job["uses"].to_s.start_with?("./.github/workflows/")
                 raise "Unavailable local workflow: #{path}" unless allowed.include?(path) &&
                   File.realpath(File.join(root, path)).start_with?(File.realpath(root) + "/")
-                queue << path
+                queue << [path, deferred]
               end
             end
-            print JSON.generate(definitions)
+            print JSON.generate({definitions: definitions, labels: runs_on})
             """#, root.path, file]),
             input: .string(String(decoding: try JSONEncoder().encode(allowed), as: UTF8.self)),
             output: .string(limit: 1 << 24), error: .string(limit: 4096))
         guard references.terminationStatus.isSuccess else { throw RemoteOperationFailure(references.standardError) }
-        let localWorkflows = try JSONDecoder().decode([String: String].self, from: Data(references.standardOutput.utf8))
+        struct Workflows: Decodable {
+            let definitions: [String: String]
+            let labels: [[String]]
+        }
+        let workflows = try JSONDecoder().decode(Workflows.self, from: Data(references.standardOutput.utf8))
+        // The host planner selects the smallest eligible pool above this minimum.
+        let kinds = workflows.labels.map { RunnerWorkload(labels: $0) }
+        let workload = RunnerWorkload.allCases.first(where: kinds.contains) ?? .checks
+        let localWorkflows = workflows.definitions
         return WorkflowInvocation(
             file: file, event: event, repository: repository,
-            sha: sha, ref: ref, base: base, definition: definition, localWorkflows: localWorkflows
+            sha: sha, ref: ref, base: base, definition: definition, localWorkflows: localWorkflows, workloadLabel: workload.rawValue
         )
     }
 

@@ -95,7 +95,7 @@ package struct HostSettingsUpdateResult: Codable, Sendable {
 }
 
 package enum HostSettingsUpdate: Codable, Sendable {
-    case pool(maximumConcurrentJobs: Int?, simulatorRetention: HostExecutionPool.SimulatorRetention?)
+    case pool(maximumConcurrentJobs: Int?, simulatorRetention: HostExecutionPool.SimulatorRetention?, macOSJobs: Int? = nil, checkJobs: Int? = nil)
     case buildService(path: String?)
     /// - Parameter developerDirectory: An Xcode's `Contents/Developer` directory, or `nil` for the system selection.
     case xcode(developerDirectory: String?)
@@ -119,7 +119,7 @@ package enum HostSettingsUpdate: Codable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey, CaseIterable {
-        case scope, maximumConcurrentJobs, simulatorRetention, path, developerDirectory, directory, selectedRepositoryIDs
+        case scope, maximumConcurrentJobs, macOSJobs, checkJobs, simulatorRetention, path, developerDirectory, directory, selectedRepositoryIDs
         case labels, paused
     }
     private struct AnyKey: CodingKey {
@@ -135,10 +135,12 @@ package enum HostSettingsUpdate: Codable, Sendable {
         let fields: Set<String>
         switch scope {
         case .pool:
-            fields = ["scope", "maximumConcurrentJobs", "simulatorRetention"]
+            fields = ["scope", "maximumConcurrentJobs", "macOSJobs", "checkJobs", "simulatorRetention"]
             let maximum = try container.decodeIfPresent(Int.self, forKey: .maximumConcurrentJobs)
+            let macOS = try container.decodeIfPresent(Int.self, forKey: .macOSJobs)
+            let checks = try container.decodeIfPresent(Int.self, forKey: .checkJobs)
             let retention = try container.decodeIfPresent(HostExecutionPool.SimulatorRetention.self, forKey: .simulatorRetention)
-            for key in [CodingKeys.maximumConcurrentJobs, .simulatorRetention] where container.contains(key) {
+            for key in [CodingKeys.maximumConcurrentJobs, .macOSJobs, .checkJobs, .simulatorRetention] where container.contains(key) {
                 if try container.decodeNil(forKey: key) { throw HostSettingsError("\(key.rawValue) cannot be null.") }
             }
             if container.contains(.simulatorRetention) {
@@ -148,7 +150,7 @@ package enum HostSettingsUpdate: Codable, Sendable {
                     throw HostSettingsError("Unknown simulatorRetention field: \(unknown.stringValue)")
                 }
             }
-            self = .pool(maximumConcurrentJobs: maximum, simulatorRetention: retention)
+            self = .pool(maximumConcurrentJobs: maximum, simulatorRetention: retention, macOSJobs: macOS, checkJobs: checks)
         case .buildService:
             fields = ["scope", "path"]
             guard container.contains(.path) else { throw HostSettingsError("Specify path, or null to clear the build service override.") }
@@ -186,8 +188,10 @@ package enum HostSettingsUpdate: Codable, Sendable {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(scope, forKey: .scope)
         switch self {
-        case .pool(let maximum, let retention):
+        case .pool(let maximum, let retention, let macOS, let checks):
             try container.encodeIfPresent(maximum, forKey: .maximumConcurrentJobs)
+            try container.encodeIfPresent(macOS, forKey: .macOSJobs)
+            try container.encodeIfPresent(checks, forKey: .checkJobs)
             try container.encodeIfPresent(retention, forKey: .simulatorRetention)
         case .buildService(let path):
             try container.encode(path, forKey: .path)
@@ -205,9 +209,9 @@ package enum HostSettingsUpdate: Codable, Sendable {
 
     func validate() throws {
         switch self {
-        case .pool(let maximum, let retention):
-            guard maximum != nil || retention != nil else { throw HostSettingsError("Specify a pool setting to update.") }
-            if let maximum, maximum <= 0 { throw HostSettingsError("maximumConcurrentJobs must be a positive integer.") }
+        case .pool(let maximum, let retention, let macOS, let checks):
+            guard maximum != nil || macOS != nil || checks != nil || retention != nil else { throw HostSettingsError("Specify a pool setting to update.") }
+            if [maximum, macOS, checks].compactMap({ $0 }).contains(where: { $0 < 0 }) { throw HostSettingsError("Job limits must be zero or greater.") }
             if let retention, case .idleTimeout(let minutes) = retention, minutes <= 0 {
                 throw HostSettingsError("Simulator idle timeout minutes must be positive.")
             }
@@ -251,9 +255,11 @@ package struct HostSettingsService: Sendable {
 
     @discardableResult
     package func configurePool(
-        maximumConcurrentJobs: Int? = nil, simulatorRetention: HostExecutionPool.SimulatorRetention? = nil
+        maximumConcurrentJobs: Int? = nil, simulatorRetention: HostExecutionPool.SimulatorRetention? = nil,
+        macOSJobs: Int? = nil, checkJobs: Int? = nil
     ) async throws -> HostExecutionPool.Configuration {
-        try await pool.configure(maximumConcurrentJobs: maximumConcurrentJobs, simulatorRetention: simulatorRetention)
+        try await pool.configureHosted(maximumConcurrentJobs: maximumConcurrentJobs, macOSJobs: macOSJobs,
+                                       checkJobs: checkJobs, simulatorRetention: simulatorRetention)
     }
 
     package func requestStorageDirectory(_ directory: URL) async throws -> URL {
@@ -291,8 +297,8 @@ package struct HostSettingsService: Sendable {
         try update.validate()
         var errors: [String] = []
         switch update {
-        case .pool(let maximum, let retention):
-            do { try await configurePool(maximumConcurrentJobs: maximum, simulatorRetention: retention) }
+        case .pool(let maximum, let retention, let macOS, let checks):
+            do { try await configurePool(maximumConcurrentJobs: maximum, simulatorRetention: retention, macOSJobs: macOS, checkJobs: checks) }
             catch let failure as HostExecutionPool.ConfigurationCleanupFailure { errors.append(failure.localizedDescription) }
         case .buildService(let path):
             try saveBuildServiceExecutableURL(path.map { URL(filePath: $0) })
@@ -321,10 +327,15 @@ package struct HostSettingsService: Sendable {
     }
 
     private func poolSettings() -> [HostSetting] {
-        var maximum = HostSetting(
-            key: "maximumConcurrentJobs", scope: .pool, type: "integer", defaultValue: .integer(HostInstallation.defaultMaximumConcurrentJobs),
-            constraints: ["minimum": .integer(1)], choices: [], appliesAt: "nextSlotAcquisition"
-        )
+        func count(_ key: String, defaultValue: Int = 0) -> HostSetting {
+            HostSetting(
+                key: key, scope: .pool, type: "integer", defaultValue: .integer(defaultValue),
+                constraints: ["minimum": .integer(0)], choices: [], appliesAt: "nextSlotAcquisition"
+            )
+        }
+        var maximum = count("maximumConcurrentJobs", defaultValue: HostInstallation.defaultMaximumConcurrentJobs)
+        var macOS = count("macOSJobs")
+        var checks = count("checkJobs")
         var retention = HostSetting(
             key: "simulatorRetention", scope: .pool, type: "object", defaultValue: .object(["mode": .string("idleTimeout"), "minutes": .integer(20)]),
             constraints: ["minutesMinimum": .integer(1)],
@@ -333,13 +344,20 @@ package struct HostSettingsService: Sendable {
         )
         do {
             let configuration = try pool.configuration()
+            macOS.value = configuration.map { .integer($0.macOSJobs ?? 0) } ?? .null
+            checks.value = configuration.map { .integer($0.checkJobs ?? 0) } ?? .null
             maximum.value = configuration.map { .integer($0.maximumConcurrentJobs) } ?? .null
             retention.value = try configuration.map { try Self.value($0.simulatorRetention) } ?? .null
             if let configuration, case .idleTimeout(let minutes) = configuration.simulatorRetention {
                 retention.choices[1] = .init(value: .object(["mode": .string("idleTimeout"), "minutes": .integer(minutes)]), label: "Delete after idle minutes")
             }
-        } catch { maximum.readError = error.localizedDescription; retention.readError = error.localizedDescription }
-        return [maximum, retention]
+        } catch {
+            maximum.readError = error.localizedDescription
+            macOS.readError = error.localizedDescription
+            checks.readError = error.localizedDescription
+            retention.readError = error.localizedDescription
+        }
+        return [maximum, macOS, checks, retention]
     }
 
     private func buildServiceSetting() -> HostSetting {

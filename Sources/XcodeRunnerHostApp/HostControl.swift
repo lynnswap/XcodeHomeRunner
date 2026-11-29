@@ -28,8 +28,12 @@ struct HostControl: AsyncParsableCommand {
                 """
         )
 
-        @Option(help: "How many Xcode jobs run at once.")
+        @Option(name: [.customLong("simulator-jobs"), .customLong("maximum-jobs")], help: "Maximum concurrent Simulator jobs. Zero disables admission.")
         var maximumJobs: Int?
+        @Option(name: .customLong("macos-jobs"), help: "Maximum concurrent native macOS builds and tests.")
+        var macOSJobs: Int?
+        @Option(help: "Maximum concurrent jobs explicitly routed to the short-check queue.")
+        var checkJobs: Int?
         @Option(help: "How long idle Simulators are kept: `forever`, or a number of minutes.")
         var simulatorRetention: String?
         @Option(help: "The Xcode for jobs that name none: an Xcode's Contents/Developer path, or `system` for the system's selection.")
@@ -70,8 +74,8 @@ struct HostControl: AsyncParsableCommand {
             let retention: HostExecutionPool.SimulatorRetention? = simulatorRetention.map {
                 $0 == "forever" ? .forever : .idleTimeout(minutes: Int($0) ?? 0)
             }
-            if maximumJobs != nil || retention != nil {
-                requests.append(.configurePool(.init(maximumConcurrentJobs: maximumJobs, simulatorRetention: retention)))
+            if maximumJobs != nil || macOSJobs != nil || checkJobs != nil || retention != nil {
+                requests.append(.configurePool(.init(maximumConcurrentJobs: maximumJobs, simulatorRetention: retention, macOSJobs: macOSJobs, checkJobs: checkJobs)))
             }
             if let xcode { requests.append(.saveXcode(developerDirectory: xcode == "system" ? nil : xcode)) }
             if let buildService { requests.append(.saveBuildService(path: buildService == "none" ? nil : buildService)) }
@@ -86,6 +90,11 @@ struct HostControl: AsyncParsableCommand {
 
         func run() async throws {
             let host = try await mac.destination()
+            if macOSJobs != nil || checkJobs != nil {
+                guard try await HostControl.settings(host: host, mac: mac.mac)?.additionalPoolStatus != nil else {
+                    throw HostSettingsError("Update XcodeHomeRunner on the selected Mac to configure macOS jobs.")
+                }
+            }
             for request in settingsRequests { try await HostControl.perform(request, host: host, mac: mac.mac) }
             if let selection { try await HostControl.perform(.github(.applySelection(selection)), on: host) }
         }
@@ -562,7 +571,7 @@ struct HostControl: AsyncParsableCommand {
             // The window names the running jobs before a person confirms, and a command is refused in their place.
             // The count is the host's last, as it is in the window: a job can start after it.
             if !stopJobs {
-                let running = try await HostControl.settings(host: host, mac: mac.mac)?.poolStatus?.activeJobCount
+                let running = try await HostControl.settings(host: host, mac: mac.mac)?.jobCounts?.active
                 guard running == 0 else {
                     let jobs = switch running {
                     case nil: "The host has not counted the Xcode jobs"

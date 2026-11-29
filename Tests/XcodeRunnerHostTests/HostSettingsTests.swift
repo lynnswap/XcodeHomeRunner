@@ -46,6 +46,28 @@ struct HostSettingsTests {
         #expect(try await settings.pool.status()?.configuration.maximumConcurrentJobs == 6)
     }
 
+    @Test func occupiedSimulatorSlotsLeaveMacOSAndShortCheckSlotsAvailable() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = model(at: root)
+        let base = host.pool
+        _ = try await base.configureHosted(maximumConcurrentJobs: 1, macOSJobs: 1, checkJobs: 3)
+        let macOS = RunnerWorkload.macOS.pool(in: base)
+        let checks = RunnerWorkload.checks.pool(in: base)
+        try await base.withSlot {
+            #expect(try await base.reserveAvailableSlot() == nil)
+            try await macOS.withSlot {
+                #expect(try await macOS.reserveAvailableSlot() == nil)
+                try await checks.withSlot {
+                    _ = try await base.configureHosted(checkJobs: 0)
+                    #expect(try await checks.status()?.activeJobCount == 1)
+                    #expect(try await checks.reserveAvailableSlot() == nil)
+                }
+            }
+        }
+        #expect(try await checks.status()?.activeJobCount == 0)
+    }
+
     @Test func poolApplySavesCapacityAndRetentionWithoutSavingRepositoryDraft() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -57,6 +79,8 @@ struct HostSettingsTests {
         await settings.refreshPoolStatus()
         settings.github.selectedRepositoryIDs = []
         settings.poolDraft.capacityInput = "2"
+        settings.poolDraft.macOSInput = "1"
+        settings.poolDraft.checksInput = "3"
         settings.poolDraft.keepsSimulatorsForever = true
         settings.poolDraft.simulatorIdleRetentionInput = "not used for indefinite retention"
 
@@ -75,6 +99,8 @@ struct HostSettingsTests {
         await reopened.refreshPoolStatus()
         #expect(reopened.poolDraft.keepsSimulatorsForever)
         #expect(reopened.poolDraft.capacityInput == "2")
+        #expect(reopened.poolDraft.macOSInput == "1")
+        #expect(reopened.poolDraft.checksInput == "3")
     }
 
     @Test func retentionRefreshPreservesEditsAndShowsExternalChanges() async throws {
@@ -110,7 +136,8 @@ struct HostSettingsTests {
         await settings.applyPoolConfiguration()
 
         #expect(settings.saveError == nil)
-        #expect(try settings.pool.configuration() == .init(maximumConcurrentJobs: 2, simulatorRetention: .idleTimeout(minutes: 30)))
+        let saved = try #require(try settings.pool.configuration())
+        #expect(saved.maximumConcurrentJobs == 2 && saved.simulatorRetention == .idleTimeout(minutes: 30))
         #expect(settings.poolDraft.capacityInput == "2")
     }
 
@@ -172,7 +199,7 @@ struct HostSettingsTests {
         let settings = model(at: root)
         await settings.refreshPoolStatus()
         await settings.applyPoolConfiguration()
-        for input in ["0", "-1", "1.5", ""] {
+        for input in ["-1", "1.5", ""] {
             settings.poolDraft.capacityInput = input
             await settings.applyPoolConfiguration()
             #expect(settings.saveError != nil)

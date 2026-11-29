@@ -16,7 +16,7 @@ struct HostSettingsServiceTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let service = service(at: root)
         let empty = await service.getSettings(scope: .pool)
-        #expect(empty.settings.count == 2)
+        #expect(empty.settings.count == 4)
         #expect(empty.settings.allSatisfy { $0.value == .null && $0.readError == nil })
         #expect(!FileManager.default.fileExists(atPath: service.pool.directory.path()))
         try FileManager.default.createDirectory(at: service.pool.directory, withIntermediateDirectories: true)
@@ -30,10 +30,12 @@ struct HostSettingsServiceTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let service = service(at: root)
-        _ = try await service.update(.pool(maximumConcurrentJobs: 4, simulatorRetention: .forever))
+        _ = try await service.update(.pool(maximumConcurrentJobs: 4, simulatorRetention: .forever, macOSJobs: 1, checkJobs: 3))
         let result = try await service.update(.pool(maximumConcurrentJobs: 3, simulatorRetention: nil))
         #expect(result.state == "saved")
-        #expect(try service.pool.configuration() == .init(maximumConcurrentJobs: 3, simulatorRetention: .forever))
+        let saved = try #require(try service.pool.configuration())
+        #expect(saved.maximumConcurrentJobs == 3 && saved.simulatorRetention == .forever)
+        #expect(saved.macOSJobs == 1 && saved.checkJobs == 3)
 
         await #expect(throws: (any Error).self) {
             try await service.update(.pool(maximumConcurrentJobs: 8, simulatorRetention: .idleTimeout(minutes: 0)))

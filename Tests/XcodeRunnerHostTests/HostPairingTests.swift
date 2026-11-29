@@ -372,14 +372,15 @@ struct HostPairingTests {
         #expect(settings.report?.poolStatus?.configuration.maximumConcurrentJobs == HostInstallation.defaultMaximumConcurrentJobs)
         #expect(settings.poolDraft.capacityInput == String(HostInstallation.defaultMaximumConcurrentJobs))
 
-        settings.poolDraft.capacityInput = "0"
+        settings.poolDraft.capacityInput = "-1"
         await macs.applyPoolConfiguration(of: mac.id)
-        #expect(settings.saveError == "Enter a positive whole number of concurrent jobs.")
+        #expect(settings.saveError == "Enter a whole number of zero or more for each job limit.")
         settings.poolDraft.capacityInput = "3"
         settings.poolDraft.keepsSimulatorsForever = true
         await macs.applyPoolConfiguration(of: mac.id)
         #expect(settings.saveError == nil)
-        #expect(try managed.pool.configuration() == .init(maximumConcurrentJobs: 3, simulatorRetention: .forever))
+        let savedPool = try #require(try managed.pool.configuration())
+        #expect(savedPool.maximumConcurrentJobs == 3 && savedPool.simulatorRetention == .forever)
         #expect(settings.report?.poolStatus?.configuration.maximumConcurrentJobs == 3)
         // The Mac's own window shows the change, as it does for any change it did not make.
         #expect(managed.poolDraft.capacityInput == "3")
@@ -1004,9 +1005,9 @@ struct HostPairingTests {
         await dashboard.checkStatus(of: shown.id, at: try local(host.management.ports[shown.id]))
         let settings = try #require(dashboard.settings[shown.id])
 
-        settings.poolDraft.capacityInput = "0"
+        settings.poolDraft.capacityInput = "-1"
         await dashboard.applyPoolConfiguration(of: shown.id)
-        #expect(settings.saveError == "Enter a positive whole number of concurrent jobs.")
+        #expect(settings.saveError == "Enter a whole number of zero or more for each job limit.")
         settings.poolDraft.capacityInput = "2"
         #expect(await dashboard.applyPoolConfiguration(of: shown.id))
         #expect(try host.pool.configuration()?.maximumConcurrentJobs == 2)
@@ -1206,9 +1207,9 @@ struct HostPairingTests {
         // It changes the Mac through the host, with the checks of the Mac's own window.
         let settings = try #require(macs.settings(of: managed.id))
         #expect(settings.poolDraft.capacityInput == String(HostInstallation.defaultMaximumConcurrentJobs))
-        settings.poolDraft.capacityInput = "0"
+        settings.poolDraft.capacityInput = "-1"
         await macs.applyPoolConfiguration(of: managed.id)
-        #expect(settings.saveError == "Enter a positive whole number of concurrent jobs.")
+        #expect(settings.saveError == "Enter a whole number of zero or more for each job limit.")
         settings.poolDraft.capacityInput = "2"
         #expect(await macs.applyPoolConfiguration(of: managed.id))
         #expect(try runner.pool.configuration()?.maximumConcurrentJobs == 2)
@@ -1425,7 +1426,7 @@ struct HostPairingTests {
         try git("remote", "add", "origin", "git@github.com:owner/project.git", in: root)
         let workflows = root.appending(path: ".github/workflows")
         try FileManager.default.createDirectory(at: workflows, withIntermediateDirectories: true)
-        let shared = "jobs: {test: {runs-on: fast, steps: []}}"
+        let shared = "jobs: {test: {runs-on: [macOS, xcode-runnerkit-checks], steps: []}}"
         try Data(shared.utf8).write(to: workflows.appending(path: "shared.yml"))
         try Data().write(to: workflows.appending(path: "unrelated.yml"))
         let caller = #"""
@@ -1442,6 +1443,7 @@ struct HostPairingTests {
         #expect(workflow.repository == "owner/project")
         #expect(workflow.ref == "refs/heads/feature")
         #expect(workflow.localWorkflows == ["shared.yml": shared])
+        #expect(workflow.workloadLabel == "xcode-runnerkit-checks")
         try Data("shared.yml\n".utf8).write(to: root.appending(path: ".gitignore"))
         await #expect(throws: RemoteOperationFailure.self) {
             try await checkout.workflow(file: "../ci.yml", event: "push")

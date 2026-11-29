@@ -210,6 +210,9 @@ actor RunnerProvisioner {
                 Self.status(repository: $0, capacity: capacity, runners: [], problems: [.failed(error.localizedDescription)])
             } + unlinked.map { Self.removalStatus(repository: $0, problems: [.failed(error.localizedDescription)]) }
         }
+        let simulatorCapacity = capacity
+        let extraCapacity = inventory.additionalCapacity ?? [:]
+        let capacity = simulatorCapacity + extraCapacity.values.reduce(0, +)
         let initialScan = Self.localRunners(in: inventory)
         let initialLocal = initialScan.runners
         var snapshots: [Int: Result<[GitHubRunner], any Error>] = [:]
@@ -259,7 +262,8 @@ actor RunnerProvisioner {
         let sharedLabels = Self.commonCustomLabels(of: sharedRunners)
         // The Mac's own labels, and the labels of its earlier lists that its runners can still have. GitHub compares
         // labels without regard to case.
-        var macLabels = Set(inventory.labels.map { $0.lowercased() })
+        let workloadLabels = RunnerWorkload.allCases.map(\.rawValue)
+        var macLabels = Set(inventory.labels.map { $0.lowercased() }).subtracting(workloadLabels)
         let appliedLabels = Set(inventory.appliedLabels.map { $0.lowercased() })
         var retiredLabels = appliedLabels.subtracting(macLabels)
         // A runner whose installation stopped after it registered has labels, and is compared once it is installed.
@@ -305,9 +309,24 @@ actor RunnerProvisioner {
                 let jobNames = Set(local.compactMap { $0.job?.name })
                 jobRunners = remote.filter { jobNames.contains($0.name) }
                 // Existing runners get the Mac's labels and lose those that left its list. Their other labels stay.
+                let roles = local.reduce(into: [String: RunnerWorkload]()) { roles, runner in
+                    if let job = runner.job {
+                        roles[runner.name] = job.workloadLabel.flatMap(RunnerWorkload.init(rawValue:)) ?? .simulator
+                    } else if let registered = knownRunners.first(where: runner.matches) {
+                        // A new bootstrap can register before the next inventory refresh writes its job record.
+                        let labels = Self.customLabels(of: registered)
+                        roles[runner.name] = labels.contains("xcode-runnerkit") ? .simulator : RunnerWorkload(labels: labels.sorted())
+                    }
+                }
                 for runner in knownRunners {
                     let current = Self.customLabels(of: runner)
-                    let next = current.subtracting(retiredLabels).union(macLabels)
+                    var next = current.subtracting(retiredLabels).union(macLabels)
+                    if !extraCapacity.isEmpty {
+                        let kind = roles[runner.name, default: .simulator]
+                        next.subtract(workloadLabels)
+                        next.insert(kind.rawValue)
+                        if kind != .simulator { next.remove("xcode-runnerkit") }
+                    }
                     if next != current, remote.contains(where: { $0.id == runner.id }) {
                         try await client.setCustomLabels(next.sorted(), ofRunner: runner.id, in: repository, accessToken: token)
                     }
@@ -319,7 +338,8 @@ actor RunnerProvisioner {
                 hasItsLabels = true
                 runnersWithTheirLabels.formUnion(knownRunners.map(\.name))
                 let inheritedLabels = knownRunners.isEmpty ? sharedLabels : Self.commonCustomLabels(of: knownRunners)
-                let labels = Set(inheritedLabels).subtracting(retiredLabels).union(macLabels).union(["xcode-runnerkit"]).sorted()
+                let commonLabels = Set(inheritedLabels).subtracting(retiredLabels).union(macLabels)
+                    .subtracting(RunnerWorkload.allCases.map(\.rawValue)).subtracting(["xcode-runnerkit"])
                 let individualCount = local.count(where: { $0.hasIndividualService })
                 if individualCount > 0 {
                     problems.append(.individualServices(count: individualCount))
@@ -334,8 +354,13 @@ actor RunnerProvisioner {
 
                 // Report a change of policy even when every runner is already registered.
                 try await client.requireForkApproval(for: repository, accessToken: token)
-                let missing = max(0, capacity - knownRunners.count)
-                if missing > 0 {
+                let counts = Dictionary(grouping: knownRunners) { roles[$0.name, default: .simulator] }.mapValues(\.count)
+                let missing = RunnerWorkload.allCases.lazy.flatMap { kind in
+                    let desired = kind == .simulator ? simulatorCapacity : extraCapacity[kind.rawValue, default: 0]
+                    let actual = counts[kind, default: 0]
+                    return repeatElement(kind, count: max(0, desired - actual))
+                }
+                if !missing.isEmpty {
                     let archiveResult: Result<PreparedArchive, any Error>
                     if let archive {
                         archiveResult = archive
@@ -354,7 +379,10 @@ actor RunnerProvisioner {
                     let registrationToken = try await client.registrationToken(repository: repository, accessToken: token)
                     var nextSlot = 1
                     do {
-                        for index in 0..<missing {
+                        for (index, kind) in missing.enumerated() {
+                            var labels = commonLabels
+                            if kind == .simulator { labels.insert("xcode-runnerkit") }
+                            if !extraCapacity.isEmpty { labels.insert(kind.rawValue) }
                             try Task.checkCancellation()
                             if index > 0 {
                                 try await client.requireForkApproval(for: repository, accessToken: token)
@@ -377,7 +405,7 @@ actor RunnerProvisioner {
                             }
                             try await mac.install(InstallationRequest(
                                 repository: repository, runnerName: name, archive: prepared.url,
-                                sha256Checksum: prepared.checksum, registrationToken: registrationToken, labels: labels,
+                                sha256Checksum: prepared.checksum, registrationToken: registrationToken, labels: labels.sorted(),
                                 replaceRegistration: replaceRegistration
                             ))
                         }
@@ -527,7 +555,7 @@ actor RunnerProvisioner {
 
     private func configureJobRunner(_ runner: LocalRunner, repository: GitHubRepository, labels: [String]) async throws {
         // Older paired Macs continue to run their original service until they upgrade.
-        if runner.folder.supportsJobRegistration, runner.job?.labels != labels {
+        if runner.folder.supportsJobRegistration, runner.job?.labels != labels || (runner.job?.workloadLabel == nil && labels.contains(where: { RunnerWorkload(rawValue: $0) != nil })) {
             try await mac.configureJobRunner(runner.folder.name, repositoryID: repository.id, labels: labels)
         }
     }

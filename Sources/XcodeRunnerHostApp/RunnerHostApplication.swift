@@ -322,7 +322,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
     }
     private var runners: [URL: HostedRunner] = [:]
     private var serviceGroups: [String: Int32] = [:]
-    private let githubCapacity = GitHubJobCapacity()
+    private let githubCapacity = Dictionary(uniqueKeysWithValues: RunnerWorkload.allCases.map { ($0, GitHubJobCapacity()) })
     private let authorization: RunnerHostApplication.Authorization
     private let transport: RunnerHostApplication.Transport
     private let settings: HostSettingsModel
@@ -466,15 +466,18 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
         poolMonitoring = Task {
             while !Task.isCancelled {
                 await settings.refreshPoolStatus()
-                var listening: [Int: [String]] = [:]
-                for runner in runners.values where runner.state == .listening {
-                    listening[runner.registration.repositoryID, default: []].append(runner.registration.name)
+                for (kind, offers) in githubCapacity {
+                    var listening: [Int: [String]] = [:]
+                    for runner in runners.values where runner.state == .listening && (runner.registration.workloadLabel.flatMap(RunnerWorkload.init(rawValue:)) ?? .simulator) == kind {
+                        listening[runner.registration.repositoryID, default: []].append(runner.registration.name)
+                    }
+                    let status = kind == .simulator ? settings.poolStatus : settings.additionalPoolStatus[kind.rawValue]
+                    let freeSlots: Int
+                    if let status, !settings.isPaused, status.waitingJobCount == 0 {
+                        freeSlots = status.configuration.maximumConcurrentJobs - status.activeJobCount
+                    } else { freeSlots = 0 }
+                    offers.update(listening: listening, freeSlots: freeSlots)
                 }
-                let freeSlots: Int
-                if let status = settings.poolStatus, !settings.isPaused, status.waitingJobCount == 0 {
-                    freeSlots = status.configuration.maximumConcurrentJobs - status.activeJobCount
-                } else { freeSlots = 0 }
-                githubCapacity.update(listening: listening, freeSlots: freeSlots)
                 updatePoolMenuItem()
                 do { try await Task.sleep(for: .seconds(2)) }
                 catch { break }
@@ -540,8 +543,8 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
 
     private func updatePoolMenuItem() {
         dashboardItem?.isHidden = !canOpenDashboard
-        if let status = settings.poolStatus {
-            poolMenuItem?.title = "\(status.activeJobCount) running · Limit \(status.configuration.maximumConcurrentJobs)"
+        if let counts = settings.jobCounts {
+            poolMenuItem?.title = "\(counts.active) running · Limit \(counts.limit)"
         } else {
             poolMenuItem?.title = settings.poolError == nil ? "Execution pool not configured" : "Execution pool unavailable"
         }
@@ -630,9 +633,17 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
         let removed = try scan.directories.filter { try $0.isRemoved() }
         let requested = try scan.directories.filter { try $0.isHosted() && $0.hasRegistration() && !removed.contains($0) }
         var registrations: [URL: RunnerDirectory.JobRegistration] = [:]
+        var disabled: Set<URL> = []
         var problems: [URL: String] = [:]
+        let limits = try settings.pool.configuration()
         for runner in requested {
-            do { registrations[runner.url] = try runner.jobRegistration() }
+            do {
+                if let registration = try runner.jobRegistration() {
+                    let kind = registration.workloadLabel.flatMap(RunnerWorkload.init(rawValue:)) ?? .simulator
+                    if limits?.limit(for: kind) == 0 { disabled.insert(runner.url) }
+                    else { registrations[runner.url] = registration }
+                }
+            }
             catch { problems[runner.url] = error.localizedDescription }
         }
         for (directory, runner) in runners where settings.isPaused || registrations[directory] != runner.registration || runner.state == .stopped {
@@ -668,7 +679,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
             } else if let hosted = runners[runner.url] {
                 hosted.state
             } else {
-                individual.contains(runner.url) ? .individualService : (isPaused ? .paused : .starting)
+                individual.contains(runner.url) ? .individualService : (isPaused || disabled.contains(runner.url) ? .paused : .starting)
             }
             var problem = problems[runner.url] ?? runners[runner.url]?.problem
             if state == .starting, registrations[runner.url] == nil, settings.management.manager != nil {
@@ -779,8 +790,9 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
                 runners[directory.url]?.state = .listening
                 runners[directory.url]?.problem = nil
                 do {
-                    try await set.listen(pool: settings.pool, hasCapacity: {
-                        self.githubCapacity.offered.contains(name)
+                    let kind = registration.workloadLabel.flatMap(RunnerWorkload.init(rawValue:)) ?? .simulator
+                    try await set.listen(pool: kind.pool(in: settings.pool), hasCapacity: {
+                        self.githubCapacity[kind]?.offered.contains(name) == true
                     }, workerIsRunning: {
                         guard let group = self.serviceGroups[directory.name] else { return false }
                         return try Self.jobWorker(inGroup: group) != nil

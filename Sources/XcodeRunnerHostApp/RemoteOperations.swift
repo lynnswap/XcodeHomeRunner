@@ -240,11 +240,11 @@ final class RemoteOperations {
 
     private var workflowEngine: URL { installation.hostRoot.appending(path: "WorkflowEngine/act-0.2.98-xrk7/xrk-act") }
 
-    func labels(for workflow: WorkflowInvocation) async throws -> [String] {
+    func route(for workflow: WorkflowInvocation) async throws -> (labels: [String], workload: RunnerWorkload) {
         guard FileManager.default.isExecutableFile(atPath: workflowEngine.path) else {
             throw HostAvailability.unavailable("Install the workflow engine on this Mac with Scripts/install-workflow-engine.sh.")
         }
-        var labels = try installation.runnerLabels() + ["macOS", "macos-latest", "self-hosted", "xcode-runnerkit"]
+        var labels = try installation.runnerLabels() + RunnerWorkload.allCases.map(\.rawValue) + ["macOS", "macos-latest", "self-hosted", "xcode-runnerkit"]
         #if arch(arm64)
         labels.append("arm64")
         #else
@@ -262,14 +262,24 @@ final class RemoteOperations {
             throw RemoteOperationFailure("The workflow helper is missing.")
         }
         let encoded = try JSONEncoder().encode(workflow)
-        let plan = try await Subprocess.run(.path("/usr/bin/python3"),
-            arguments: .init([script.path, "plan", workflowEngine.path] + labels),
-            environment: environment, input: .string(String(decoding: encoded, as: UTF8.self)),
-            output: .string(limit: 1 << 20), error: .string(limit: 4096))
-        guard plan.terminationStatus.isSuccess else {
-            throw HostAvailability.unavailable((plan.standardOutput + plan.standardError).trimmingCharacters(in: .whitespacesAndNewlines))
+        let minimum = workflow.workloadLabel.flatMap(RunnerWorkload.init(rawValue:)) ?? .simulator
+        let groups = RunnerWorkload.allCases
+        for kind in groups.reversed() {
+            guard let index = groups.firstIndex(of: kind), groups[index...].contains(minimum) else { continue }
+            let allowed = labels.filter { label in
+                if label.lowercased() == "xcode-runnerkit" { return kind == .simulator }
+                guard let role = RunnerWorkload(rawValue: label.lowercased()) else { return true }
+                return groups[index...].contains(role)
+            }
+            let plan = try await Subprocess.run(.path("/usr/bin/python3"),
+                arguments: .init([script.path, "plan", workflowEngine.path] + allowed),
+                environment: environment, input: .string(String(decoding: encoded, as: UTF8.self)),
+                output: .string(limit: 1 << 20), error: .string(limit: 4096))
+            if plan.terminationStatus.isSuccess { return (allowed, kind) }
+            let message = (plan.standardOutput + plan.standardError).trimmingCharacters(in: .whitespacesAndNewlines)
+            if kind == .simulator || !message.contains("no native runner for label") { throw HostAvailability.unavailable(message) }
         }
-        return labels
+        throw HostAvailability.unavailable("No eligible workflow runner.")
     }
 
     /// Runs the command in the checkout and sends its output, its exit status, and its log and result bundles.
@@ -402,14 +412,22 @@ extension HostSettingsModel {
             guard let storage = operations.storage else { throw RemoteOperationFailure("Storage unavailable.") }
             try await RemoteOperations.requireStorage(storage)
             let defaults = try optionsForJobs()
+            let workload: RunnerWorkload
             if let workflow = operation.workflow {
-                labels = try await operations.labels(for: workflow)
+                (labels, workload) = try await operations.route(for: workflow)
             } else {
+                workload = operation.workload
                 labels = []
                 let jobXcode = try defaults.values(for: .environment)["DEVELOPER_DIR"]
                 try await operation.checkDestination(savedXcode: installation.developerDirectory(), jobXcode: jobXcode, allowRuntimeDownload: allowRuntimeDownload)
             }
-            reservation = try await pool.reserveAvailableSlot()
+            let selected = workload.pool(in: pool)
+            let configuration = try selected.configuration()
+            if configuration?.maximumConcurrentJobs == 0 {
+                throw HostAvailability.unavailable("\(HostPane.macName) has no slots enabled for \(workload.rawValue).")
+            }
+            let admission = configuration == nil ? pool : selected
+            reservation = try await admission.reserveAvailableSlot()
             busy = reservation == nil
         } catch HostAvailability.needsRuntimeDownload {
             needsDownload = true
@@ -517,6 +535,13 @@ extension RemoteOperations {
 }
 
 extension RemoteOperation {
+    var workload: RunnerWorkload {
+        let options = arguments.prefix { $0 != "--" }
+        if options.contains(where: { $0.hasPrefix("--simulator-runtime=") }) { return .simulator }
+        let destination = options.last { $0.hasPrefix("--destination=") }.map { String($0.dropFirst("--destination=".count)) }
+        return RunnerWorkload(destination: destination ?? "platform=macOS", additionalArguments: Array(arguments.dropFirst(options.count + 1)))
+    }
+
     /// The dashboard joins each option to its value, except for empty values, which ArgumentParser reads separately.
     func checkDestination(savedXcode: URL?, jobXcode: String? = nil, allowRuntimeDownload: Bool) async throws {
         let options = arguments.prefix { $0 != "--" }

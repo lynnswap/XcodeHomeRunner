@@ -1,4 +1,5 @@
 import Foundation
+import XcodeRunnerKit
 import XcodeRunnerHostSupport
 
 /// The Mac whose runner folders a provisioner reads and changes: this Mac, or a Mac that this host manages.
@@ -50,6 +51,8 @@ struct RunnerInventory: Codable, Sendable {
     let labels: [String]
     /// The labels of the Mac's earlier lists that its runners can still have.
     let appliedLabels: [String]
+    /// Absent on Macs that only admit jobs to their original execution pool.
+    var additionalCapacity: [String: Int]? = nil
 
     func folder(named name: String) -> RunnerFolder? { folders.first { $0.name == name } }
 }
@@ -157,7 +160,12 @@ struct LocalRunnerMac: RunnerMac {
                 .init(registrationFile: $0.directory.registrationFile.path(percentEncoded: false), reason: $0.error.localizedDescription)
             },
             entryNames: Set(scan.directories.map(\.name) + scan.unreadable.map(\.directory.name) + scan.otherEntries.map(\.lastPathComponent)),
-            labels: try installation.runnerLabels(), appliedLabels: try installation.appliedRunnerLabels()
+            labels: try installation.runnerLabels(), appliedLabels: try installation.appliedRunnerLabels(),
+            additionalCapacity: try Dictionary(uniqueKeysWithValues: RunnerWorkload.allCases.compactMap { kind -> (String, Int)? in
+                guard kind != .simulator,
+                      let configuration = try kind.pool(in: HostExecutionPool(directory: installation.poolDirectory)).configuration() else { return nil }
+                return (kind.rawValue, configuration.maximumConcurrentJobs)
+            })
         )
     }
 
@@ -172,7 +180,7 @@ struct LocalRunnerMac: RunnerMac {
     }
 
     func configureJobRunner(_ runner: String, repositoryID: Int, labels: [String]) throws {
-        try directory(named: runner).configureJobRunner(repositoryID: repositoryID, labels: labels)
+        try directory(named: runner).configureJobRunner(repositoryID: repositoryID, labels: labels, workloadLabel: RunnerWorkload(labels: labels).rawValue)
     }
 
     func retainRegistration(_ runner: String) throws { try directory(named: runner).clearUnregistering() }

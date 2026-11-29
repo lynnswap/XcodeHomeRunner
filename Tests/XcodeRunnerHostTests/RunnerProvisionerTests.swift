@@ -467,6 +467,24 @@ struct RunnerProvisionerTests {
         #expect(await client.archiveRequests == 0)
     }
 
+    @Test func registersMacOSWorkloadsSeparatelyFromExistingSimulatorRunners() async throws {
+        let (root, client, provisioner) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let base = HostExecutionPool(directory: HostInstallation(homeDirectory: root).poolDirectory)
+        try await client.addRunner(repository: firstRepository, identifier: 1, name: "existing",
+                                   labels: ["self-hosted", "macOS", "ARM64", "xcode-runnerkit"])
+        // A custom Mac label saved before workload routing must not move legacy Simulator jobs into the check queue.
+        try HostInstallation(homeDirectory: root).saveRunnerLabels([RunnerWorkload.checks.rawValue])
+        _ = try await base.configureHosted(maximumConcurrentJobs: 1, macOSJobs: 1, checkJobs: 3)
+        let first = try await provisioner.reconcile(repositories: [firstRepository], capacity: 1, token: "token")
+        #expect(first.first?.registeredCount == 5 && first.first?.desiredCount == 5)
+        _ = try await provisioner.reconcile(repositories: [firstRepository], capacity: 1, token: "token")
+        let requests = await client.installations
+        #expect(requests.count(where: { $0.labels.contains(RunnerWorkload.checks.rawValue) }) == 3)
+        #expect(requests.count(where: { $0.labels.contains(RunnerWorkload.macOS.rawValue) }) == 1)
+        #expect(requests.allSatisfy { !$0.labels.contains("xcode-runnerkit") })
+    }
+
     @MainActor @Test func oneFreeSlotIsOfferedToOneRepositoryAtATime() {
         let capacity = GitHubJobCapacity()
         let listeners = [1: ["first-a", "first-b"], 2: ["second"]]
@@ -504,7 +522,7 @@ struct RunnerProvisionerTests {
         try await client.addRunner(repository: secondRepository, identifier: 11, name: "starting")
         let installation = HostInstallation(homeDirectory: root)
         let directory = RunnerDirectory(url: installation.runnersRoot.appending(path: "starting"))
-        let name = try directory.configureJobRunner(repositoryID: secondRepository.id, labels: []).name
+        let name = try directory.configureJobRunner(repositoryID: secondRepository.id, labels: [], workloadLabel: nil).name
         try reservations.begin(directory, installation: installation)
         let statuses = try await provisioner.reconcile(repositories: [], unlinked: [secondRepository], capacity: 1, token: "access-token")
         #expect(statuses.first?.busyCount == 1)
@@ -524,7 +542,7 @@ struct RunnerProvisionerTests {
         try await client.addRunner(repository: GitHubRepository(id: 3, fullName: "example/Manual"), identifier: 21, name: "manual")
         let runners = HostInstallation(homeDirectory: root).runnersRoot
 
-        let jobName = try RunnerDirectory(url: runners.appending(path: "idle")).configureJobRunner(repositoryID: secondRepository.id, labels: []).name
+        let jobName = try RunnerDirectory(url: runners.appending(path: "idle")).configureJobRunner(repositoryID: secondRepository.id, labels: [], workloadLabel: nil).name
         let statuses = try await provisioner.reconcile(
             repositories: [firstRepository], unlinked: [secondRepository], capacity: 1, token: "access-token"
         )

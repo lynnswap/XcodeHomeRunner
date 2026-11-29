@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import XcodeRunnerKit
 
 struct ErrorText: View {
     let message: String
@@ -24,10 +25,22 @@ struct HostStatusRows: View {
                 Image(systemName: settings.stateSymbol).foregroundStyle(Color(nsColor: settings.stateTint))
             }
         }
-        LabeledContent("Xcode jobs") { Text(settings.jobSummary).monospacedDigit() }
+        if let simulator = settings.poolStatus, !settings.workloadStatuses.isEmpty {
+            count("Simulator jobs", simulator)
+            if let macOS = settings.workloadStatuses[RunnerWorkload.macOS.rawValue] { count("macOS builds and tests", macOS) }
+            if let checks = settings.workloadStatuses[RunnerWorkload.checks.rawValue] { count("Short checks", checks) }
+        } else {
+            LabeledContent("Xcode jobs") { Text(settings.jobSummary).monospacedDigit() }
+        }
         Text(settings.admissionMessage).font(.callout).foregroundStyle(.secondary)
         if let error = settings.storageError { ErrorText(error) }
         if let error = settings.poolError { ErrorText(error) }
+    }
+
+    private func count(_ label: LocalizedStringKey, _ status: HostExecutionPool.Status) -> some View {
+        LabeledContent(label) {
+            Text("\(status.activeJobCount) of \(status.configuration.maximumConcurrentJobs) in use").monospacedDigit()
+        }
     }
 }
 
@@ -46,11 +59,11 @@ extension HostSettingsReport {
             return slots.reason ?? slots.state.capitalized
         }
         guard hostState == .running else { return stateTitle }
-        guard let poolStatus, poolError == nil else { return isPaused ? "Paused" : jobSummary }
-        let running = poolStatus.activeJobCount
+        guard let counts = jobCounts, poolError == nil else { return isPaused ? "Paused" : jobSummary }
+        let running = counts.active
         if isPaused { return running == 0 ? "Paused" : "Paused · \(running) running" }
         guard running > 0 else { return "Idle" }
-        let limit = poolStatus.configuration.maximumConcurrentJobs
+        let limit = counts.limit
         if running > limit { return "\(running) running · Limit \(limit)" }
         return "\(running) of \(limit) slots in use"
     }

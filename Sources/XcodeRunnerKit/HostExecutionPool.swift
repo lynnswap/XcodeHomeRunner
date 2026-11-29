@@ -1,6 +1,41 @@
 import Darwin
 import Foundation
 
+/// The routing label is part of the registration: GitHub must select the queue before sending a job.
+package enum RunnerWorkload: String, CaseIterable, Sendable {
+    case simulator = "xcode-runnerkit-simulator"
+    case macOS = "xcode-runnerkit-macos"
+    case checks = "xcode-runnerkit-checks"
+
+    package init(labels: [String]) {
+        self = labels.compactMap { Self(rawValue: $0.lowercased()) }.first ?? .simulator
+    }
+
+    package init(destination: String, additionalArguments: [String]) {
+        let forwarded = additionalArguments.indices.compactMap { index -> String? in
+            let argument = additionalArguments[index]
+            if argument.hasPrefix("-destination=") { return String(argument.dropFirst("-destination=".count)) }
+            guard argument == "-destination", index + 1 < additionalArguments.count else { return nil }
+            return additionalArguments[index + 1]
+        }
+        self = ([destination] + forwarded).allSatisfy(Self.isMacDestination) ? .macOS : .simulator
+    }
+
+    private static func isMacDestination(_ destination: String) -> Bool {
+        let platform = destination.split(separator: ",").compactMap { part -> String? in
+            let field = part.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
+            guard field.count == 2, field[0] == "platform" || field[0] == "generic/platform" else { return nil }
+            return field[1]
+        }.first
+        return platform == "macOS"
+    }
+
+    package func pool(in base: HostExecutionPool) -> HostExecutionPool {
+        self == .simulator ? base : HostExecutionPool(root: base.directory, workload: self)
+    }
+
+}
+
 /// Shares an execution limit between cooperating processes on one Mac.
 ///
 /// Repository runners share one local directory. Its saved maximum limits new
@@ -8,9 +43,20 @@ import Foundation
 public struct HostExecutionPool: Sendable {
     /// The shared directory, with symlinks resolved when the pool is created.
     public let directory: URL
+    private let root: URL
+    private let workload: RunnerWorkload
+
+    fileprivate init(root: URL, workload: RunnerWorkload) {
+        self.root = root
+        self.workload = workload
+        directory = root.appending(path: workload.rawValue, directoryHint: .isDirectory)
+    }
+
     /// Refers to a pool directory without reading or configuring it.
     public init(directory: URL) {
-        self.directory = directory.resolvingSymlinksInPath()
+        root = directory.resolvingSymlinksInPath()
+        self.directory = root
+        workload = .simulator
     }
 
     /// How long a normally returned Simulator remains available for reuse.
@@ -44,6 +90,17 @@ public struct HostExecutionPool: Sendable {
     public struct Configuration: Sendable, Equatable, Codable {
         public var maximumConcurrentJobs: Int
         public var simulatorRetention: SimulatorRetention
+        // Absent in older pool files and in standalone execution pools.
+        package var macOSJobs: Int?
+        package var checkJobs: Int?
+
+        package func limit(for workload: RunnerWorkload) -> Int {
+            switch workload {
+            case .simulator: maximumConcurrentJobs
+            case .macOS: macOSJobs ?? 0
+            case .checks: checkJobs ?? 0
+            }
+        }
 
         public init(maximumConcurrentJobs: Int, simulatorRetention: SimulatorRetention = .idleTimeout(minutes: 20)) {
             self.maximumConcurrentJobs = maximumConcurrentJobs
@@ -51,7 +108,13 @@ public struct HostExecutionPool: Sendable {
         }
 
         fileprivate func validate() throws {
-            guard maximumConcurrentJobs > 0 else { throw ConfigurationError.invalidMaximumConcurrentJobs }
+            if macOSJobs != nil || checkJobs != nil {
+                let (builds, overflow) = maximumConcurrentJobs.addingReportingOverflow(macOSJobs ?? 0)
+                guard maximumConcurrentJobs >= 0, (macOSJobs ?? 0) >= 0, (checkJobs ?? 0) >= 0,
+                      !overflow, !builds.addingReportingOverflow(checkJobs ?? 0).overflow else {
+                    throw ConfigurationError.invalidWorkloadLimits
+                }
+            } else if maximumConcurrentJobs <= 0 { throw ConfigurationError.invalidMaximumConcurrentJobs }
             if case .idleTimeout(let minutes) = simulatorRetention, minutes <= 0 {
                 throw ConfigurationError.invalidSimulatorRetention
             }
@@ -76,7 +139,7 @@ public struct HostExecutionPool: Sendable {
     package func status(waitForLock: Bool) async throws -> Status? {
         let coordinator: FileHandle
         do {
-            coordinator = try Self.open(directory.appending(path: "pool.lock"), create: false)
+            coordinator = try Self.open(root.appending(path: "pool.lock"), create: false)
         } catch let error as NSError where error.domain == NSPOSIXErrorDomain && error.code == Int(ENOENT) {
             return nil
         }
@@ -84,6 +147,9 @@ public struct HostExecutionPool: Sendable {
             if waitForLock { try await Self.lock(coordinator) }
             else if try !Self.tryLock(coordinator) { throw POSIXError(.EWOULDBLOCK) }
             guard let configuration = try configuration() else { return nil }
+            if workload != .simulator && !FileManager.default.fileExists(atPath: directory.path) {
+                return Status(configuration: configuration, activeJobCount: 0, waitingJobCount: 0)
+            }
             let waiters = try inspectWaiters()
             return try Status(
                 configuration: configuration, activeJobCount: inspectSlots().activeJobCount,
@@ -94,6 +160,12 @@ public struct HostExecutionPool: Sendable {
 
     /// Reads saved settings without creating the pool or migrating its files.
     public func configuration() throws -> Configuration? {
+        if workload != .simulator {
+            guard var shared = try HostExecutionPool(directory: root).configuration(),
+                  shared.macOSJobs != nil || shared.checkJobs != nil else { return nil }
+            shared.maximumConcurrentJobs = shared.limit(for: workload)
+            return shared
+        }
         let data: Data
         do {
             data = try Data(contentsOf: directory.appending(path: "configuration.json"))
@@ -126,17 +198,25 @@ public struct HostExecutionPool: Sendable {
     }
 
     @discardableResult
+    package func configureHosted(maximumConcurrentJobs: Int? = nil, macOSJobs: Int? = nil, checkJobs: Int? = nil,
+                                 simulatorRetention: SimulatorRetention? = nil, defaultMaximum: Int? = nil) async throws -> Configuration {
+        try await configure(maximumConcurrentJobs: maximumConcurrentJobs, simulatorRetention: simulatorRetention,
+                            executableURL: URL(filePath: "/usr/bin/xcrun"), macOSJobs: macOSJobs, checkJobs: checkJobs, hosted: true, defaultMaximum: defaultMaximum)
+    }
+
+    @discardableResult
     func configure(
-        maximumConcurrentJobs: Int? = nil, simulatorRetention: SimulatorRetention? = nil, executableURL: URL
+        maximumConcurrentJobs: Int? = nil, simulatorRetention: SimulatorRetention? = nil, executableURL: URL,
+        macOSJobs: Int? = nil, checkJobs: Int? = nil, hosted: Bool = false, defaultMaximum: Int? = nil
     ) async throws -> Configuration {
         try Task.checkCancellation()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let coordinator = try Self.open(directory.appending(path: "pool.lock"))
-        let saved: Configuration
+        let coordinator = try Self.open(root.appending(path: "pool.lock"))
+        var saved: Configuration
         do {
             try await Self.lock(coordinator)
             let current = try configuration()
-            guard let capacity = maximumConcurrentJobs ?? current?.maximumConcurrentJobs else {
+            guard let capacity = maximumConcurrentJobs ?? current?.maximumConcurrentJobs ?? defaultMaximum else {
                 throw ConfigurationError.notConfigured(directory: directory)
             }
             saved = Configuration(
@@ -144,6 +224,8 @@ public struct HostExecutionPool: Sendable {
                 simulatorRetention: try simulatorRetention ?? current?.simulatorRetention
                     ?? legacySimulatorRetention() ?? .idleTimeout(minutes: 20)
             )
+            saved.macOSJobs = macOSJobs ?? current?.macOSJobs ?? (hosted ? 0 : nil)
+            saved.checkJobs = checkJobs ?? current?.checkJobs ?? (hosted ? 0 : nil)
             try saved.validate()
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.sortedKeys]
@@ -325,6 +407,19 @@ public struct HostExecutionPool: Sendable {
         return URL(filePath: String(decoding: path.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self))
     }
 
+    /// A direct submission may reserve any of this host's queues. Validate the descriptor in the owning pool.
+    package func useHostedSlot(_ descriptor: Int32) throws {
+        let directory = try Self.slotFile(descriptor).deletingLastPathComponent().standardizedFileURL.path
+        guard let owner = RunnerWorkload.allCases.map({ $0.pool(in: self) }).first(where: { $0.directory.standardizedFileURL.path == directory }) else {
+            throw CocoaError(.fileReadInvalidFileName)
+        }
+        try owner.useInheritedSlot(descriptor)
+    }
+
+    package func workloadForGitHubJob(_ job: String) throws -> RunnerWorkload? {
+        try RunnerWorkload.allCases.first { try $0.pool(in: self).hasGitHubJob(job) }
+    }
+
     /// Confirms that the inherited descriptor holds a slot of this pool before using it for the build.
     package func useInheritedSlot(_ descriptor: Int32) throws {
         let file = try Self.slotFile(descriptor)
@@ -339,12 +434,17 @@ public struct HostExecutionPool: Sendable {
     }
 
     private func claimSlot(for waiter: Waiter?) async throws -> FileHandle? {
-        let coordinator = try Self.open(directory.appending(path: "pool.lock"))
+        let coordinator = try Self.open(root.appending(path: "pool.lock"))
         return try await Self.withHandle(coordinator) {
             try await Self.lock(coordinator)
             guard let configuration = try configuration() else {
                 throw ConfigurationError.notConfigured(directory: directory)
             }
+            if configuration.maximumConcurrentJobs == 0 {
+                if waiter != nil { throw ConfigurationError.disabled(directory) }
+                return nil
+            }
+            if workload != .simulator { try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true) }
             let slots = try inspectSlots()
             guard slots.activeJobCount < configuration.maximumConcurrentJobs else { return nil }
             let waiters = try inspectWaiters()
@@ -369,7 +469,7 @@ public struct HostExecutionPool: Sendable {
     }
 
     private func registerWaiter() async throws -> (waiter: Waiter, ownership: FileHandle) {
-        let coordinator = try Self.open(directory.appending(path: "pool.lock"))
+        let coordinator = try Self.open(root.appending(path: "pool.lock"))
         return try await Self.withHandle(coordinator) {
             try await Self.lock(coordinator)
             guard try configuration() != nil else { throw ConfigurationError.notConfigured(directory: directory) }
@@ -476,13 +576,17 @@ public struct HostExecutionPool: Sendable {
 
     public enum ConfigurationError: Error, LocalizedError {
         case invalidMaximumConcurrentJobs
+        case invalidWorkloadLimits
         case invalidSimulatorRetention
+        case disabled(URL)
         case notConfigured(directory: URL)
         case invalidStoredConfiguration(directory: URL)
         case invalidStoredWaiter(URL)
 
         public var errorDescription: String? {
             switch self {
+            case .disabled(let directory): return "Jobs are disabled in the pool at \(directory.path)."
+            case .invalidWorkloadLimits: return "Job limits must be nonnegative and their total must fit in an integer."
             case .invalidMaximumConcurrentJobs:
                 return "The maximum concurrent job count must be positive."
             case .invalidSimulatorRetention:
