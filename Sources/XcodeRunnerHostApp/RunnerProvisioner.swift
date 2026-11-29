@@ -147,7 +147,7 @@ actor RunnerProvisioner {
         installerURL: URL,
         reservations: GitHubJobReservations = .init(),
         client: any RunnerProvisioningClient = GitHubClient(),
-        detectEnvironment: @escaping @Sendable (HostInstallation) async throws -> [String] = RunnerEnvironment.detect,
+        detectEnvironment: @escaping @Sendable (HostInstallation) async throws -> [String] = { try await RunnerEnvironment.detect($0) },
         hostName: @autoclosure @escaping @Sendable () -> String = ProcessInfo.processInfo.hostName,
         prepareArchive: (@Sendable (GitHubRunnerDownload) async throws -> URL)? = nil,
         installRunner: (@Sendable (InstallationRequest) async throws -> Void)? = nil
@@ -279,7 +279,7 @@ actor RunnerProvisioner {
             do { return try folder.incompleteInstallationOwner() != nil } catch { return true }
         }
         var labelProblems: [RunnerProvisioningProblem] = []
-        if inventory.environmentError == nil, !macLabels.isSubset(of: appliedLabels) {
+        if !macLabels.isSubset(of: appliedLabels) {
             // A label is recorded before a runner gets it, so that it can be removed after it leaves the list.
             do {
                 try await mac.markLabelsApplied(appliedLabels.union(macLabels).sorted())
@@ -298,6 +298,7 @@ actor RunnerProvisioner {
             var knownRunners: [GitHubRunner] = []
             var jobRunners: [GitHubRunner] = []
             var problems = initialScan.problems + labelProblems
+            if let error = inventory.environmentError { problems.append(.failed(error)) }
             var hasItsLabels = false
             defer {
                 if !hasItsLabels { everyRunnerHasItsLabels = false }
@@ -309,7 +310,6 @@ actor RunnerProvisioner {
                 guard let ownership = localOwnership[repository.id] else { throw CancellationError() }
                 var local = try ownership.get()
                 knownRunners = Self.managedRunners(local: local, remote: remote)
-                if let error = inventory.environmentError { throw HostSettingsError(error) }
                 for runner in local where knownRunners.contains(where: runner.matches) {
                     if try runner.folder.supportsJobRegistration && runner.folder.unregisteringRepository() == String(repository.id) {
                         try await mac.retainRegistration(runner.folder.name)
@@ -452,7 +452,7 @@ actor RunnerProvisioner {
         // not compare can still have one: its registration could not be read, or its repository was not reconciled.
         // If this record is not written, the next call finds nothing to change on the runners and writes it then.
         let hostedRunners = Set(initialLocal.filter { $0.isHosted && !$0.hasIndividualService }.map(\.name))
-        if inventory.environmentError == nil, everyRunnerHasItsLabels, initialScan.problems.isEmpty, !installationsArePending,
+        if everyRunnerHasItsLabels, initialScan.problems.isEmpty, !installationsArePending,
            hostedRunners.isSubset(of: runnersWithTheirLabels), !retiredLabels.isEmpty {
             try? await mac.markLabelsApplied(macLabels.sorted())
         }

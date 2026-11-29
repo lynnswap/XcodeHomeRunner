@@ -240,7 +240,7 @@ final class RemoteOperations {
 
     private var workflowEngine: URL { installation.hostRoot.appending(path: "WorkflowEngine/act-0.2.98-xrk7/xrk-act") }
 
-    func route(for workflow: WorkflowInvocation) async throws -> (labels: [String], workload: RunnerWorkload) {
+    func route(for workflow: WorkflowInvocation, jobXcode: String? = nil) async throws -> (labels: [String], workload: RunnerWorkload) {
         guard FileManager.default.isExecutableFile(atPath: workflowEngine.path) else {
             throw HostAvailability.unavailable("Install the workflow engine on this Mac with Scripts/install-workflow-engine.sh.")
         }
@@ -254,7 +254,7 @@ final class RemoteOperations {
             .inherit.updating(["DEVELOPER_DIR": $0.path])
         } ?? .inherit
         labels = labels.filter { !RunnerEnvironment.isVersionLabel($0.lowercased()) }
-        labels += try await RunnerEnvironment.detect(installation)
+        labels += try await RunnerEnvironment.detect(installation, jobXcode: jobXcode)
         guard let script = Bundle.module.url(forResource: "run-workflow", withExtension: "py") else {
             throw RemoteOperationFailure("The workflow helper is missing.")
         }
@@ -412,7 +412,7 @@ extension HostSettingsModel {
             let defaults = try optionsForJobs()
             let workload: RunnerWorkload
             if let workflow = operation.workflow {
-                (labels, workload) = try await operations.route(for: workflow)
+                (labels, workload) = try await operations.route(for: workflow, jobXcode: defaults.values(for: .environment)["DEVELOPER_DIR"])
             } else {
                 workload = operation.workload
                 labels = []

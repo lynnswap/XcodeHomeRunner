@@ -385,7 +385,9 @@ final class MacPaneModel: PaneSaving {
                 if await macs.applyPoolConfiguration(of: id) { await registrationsChanged() }
             case (.listed(let macs, let id), .runnerLabels):
                 if await macs.saveRunnerLabels(of: id) { await registrationsChanged() }
-            case (.listed(let macs, let id), .xcode): await macs.saveXcodeSelection(of: id)
+            case (.listed(let macs, let id), .xcode):
+                await macs.saveXcodeSelection(of: id)
+                await registrationsChanged()
             case (.listed(let macs, let id), .buildService): await macs.saveBuildService(of: id)
             case (.listed(let macs, let id), .storage): await macs.saveStorageDirectory(of: id)
             }

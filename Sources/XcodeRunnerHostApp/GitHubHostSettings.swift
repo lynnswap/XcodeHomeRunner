@@ -75,7 +75,7 @@ final class GitHubHostSettings {
     var canDisconnect: Bool { !isBusy && !isLoadingRepositories }
 
     init(
-        detectEnvironment: @escaping @Sendable (HostInstallation) async throws -> [String] = RunnerEnvironment.detect,
+        detectEnvironment: @escaping @Sendable (HostInstallation) async throws -> [String] = { try await RunnerEnvironment.detect($0) },
         installation: HostInstallation, pool: HostExecutionPool, app: GitHubApp = .xcodeHomeRunner,
         client: GitHubClient = .init(), authentication: GitHubAuthentication? = nil, provisioner: RunnerProvisioner? = nil,
         openURL: @escaping @MainActor (URL) -> Bool = { NSWorkspace.shared.open($0) }

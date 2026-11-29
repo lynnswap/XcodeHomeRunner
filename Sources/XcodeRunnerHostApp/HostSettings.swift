@@ -529,10 +529,15 @@ final class HostSettingsModel: HostSettingsDisplay {
         // Reading status leaves an unconfigured pool unchanged.
         self.pool = HostExecutionPool(directory: installation.poolDirectory)
         self.settingsService = HostSettingsService(installation: installation, pool: pool, installedXcodes: installedXcodes)
-        self.github = github ?? GitHubHostSettings(installation: installation, pool: pool)
-        self.management = management ?? HostManagement(
+        let hostManagement = management ?? HostManagement(
             store: KeychainSecretStore.managingHost(hostRoot: installation.hostRoot), name: HostPane.macName
         )
+        self.management = hostManagement
+        self.github = github ?? GitHubHostSettings(detectEnvironment: { installation in
+            let owner = await hostManagement.manager?.id
+            let defaults = try installation.jobOptionsRecord().options(managedBy: owner)
+            return try await RunnerEnvironment.detect(installation, jobXcode: defaults.values(for: .environment)["DEVELOPER_DIR"])
+        }, installation: installation, pool: pool)
         self.managedMacs = managedMacs ?? PairedMacs(
             store: KeychainSecretStore.managedMacs(hostRoot: installation.hostRoot), name: HostPane.macName, role: .manager
         )
@@ -774,8 +779,10 @@ final class HostSettingsModel: HostSettingsDisplay {
     func saveXcodeSelection() async {
         guard !isSavingXcode else { return }
         do {
+            let previous = savedDeveloperDirectory
             try saveDeveloperDirectory(xcodeSelectionInput.isEmpty ? nil : xcodeSelectionInput)
             xcodeSaveError = nil
+            if savedDeveloperDirectory != previous { await github.synchronize() }
         } catch {
             xcodeSaveError = error.localizedDescription
         }
@@ -1050,7 +1057,7 @@ final class HostSettingsModel: HostSettingsDisplay {
         guard case .settings = answer else { return }
         let registrationsChanged = switch request {
         case .configurePool(let changes): changes.changesLimits
-        case .saveRunnerLabels: true
+        case .saveRunnerLabels, .saveXcode, .saveJobOptions: true
         default: false
         }
         if registersRunners, registrationsChanged { await github.synchronize() }

@@ -51,29 +51,25 @@ enum RunnerEnvironment {
         return labels
     }
 
-    static func detect(_ installation: HostInstallation) async throws -> [String] {
-        let selection = try installation.developerDirectory()
+    static func detect(_ installation: HostInstallation, jobXcode: String? = nil) async throws -> [String] {
+        let directory = try jobXcode ?? installation.developerDirectory()?.path
         let installed = InstalledXcode.installed().map(\.version)
-        let environment: Subprocess.Environment = selection.map {
-            .inherit.updating(["DEVELOPER_DIR": $0.path])
-        } ?? .inherit
+        let environment: Subprocess.Environment = directory.map { .inherit.updating(["DEVELOPER_DIR": $0]) } ?? .inherit
         let xcode = try await Subprocess.run(.path("/usr/bin/xcodebuild"), arguments: ["-version"], environment: environment,
-                                             output: .string(limit: 4096), error: .string(limit: 4096))
-        if !xcode.terminationStatus.isSuccess && (selection != nil || !installed.isEmpty) {
-            throw HostSettingsError(xcode.standardError)
-        }
-        let version = xcode.standardOutput.split(separator: "\n").first { $0.hasPrefix("Xcode ") }
+            output: .string(limit: 4096), error: .string(limit: 4096))
+        let selected = xcode.standardOutput.split(separator: "\n").first { $0.hasPrefix("Xcode ") }
             .flatMap { $0.split(whereSeparator: \.isWhitespace).dropFirst().first }.map(String.init)
         var runtimes: [Runtime] = []
-        if version != nil {
+        if xcode.terminationStatus.isSuccess, selected != nil {
             let simctl = try await Subprocess.run(.path("/usr/bin/xcrun"), arguments: ["simctl", "list", "runtimes", "--json"],
                 environment: environment, output: .bytes(limit: 1 << 22), error: .string(limit: 4096))
-            guard simctl.terminationStatus.isSuccess else { throw HostSettingsError(simctl.standardError) }
-            struct Listing: Decodable { let runtimes: [Runtime] }
-            runtimes = try JSONDecoder().decode(Listing.self, from: Data(simctl.standardOutput)).runtimes
+            if simctl.terminationStatus.isSuccess {
+                struct Listing: Decodable { let runtimes: [Runtime] }
+                runtimes = try JSONDecoder().decode(Listing.self, from: Data(simctl.standardOutput)).runtimes
+            }
         }
-        return labels(macOS: ProcessInfo.processInfo.operatingSystemVersion, selected: version,
-                      installed: installed, runtimes: runtimes).sorted()
+        // macOS and other installed Xcodes can still serve jobs when the chosen toolchain or simctl is unavailable.
+        return labels(macOS: ProcessInfo.processInfo.operatingSystemVersion, selected: selected, installed: installed, runtimes: runtimes).sorted()
     }
 }
 
@@ -247,7 +243,10 @@ struct LocalRunnerMac: RunnerMac {
         )
         do { inventory.environmentLabels = try await detectEnvironment(installation) }
         catch is CancellationError { throw CancellationError() }
-        catch { inventory.environmentError = error.localizedDescription }
+        catch {
+            inventory.environmentLabels = inventory.appliedLabels.filter(RunnerEnvironment.isVersionLabel)
+            inventory.environmentError = error.localizedDescription
+        }
         return inventory
     }
 
