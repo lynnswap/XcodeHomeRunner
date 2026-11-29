@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 import Subprocess
@@ -10,6 +11,7 @@ public struct XcodeRunner: Sendable {
     /// The path is passed directly to each xcodebuild child process. It does not
     /// require a launchd environment setting or restarting the calling process.
     public var buildServiceExecutableURL: URL?
+    package var packageWorkspacesDirectory: URL?
     public var executionPool: HostExecutionPool?
     /// A shared Simulator pool. When nil, runs use executionPool.simulatorPool,
     /// or SimulatorPool.defaultDirectory when no execution pool is configured.
@@ -143,6 +145,7 @@ public struct XcodeRunner: Sendable {
         var executionError: (any Error)?
         var cleanupErrors: [any Error] = []
         var log: FileHandle?
+        var packageWorkspace: PackageWorkspace?
         do {
             try Data().write(to: logURL)
             let handle = try FileHandle(forWritingTo: logURL)
@@ -155,15 +158,37 @@ public struct XcodeRunner: Sendable {
             if let buildServiceExecutableURL {
                 environment["SWBBUILDSERVICE_PATH"] = buildServiceExecutableURL.path(percentEncoded: false)
             }
+            if let packageWorkspacesDirectory, request.derivedDataDirectory == nil, !request.arguments.contains(where: {
+                $0 == "-clonedSourcePackagesDirPath" || $0.hasPrefix("-clonedSourcePackagesDirPath=")
+                    || $0 == "-derivedDataPath" || $0.hasPrefix("-derivedDataPath=")
+            }), let file = request.source.resolvedVersionsFile, let pins = try? Data(contentsOf: file),
+               let graph = try? JSONDecoder().decode(PackageWorkspace.Pins.self, from: pins) {
+                let key = SHA256.hash(data: pins).map { String(format: "%02x", $0) }.joined()
+                if graph.pins.allSatisfy({ $0.state.revision != nil }) {
+                    packageWorkspace = try PackageWorkspace.acquire(in: packageWorkspacesDirectory, key: key, pins: graph)
+                } else {
+                    PackageWorkspace.removeIdleGenerations(in: packageWorkspacesDirectory, keeping: key)
+                }
+            }
+            if let packageWorkspace {
+                try Self.createDirectory(derived, ifMissing: true)
+                try FileManager.default.createSymbolicLink(at: derived.appending(path: "SourcePackages"), withDestinationURL: packageWorkspace.directory)
+            }
+            let packageArguments = packageWorkspace.map { ["-clonedSourcePackagesDirPath", $0.directory.path(percentEncoded: false)] } ?? []
             var cacheSettings: [String: String] = [:]
             var commandSource = request.source
             var commandDerivedData = derived
-            if let cache = request.compilationCache {
+            if var cache = request.compilationCache {
+                if let packageWorkspace {
+                    cache.prefixMappings.append(.init(source: packageWorkspace.directory, replacement: "/^xcodeRunnerDerivedData/SourcePackages"))
+                }
                 if let parent = cache.parentDirectory {
                     try Self.createDirectory(parent, ifMissing: true)
                 }
                 try Self.createDirectory(cache.directory, ifMissing: true)
-                try FileManager.default.createDirectory(at: derived, withIntermediateDirectories: request.derivedDataDirectory != nil)
+                if packageWorkspace == nil {
+                    try FileManager.default.createDirectory(at: derived, withIntermediateDirectories: request.derivedDataDirectory != nil)
+                }
                 commandSource = try request.source.canonicalized()
                 commandDerivedData = try derived.compilerCanonicalURL()
                 cacheSettings = cache.buildSettings(sourceDirectory: commandSource.workingDirectory, derivedDataDirectory: commandDerivedData)
@@ -177,7 +202,7 @@ public struct XcodeRunner: Sendable {
                 "-destination", destination,
                 "-derivedDataPath", commandDerivedData.path(percentEncoded: false),
                 "-resultBundlePath", bundleURL.path(percentEncoded: false),
-            ] + assignments(cacheSettings) + request.arguments + assignments(request.buildSettings)
+            ] + packageArguments + assignments(cacheSettings) + request.arguments + assignments(request.buildSettings)
 
             var options = PlatformOptions()
             options.createSession = true
@@ -185,11 +210,14 @@ public struct XcodeRunner: Sendable {
             options.teardownSequence = [
                 .send(signal: .kill, toProcessGroup: true, allowedDurationToNextStep: .zero),
             ]
-            if let inheritedLeaseDescriptor {
-                // A surviving xcodebuild must retain its Simulator lease after its parent exits.
+            let leases = [inheritedLeaseDescriptor, packageWorkspace?.lock.fileDescriptor, packageWorkspace?.generation.fileDescriptor].compactMap { $0 }
+            if !leases.isEmpty {
+                // An xcodebuild that outlives its parent still owns its Simulator and package working copies.
                 options.preSpawnProcessConfigurator = { _, fileActions in
-                    let error = posix_spawn_file_actions_addinherit_np(&fileActions, inheritedLeaseDescriptor)
-                    guard error == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(error)) }
+                    for descriptor in leases {
+                        let error = posix_spawn_file_actions_addinherit_np(&fileActions, descriptor)
+                        guard error == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(error)) }
+                    }
                 }
             }
             for attempt in 0..<2 {
@@ -240,6 +268,11 @@ public struct XcodeRunner: Sendable {
             executionError = error
         }
 
+        if status == .exited(0) {
+            do { try await packageWorkspace?.complete() } catch { cleanupErrors.append(error) }
+        }
+        do { try packageWorkspace?.lock.close() } catch { cleanupErrors.append(error) }
+        do { try packageWorkspace?.generation.close() } catch { cleanupErrors.append(error) }
         do { try log?.close() } catch { cleanupErrors.append(error) }
         let result = XcodeBuildResult(
             status: status,
@@ -260,10 +293,188 @@ public struct XcodeRunner: Sendable {
     /// Running at execution time, after any wait for a pool slot, this fails the
     /// operation when a removable volume holding the parent has gone, instead of
     /// recreating its folders on the startup volume.
-    private static func createDirectory(_ url: URL, ifMissing: Bool) throws {
+    fileprivate static func createDirectory(_ url: URL, ifMissing: Bool) throws {
         guard mkdir(url.path(percentEncoded: false), 0o700) != 0 else { return }
         let code = errno
         if ifMissing && code == EEXIST { return }
         throw NSError(domain: NSPOSIXErrorDomain, code: Int(code), userInfo: [NSURLErrorKey: url])
+    }
+}
+
+/// The first successful operation populates the seed in its final location. Its Git object
+/// directories remain at those paths for as long as any cloned working copy can reference them.
+private struct PackageWorkspace {
+    let directory: URL
+    let lock: FileHandle
+    let generation: FileHandle
+
+    struct Pins: Decodable {
+        struct Pin: Decodable {
+            let identity: String
+            let state: State
+            struct State: Decodable { let revision: String? }
+        }
+        let pins: [Pin]
+    }
+
+    let seed: URL
+    let dirty: URL
+    let pins: Pins
+
+    func complete() async throws {
+        // A build phase can edit a dependency. Keep only clean working copies at the submitted pins.
+        // Unsupported checkout layouts stay disposable; the build's own result is already known.
+        guard !FileManager.default.fileExists(atPath: directory.appending(path: "registry/downloads").path),
+              await hasCleanCheckouts(), try discardExpandedArtifacts() else { return }
+        // Each successful job can publish its working copy. The first link wins, and that
+        // directory stays read-only at the path recorded in Git alternates and origin URLs.
+        if symlink(directory.lastPathComponent, seed.path) != 0, errno != EEXIST {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [NSURLErrorKey: seed])
+        }
+        try FileManager.default.removeItem(at: dirty)
+    }
+
+    private func hasCleanCheckouts() async -> Bool {
+        let checkouts = directory.appending(path: "checkouts")
+        let entries: [URL]
+        do { entries = try FileManager.default.contentsOfDirectory(at: checkouts, includingPropertiesForKeys: nil) }
+        catch let error as CocoaError where error.code == .fileReadNoSuchFile { return pins.pins.allSatisfy { $0.state.revision == nil } }
+        catch { return false }
+        for checkout in entries {
+            guard let revision = pins.pins.first(where: { $0.identity.lowercased() == checkout.lastPathComponent.lowercased() })?.state.revision else { return false }
+            let result = try? await Subprocess.run(.path("/usr/bin/git"),
+                arguments: ["--no-optional-locks", "-C", checkout.path, "status", "--porcelain=v2", "--branch",
+                            "--ignored", "--untracked-files=normal", "--ignore-submodules=none"],
+                output: .string(limit: 8192), error: .discarded)
+            guard let result, result.terminationStatus.isSuccess else { return false }
+            // git status omits tracked files marked assume-unchanged or skip-worktree.
+            let limit = 4 * 1024 * 1024
+            let index = try? await Subprocess.run(.path("/usr/bin/git"),
+                arguments: ["-C", checkout.path, "ls-files", "-v", "-z"], output: .bytes(limit: limit), error: .discarded)
+            guard let index, index.terminationStatus.isSuccess, index.standardOutput.count < limit,
+                  index.standardOutput.split(separator: 0).allSatisfy({ $0.first == UInt8(ascii: "H") }) else { return false }
+            let lines = result.standardOutput.split(separator: "\n")
+            if !lines.contains("# branch.oid " + revision) || lines.contains(where: { !$0.hasPrefix("# ") }) { return false }
+        }
+        return true
+    }
+
+    static func acquire(in project: URL, key: String, pins: Pins) throws -> Self {
+        let manager = FileManager.default
+        try XcodeRunner.createDirectory(project.deletingLastPathComponent(), ifMissing: true)
+        try XcodeRunner.createDirectory(project, ifMissing: true)
+        let descriptor = open(project.appending(path: key + ".lock").path, O_RDONLY | O_CREAT | O_SHLOCK | O_CLOEXEC, 0o600)
+        guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        let generation = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        let root = project.appending(path: key)
+        try XcodeRunner.createDirectory(root, ifMissing: true)
+        // Retirement is best-effort. Busy or undeletable old generations can be retried after this build.
+        removeIdleGenerations(in: project, keeping: key)
+        let seed = root.appending(path: "Seed")
+        var index = 0
+        while true {
+            let name = String(index)
+            index += 1
+            guard let lock = try lock(in: root, name: name) else { continue }
+            let frozen: String?
+            do { frozen = try manager.destinationOfSymbolicLink(atPath: seed.path) }
+            catch let error as CocoaError where error.code == .fileReadNoSuchFile { frozen = nil }
+            if frozen == name {
+                try lock.close()
+                continue
+            }
+            let destination = root.appending(path: name)
+            let dirty = root.appending(path: name + ".in-use")
+            // The kernel lock outlives a killed parent if xcodebuild is still running. When it
+            // becomes available, an uncleared marker means even a half-written Git checkout is disposable.
+            if manager.fileExists(atPath: dirty.path), manager.fileExists(atPath: destination.path) {
+                try removeWorkingCopy(destination)
+            }
+            try Data().write(to: dirty)
+            if !manager.fileExists(atPath: destination.path) {
+                if let frozen {
+                    let source = root.appending(path: frozen)
+                    try manager.copyItem(at: source, to: destination)
+                } else {
+                    try XcodeRunner.createDirectory(destination, ifMissing: false)
+                }
+            }
+            return Self(directory: destination, lock: lock, generation: generation, seed: seed, dirty: dirty, pins: pins)
+        }
+    }
+
+    /// Reuse Git working copies only. Xcode restores downloaded binaries from its artifact cache
+    /// and checks their published checksums. Expanded XCFrameworks are writable build inputs.
+    private func discardExpandedArtifacts() throws -> Bool {
+        let files = FileManager.default
+        let state = directory.appending(path: "workspace-state.json")
+        for kind in ["artifacts", "prebuilts"] {
+            let expanded = directory.appending(path: kind)
+            if files.fileExists(atPath: expanded.path) { try Self.removeWorkingCopy(expanded) }
+        }
+        guard files.fileExists(atPath: state.path) else { return true }
+        guard var record = try? JSONSerialization.jsonObject(with: Data(contentsOf: state)) as? [String: Any],
+              var object = record["object"] as? [String: Any] else { return false }
+        var changed = false
+        for kind in ["artifacts", "prebuilts"] {
+            if let list = object[kind] {
+                guard let entries = list as? [Any] else { return false }
+                if !entries.isEmpty { object[kind] = []; changed = true }
+            }
+        }
+        if changed {
+            record["object"] = object
+            try JSONSerialization.data(withJSONObject: record, options: .sortedKeys).write(to: state, options: .atomic)
+        }
+        return true
+    }
+
+    private static func removeWorkingCopy(_ url: URL) throws {
+        let files = FileManager.default
+        do { try files.removeItem(at: url); return }
+        catch let error as CocoaError where error.code == .fileWriteNoPermission {
+            // Read-only directories from a dependency archive need owner write/search permissions
+            // for unlinking their children. lstat keeps symbolic links outside this cleanup.
+            func unlockDirectories(_ directory: URL) throws {
+                var info = stat()
+                guard lstat(directory.path, &info) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+                guard info.st_mode & S_IFMT == S_IFDIR else { return }
+                guard chmod(directory.path, info.st_mode | S_IRWXU) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+                for child in try files.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) {
+                    try unlockDirectories(child)
+                }
+            }
+            try unlockDirectories(url)
+            try files.removeItem(at: url)
+        }
+    }
+
+    static func removeIdleGenerations(in project: URL, keeping current: String) {
+        let files = FileManager.default
+        guard let names = try? files.contentsOfDirectory(atPath: project.path) else { return }
+        for name in names {
+            let key = name.hasSuffix(".retired") ? String(name.dropLast(".retired".count)) : name
+            guard key != current, key.count == 64, key.allSatisfy(\.isHexDigit),
+                  let lease = try? lock(in: project, name: key) else { continue }
+            defer { try? lease.close() }
+            // Retire the directory as a unit. Later jobs can retry removing a retired directory.
+            let directory = project.appending(path: key)
+            let retired = project.appending(path: key + ".retired")
+            do {
+                if files.fileExists(atPath: retired.path) { try removeWorkingCopy(retired) }
+                if files.fileExists(atPath: directory.path) {
+                    try files.moveItem(at: directory, to: retired)
+                    try removeWorkingCopy(retired)
+                }
+            } catch { continue }
+        }
+    }
+
+    private static func lock(in root: URL, name: String) throws -> FileHandle? {
+        let url = root.appending(path: name + ".lock")
+        let descriptor = open(url.path, O_RDWR | O_CREAT | O_EXLOCK | O_NONBLOCK | O_CLOEXEC, 0o600)
+        if descriptor >= 0 { return FileHandle(fileDescriptor: descriptor, closeOnDealloc: true) }
+        if errno == EWOULDBLOCK { return nil }
+        throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [NSURLErrorKey: url])
     }
 }

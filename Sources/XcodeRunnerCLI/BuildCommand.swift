@@ -151,6 +151,9 @@ struct BuildOptions: ParsableArguments {
         var runner = XcodeRunner(
             developerDirectory: developerDirectory.map(Self.url) ?? (inheritsXcode ? nil : host?.developerDirectory)
         )
+        if host != nil, let path = ProcessInfo.processInfo.environment["XCODE_RUNNER_PACKAGE_WORKSPACES"] {
+            runner.packageWorkspacesDirectory = URL(filePath: path)
+        }
         runner.buildServiceExecutableURL = buildServicePath.map(Self.url) ?? host?.buildServiceExecutableURL
         let requestedPool = poolDirectory.map(Self.url)
         if let host, let job = ProcessInfo.processInfo.environment["XCODE_RUNNER_GITHUB_JOB"],

@@ -13,6 +13,26 @@ public enum XcodeBuildSource: Sendable, Equatable {
         }
     }
 
+    /// xcodebuild can discover a project or workspace next to a standalone Package.swift.
+    var resolvedVersionsFile: URL? {
+        switch self {
+        case .workspace(let workspace):
+            return workspace.appending(path: "xcshareddata/swiftpm/Package.resolved")
+        case .project(let project):
+            return Self.workspace(project.appending(path: "project.xcworkspace")).resolvedVersionsFile
+        case .package(let root):
+            guard let items = try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) else { return nil }
+            for ext in ["xcworkspace", "xcodeproj"] {
+                let candidates = items.filter { $0.pathExtension == ext }
+                if let first = candidates.first {
+                    guard candidates.count == 1 else { return nil }
+                    return (ext == "xcworkspace" ? Self.workspace(first) : .project(first)).resolvedVersionsFile
+                }
+            }
+            return root.appending(path: "Package.resolved")
+        }
+    }
+
     func canonicalized() throws -> Self {
         switch self {
         case .workspace(let url): .workspace(try url.compilerCanonicalURL())
