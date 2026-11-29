@@ -298,7 +298,7 @@ struct GitHubHostSettingsTests {
         let client = await transport.client
         let pool = HostExecutionPool(directory: installation.poolDirectory)
         try await pool.configure(maximumConcurrentJobs: 1)
-        let model = GitHubHostSettings(detectEnvironment: { _ in [] },
+        let model = GitHubHostSettings(detectEnvironment: { _ in throw CocoaError(.fileReadNoSuchFile) },
             installation: installation, pool: pool, client: client,
             authentication: GitHubAuthentication(clientID: "app", client: client, store: store)
         )
