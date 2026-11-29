@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+import XcodeRunnerKit
 @testable import XcodeRunnerHostApp
 
 actor GitHubTestTransport {
@@ -46,13 +47,20 @@ struct GitHubClientTests {
             replies += [.init(path: sets + "/1", body: "", status: 204), .init(path: sets, body: fresh)]
         }
         let selected = registered == 0 ? 2 : 1
-        replies.append(.init(path: sets + "/\(selected)/sessions", body: #"{"sessionId":"00000000-0000-0000-0000-000000000001","messageQueueUrl":"https://example.com/queue","messageQueueAccessToken":"queue"}"#))
+        replies.append(.init(path: sets + "/\(selected)/sessions", body: #"{"sessionId":"00000000-0000-0000-0000-000000000001","messageQueueUrl":"https://example.com/queue","messageQueueAccessToken":"queue","statistics":{"totalAssignedJobs":0,"totalAvailableJobs":0}}"#))
+        if registered != 0 { replies.append(.init(path: "/queue", body: "", status: 202)) }
         let transport = GitHubTestTransport(replies)
         let grant = GitHubRunnerScaleSet.Grant(repository: "example/project", registrationToken: "test")
         let session = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: session) }
-        _ = try await GitHubRunnerScaleSet.connect(grant: grant, name: "runner", labels: ["new"], owner: "runner",
+        let set = try await GitHubRunnerScaleSet.connect(grant: grant, name: "runner", labels: ["new"], owner: "runner",
             sessionFile: session, renewGrant: { grant }, transport: { try await transport.send($0) })
+        if registered != 0 {
+            try await set.listen(pool: HostExecutionPool(directory: session.deletingLastPathComponent()),
+                hasCapacity: { true }, workerIsRunning: { false }, whileAuthorized: { _ in }, begin: {}, finish: {},
+                run: { _, _ in Issue.record("Unexpected job during label migration") })
+            #expect(await transport.requests.last?.value(forHTTPHeaderField: "X-ScaleSetMaxCapacity") == "0")
+        }
         let requests = await transport.requests
         #expect(requests.contains { $0.httpMethod == "DELETE" } == (registered == 0))
     }

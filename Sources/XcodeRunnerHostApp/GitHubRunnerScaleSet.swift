@@ -81,6 +81,7 @@ package struct GitHubRunnerScaleSet: Sendable {
         struct Reference: Decodable { let id: Int }
     }
     private let id: Int
+    private let needsLabelRefresh: Bool
     private let sessionFile: URL
     private struct SavedSession: Codable { let set: Int; let session: UUID }
     let session: Session
@@ -133,6 +134,7 @@ package struct GitHubRunnerScaleSet: Sendable {
         let sets = credentials.url.appending(path: "_apis/runtime/runnerscalesets")
         let auth = "Bearer " + credentials.token
         let definition = Definition(name: name, labels: labels.map { Label(name: $0) })
+        var needsLabelRefresh = false
         var existing = try await find(name, at: sets, authorization: auth, transport: transport)
         if let found = existing, !found.matches(definition) {
             let url = versioned(sets.appending(path: String(found.id)))
@@ -146,7 +148,7 @@ package struct GitHubRunnerScaleSet: Sendable {
                 if activity.statistics.isIdle {
                     try await delete(url, token: credentials.token, transport: transport)
                     existing = nil
-                }
+                } else { needsLabelRefresh = true }
             }
         }
         let id: Int
@@ -191,7 +193,7 @@ package struct GitHubRunnerScaleSet: Sendable {
                     method: "PATCH", authorization: "Bearer " + credentials.token, transport: transport)
             }
         }
-        return Self(id: id, sessionFile: sessionFile, session: session, endpoint: endpoint,
+        return Self(id: id, needsLabelRefresh: needsLabelRefresh, sessionFile: sessionFile, session: session, endpoint: endpoint,
                     runnersURL: credentials.url.appending(path: "_apis/distributedtask/pools/0/agents"),
                     admin: admin, queue: queue, transport: transport)
     }
@@ -236,13 +238,16 @@ package struct GitHubRunnerScaleSet: Sendable {
                 while !jobs.ended {
                     try Task.checkCancellation()
                     do {
-                        let capacity = { @MainActor @Sendable in jobs.holdsSlot || hasCapacity() ? 1 : 0 }
+                        let capacity = { @MainActor @Sendable in jobs.holdsSlot || (!needsLabelRefresh && hasCapacity()) ? 1 : 0 }
                         guard let message = try await next(after: last, capacity: capacity, ended: { jobs.ended }) else {
                             if !jobs.ended {
                                 if jobs.holdsSlot {
                                     if !jobs.started, try workerIsRunning() { jobs.workerStarted() }
                                     jobs.checkPickup()
-                                } else { try await whileAuthorized(.checkConnection) }
+                                } else {
+                                    try await whileAuthorized(.checkConnection)
+                                    if needsLabelRefresh && jobs.current == nil { break }
+                                }
                             }
                             retryUntil = nil
                             continue
