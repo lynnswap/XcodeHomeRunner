@@ -633,12 +633,14 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
         let removed = try scan.directories.filter { try $0.isRemoved() }
         let requested = try scan.directories.filter { try $0.isHosted() && $0.hasRegistration() && !removed.contains($0) }
         var registrations: [URL: RunnerDirectory.JobRegistration] = [:]
+        var registeredEnvironmentLabels: Set<String> = []
         var disabled: Set<URL> = []
         var problems: [URL: String] = [:]
         let limits = try settings.pool.configuration()
         for runner in requested {
             do {
                 if let registration = try runner.jobRegistration() {
+                    registeredEnvironmentLabels.formUnion(registration.labels.filter(RunnerEnvironment.isVersionLabel))
                     let kind = registration.workloadLabel.flatMap(RunnerWorkload.init(rawValue:)) ?? .simulator
                     if limits?.limit(for: kind) == 0 { disabled.insert(runner.url) }
                     else { registrations[runner.url] = registration }
@@ -671,6 +673,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
             }
         }
         settings.runnerScanError = nil
+        settings.registeredEnvironmentLabels = registeredEnvironmentLabels.sorted()
         settings.runners = requested.sorted { $0.name < $1.name }.map { runner in
             let state: RunnerServiceState = if isPaused, settings.github.reservations.contains(runner.url) {
                 .finishing
@@ -895,6 +898,12 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
         options.inheritOwnership(lockDescriptor, slot)
         options.teardownSequence = [.gracefulShutDown(allowedDurationToNextStep: .seconds(50))]
         var jobEnvironment = environment
+        // A shell job can still run when saved Xcode settings are unreadable. Managed Xcode commands
+        // report their own configuration errors when the workflow actually invokes them.
+        let jobXcode = try? settings.optionsForJobs().values(for: .environment)["DEVELOPER_DIR"]
+        if let developer = jobXcode ?? (try? installation.developerDirectory()?.path) {
+            jobEnvironment["DEVELOPER_DIR"] = developer
+        }
         jobEnvironment["ACTIONS_RUNNER_INPUT_JITCONFIG"] = configuration
         defer { serviceGroups[name] = nil }
         let result = try await Subprocess.run(

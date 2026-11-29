@@ -147,13 +147,14 @@ actor RunnerProvisioner {
         installerURL: URL,
         reservations: GitHubJobReservations = .init(),
         client: any RunnerProvisioningClient = GitHubClient(),
+        detectEnvironment: @escaping @Sendable (HostInstallation) async throws -> [String] = { try await RunnerEnvironment.detect($0) },
         hostName: @autoclosure @escaping @Sendable () -> String = ProcessInfo.processInfo.hostName,
         prepareArchive: (@Sendable (GitHubRunnerDownload) async throws -> URL)? = nil,
         installRunner: (@Sendable (InstallationRequest) async throws -> Void)? = nil
     ) {
         self.init(
             mac: LocalRunnerMac(
-                installation: installation, reservations: reservations, resolveHostName: hostName,
+                installation: installation, reservations: reservations, detectEnvironment: detectEnvironment, resolveHostName: hostName,
                 prepare: prepareArchive ?? { download in try await Self.downloadArchive(download, installation: installation) },
                 installRunner: installRunner ?? { request in
                     try await Self.runInstaller(request, installerURL: installerURL, installation: installation)
@@ -264,8 +265,15 @@ actor RunnerProvisioner {
         // labels without regard to case.
         let workloadLabels = RunnerWorkload.allCases.map(\.rawValue)
         var macLabels = Set(inventory.labels.map { $0.lowercased() }).subtracting(workloadLabels)
+        if let detected = inventory.environmentLabels {
+            macLabels = macLabels.filter { !RunnerEnvironment.isVersionLabel($0) }.union(detected)
+        }
         let appliedLabels = Set(inventory.appliedLabels.map { $0.lowercased() })
         var retiredLabels = appliedLabels.subtracting(macLabels)
+        if inventory.environmentLabels != nil {
+            let previousVersions = sharedRunners.flatMap { Self.customLabels(of: $0) }.filter(RunnerEnvironment.isVersionLabel)
+            retiredLabels.formUnion(Set(previousVersions).subtracting(macLabels))
+        }
         // A runner whose installation stopped after it registered has labels, and is compared once it is installed.
         let installationsArePending = inventory.folders.contains { folder in
             do { return try folder.incompleteInstallationOwner() != nil } catch { return true }
@@ -290,6 +298,7 @@ actor RunnerProvisioner {
             var knownRunners: [GitHubRunner] = []
             var jobRunners: [GitHubRunner] = []
             var problems = initialScan.problems + labelProblems
+            if let error = inventory.environmentError { problems.append(.failed(error)) }
             var hasItsLabels = false
             defer {
                 if !hasItsLabels { everyRunnerHasItsLabels = false }
@@ -325,7 +334,10 @@ actor RunnerProvisioner {
                         let kind = roles[runner.name, default: .simulator]
                         next.subtract(workloadLabels)
                         next.insert(kind.rawValue)
-                        if kind != .simulator { next.remove("xcode-runnerkit") }
+                        if kind != .simulator {
+                            next.remove("xcode-runnerkit")
+                            if inventory.environmentLabels != nil { next = next.filter { !RunnerEnvironment.isSimulatorLabel($0) } }
+                        }
                     }
                     if next != current, remote.contains(where: { $0.id == runner.id }) {
                         try await client.setCustomLabels(next.sorted(), ofRunner: runner.id, in: repository, accessToken: token)
@@ -382,6 +394,7 @@ actor RunnerProvisioner {
                         for (index, kind) in missing.enumerated() {
                             var labels = commonLabels
                             if kind == .simulator { labels.insert("xcode-runnerkit") }
+                            else if inventory.environmentLabels != nil { labels = labels.filter { !RunnerEnvironment.isSimulatorLabel($0) } }
                             if !extraCapacity.isEmpty { labels.insert(kind.rawValue) }
                             try Task.checkCancellation()
                             if index > 0 {

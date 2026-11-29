@@ -430,16 +430,16 @@ struct HostPairingTests {
 
         // The Mac keeps the labels of its runners, and its managing host reads them with its runner folders and
         // records those that it put on the runners.
-        settings.runnerLabelsInput = "Fast, xcode-27"
+        settings.runnerLabelsInput = "Fast, metal"
         #expect(await macs.saveRunnerLabels(of: mac.id))
-        #expect(try managed.installation.runnerLabels() == ["fast", "xcode-27"])
-        #expect(settings.runnerLabelsInput == "fast, xcode-27")
-        #expect(managed.runnerLabelsInput == "fast, xcode-27")
+        #expect(try managed.installation.runnerLabels() == ["fast", "metal"])
+        #expect(settings.runnerLabelsInput == "fast, metal")
+        #expect(managed.runnerLabelsInput == "fast, metal")
         settings.runnerLabelsInput = "fast, self-hosted"
         #expect(await !macs.saveRunnerLabels(of: mac.id))
         #expect(settings.runnerLabelsError == "Every runner already has the label self-hosted.")
         let runnerMac = PairedRunnerMac(id: mac.id, macs: macs)
-        #expect(try await runnerMac.runners().labels == ["fast", "xcode-27"])
+        #expect(try await runnerMac.runners().labels == ["fast", "metal"])
         try await runnerMac.markLabelsApplied(["fast"])
         #expect(try managed.installation.appliedRunnerLabels() == ["fast"])
 
@@ -621,7 +621,7 @@ struct HostPairingTests {
         let managed = managedMac(at: root) { installation in
             try? GitHubHostConfiguration(repositories: [repository])
                 .save(to: installation.hostRoot.appending(path: "github-host.json"))
-            return GitHubHostSettings(
+            return GitHubHostSettings(detectEnvironment: { _ in [] },
                 installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory), client: client,
                 authentication: GitHubAuthentication(clientID: "app", client: client, store: MemorySecretStore()),
                 provisioner: RunnerProvisioner(
@@ -691,7 +691,7 @@ struct HostPairingTests {
         let macs = PairedMacs(store: MemorySecretStore(), name: "Manager", role: .manager, browses: false)
         let manager = HostSettingsModel(
             installation: installation,
-            github: GitHubHostSettings(
+            github: GitHubHostSettings(detectEnvironment: { _ in [] },
                 installation: installation, pool: pool, client: managerClient,
                 authentication: GitHubAuthentication(clientID: "app", client: managerClient, store: store)
             ),
@@ -984,7 +984,7 @@ struct HostPairingTests {
         let host = managedMac(at: root) { installation in
             try? GitHubHostConfiguration(repositories: [repository])
                 .save(to: installation.hostRoot.appending(path: "github-host.json"))
-            return GitHubHostSettings(
+            return GitHubHostSettings(detectEnvironment: { _ in [] },
                 installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory), client: client,
                 authentication: GitHubAuthentication(clientID: "app", client: client, store: credentials),
                 provisioner: RunnerProvisioner(
@@ -1047,7 +1047,7 @@ struct HostPairingTests {
         })
         var openedOnHost: [URL] = []
         let host = managedMac(at: root) { installation in
-            GitHubHostSettings(
+            GitHubHostSettings(detectEnvironment: { _ in [] },
                 installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory),
                 app: GitHubApp(clientID: "app", slug: "host-app"), client: client, authentication: authentication,
                 openURL: { openedOnHost.append($0); return true }

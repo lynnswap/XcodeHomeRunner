@@ -198,6 +198,7 @@ final class ManagedMacsRelay {
                 try await relay(.saveStorage(directory: directory), to: mac)
             case .saveXcode(let developerDirectory, let mac):
                 try await relay(.saveXcode(developerDirectory: developerDirectory), to: mac)
+                registrationsChanged = true
             case .saveBuildService(let path, let mac):
                 try await relay(.saveBuildService(path: path), to: mac)
             case .saveRunnerLabels(let labels, let mac):
