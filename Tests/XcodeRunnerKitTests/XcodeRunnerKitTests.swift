@@ -129,7 +129,10 @@ struct XcodeRunnerKitTests {
         checkout="$2/checkouts/package"
         if [ ! -d "$checkout" ]; then mkdir -p "$2/checkouts"; git clone -q "$PWD/package" "$checkout"; fi
         cat "$checkout/value"
-        if [ "$EDIT" = YES ]; then echo changed > "$checkout/value"; fi
+        if [ "$EDIT" = YES ]; then
+            git -C "$checkout" update-index --skip-worktree value
+            echo changed > "$checkout/value"
+        fi
         """#, at: root)
         var runner = XcodeRunner(executableURL: executable)
         runner.packageWorkspacesDirectory = root.appending(path: "workspaces")

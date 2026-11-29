@@ -162,7 +162,8 @@ public struct XcodeRunner: Sendable {
                 $0 == "-clonedSourcePackagesDirPath" || $0.hasPrefix("-clonedSourcePackagesDirPath=")
                     || $0 == "-derivedDataPath" || $0.hasPrefix("-derivedDataPath=")
             }), let file = request.source.resolvedVersionsFile, let pins = try? Data(contentsOf: file),
-               let graph = try? JSONDecoder().decode(PackageWorkspace.Pins.self, from: pins) {
+               let graph = try? JSONDecoder().decode(PackageWorkspace.Pins.self, from: pins),
+               graph.pins.allSatisfy({ $0.state.revision != nil }) {
                 let key = SHA256.hash(data: pins).map { String(format: "%02x", $0) }.joined()
                 packageWorkspace = try PackageWorkspace.acquire(in: packageWorkspacesDirectory, key: key, pins: graph)
             }
@@ -320,7 +321,8 @@ private struct PackageWorkspace {
     func complete() async throws {
         // A build phase can edit a dependency. Keep only clean working copies at the submitted pins.
         // Unsupported checkout layouts stay disposable; the build's own result is already known.
-        guard await hasCleanCheckouts(), try discardExpandedArtifacts() else { return }
+        guard !FileManager.default.fileExists(atPath: directory.appending(path: "registry/downloads").path),
+              await hasCleanCheckouts(), try discardExpandedArtifacts() else { return }
         // Each successful job can publish its working copy. The first link wins, and that
         // directory stays read-only at the path recorded in Git alternates and origin URLs.
         if symlink(directory.lastPathComponent, seed.path) != 0, errno != EEXIST {
@@ -342,6 +344,12 @@ private struct PackageWorkspace {
                             "--ignored", "--untracked-files=normal", "--ignore-submodules=none"],
                 output: .string(limit: 8192), error: .discarded)
             guard let result, result.terminationStatus.isSuccess else { return false }
+            // git status omits tracked files marked assume-unchanged or skip-worktree.
+            let limit = 4 * 1024 * 1024
+            let index = try? await Subprocess.run(.path("/usr/bin/git"),
+                arguments: ["-C", checkout.path, "ls-files", "-v", "-z"], output: .bytes(limit: limit), error: .discarded)
+            guard let index, index.terminationStatus.isSuccess, index.standardOutput.count < limit,
+                  index.standardOutput.split(separator: 0).allSatisfy({ $0.first == UInt8(ascii: "H") }) else { return false }
             let lines = result.standardOutput.split(separator: "\n")
             if !lines.contains("# branch.oid " + revision) || lines.contains(where: { !$0.hasPrefix("# ") }) { return false }
         }
@@ -357,7 +365,8 @@ private struct PackageWorkspace {
         let generation = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
         let root = project.appending(path: key)
         try XcodeRunner.createDirectory(root, ifMissing: true)
-        try removeIdleGenerations(in: project, keeping: key)
+        // Retirement is best-effort. Busy or undeletable old generations can be retried after this build.
+        try? removeIdleGenerations(in: project, keeping: key)
         let seed = root.appending(path: "Seed")
         var index = 0
         while true {
