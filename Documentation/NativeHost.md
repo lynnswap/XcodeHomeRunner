@@ -105,10 +105,10 @@ result bundle back to `XcodeRunnerOutput` on the dashboard. Pass
 `--output-directory` to change that location. Interrupt the CLI to cancel.
 
 The executing Mac supplies the Xcode, build service, pool and compiler cache.
-It keeps Swift package working copies for repeat builds of a project with a checked-in `Package.resolved`.
-The first successful build supplies a seed. New concurrent builds get separate
+It keeps Swift package working copies for repeat builds when the submitted project has the same `Package.resolved` pins.
+The first successful build with clean dependency checkouts supplies a seed. New concurrent builds get separate
 writable copies, which use copy-on-write on APFS. Later builds reuse an idle
-copy. Passing `-clonedSourcePackagesDirPath` to xcodebuild selects your own
+copy. When pins change, the runner removes old copies after their jobs release them. Passing `-clonedSourcePackagesDirPath` to xcodebuild selects your own
 location. The build database, products, logs and result bundle belong to each job.
 For a local DerivedData directory or `test-without-building`, run the CLI
 locally. Direct submissions work independently of GitHub runner registration.

@@ -88,8 +88,48 @@ struct XcodeRunnerKitTests {
         #expect(firstValue == "original")
         #expect(second == "original")
         #expect(try await build("next change") == "first change")
+        try Data(#"{"pins":[],"version":3,"originHash":"new"}"#.utf8).write(to: root.appending(path: "Package.resolved"))
+        #expect(try await build("changed pins").isEmpty)
         try FileManager.default.removeItem(at: root.appending(path: "Package.resolved"))
         #expect(try await build("unpinned") == "unpinned\n")
+    }
+
+    @Test func editedDependenciesStayOutOfLaterBuilds() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let git = Process()
+        git.executableURL = URL(filePath: "/bin/sh")
+        git.arguments = ["-ec", #"""
+        git init -q package
+        cd package
+        echo pinned > value
+        git add value
+        git -c user.name=Test -c user.email=test@example.com -c commit.gpgsign=false commit -qm Pin
+        git rev-parse HEAD > ../revision
+        """#]
+        git.currentDirectoryURL = root
+        try git.run()
+        git.waitUntilExit()
+        try #require(git.terminationStatus == 0)
+        let sha = try String(contentsOf: root.appending(path: "revision"), encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+        let lockfile = root.appending(path: "Package.resolved")
+        try Data(#"{"pins":[{"identity":"package","state":{"revision":"\#(sha)"}}],"version":3}"#.utf8).write(to: lockfile)
+        let executable = try script(#"""
+        while [ "$1" != "-clonedSourcePackagesDirPath" ]; do shift || exit 2; done
+        checkout="$2/checkouts/package"
+        if [ ! -d "$checkout" ]; then mkdir -p "$2/checkouts"; git clone -q "$PWD/package" "$checkout"; fi
+        cat "$checkout/value"
+        if [ "$EDIT" = YES ]; then echo changed > "$checkout/value"; fi
+        """#, at: root)
+        var runner = XcodeRunner(executableURL: executable)
+        runner.packageWorkspacesDirectory = root.appending(path: "workspaces")
+        var request = XcodeBuildRequest(source: .package(root), scheme: "App", outputDirectory: root)
+        request.environment["EDIT"] = "YES"
+        _ = try await runner.run(.build, request: request)
+        request.environment["EDIT"] = "NO"
+        let result = try await runner.run(.build, request: request)
+        #expect(try String(contentsOf: result.logURL, encoding: .utf8) == "pinned\n")
     }
 
     @Test func capturesOutputAndPreservesArgumentsWithSpaces() async throws {
