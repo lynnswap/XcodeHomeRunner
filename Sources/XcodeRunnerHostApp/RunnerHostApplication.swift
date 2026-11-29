@@ -898,6 +898,9 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
         options.inheritOwnership(lockDescriptor, slot)
         options.teardownSequence = [.gracefulShutDown(allowedDurationToNextStep: .seconds(50))]
         var jobEnvironment = environment
+        if let developer = try settings.optionsForJobs().values(for: .environment)["DEVELOPER_DIR"] ?? installation.developerDirectory()?.path {
+            jobEnvironment["DEVELOPER_DIR"] = developer
+        }
         jobEnvironment["ACTIONS_RUNNER_INPUT_JITCONFIG"] = configuration
         defer { serviceGroups[name] = nil }
         let result = try await Subprocess.run(

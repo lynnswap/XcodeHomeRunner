@@ -194,6 +194,7 @@ final class OverviewModel: PaneSaving {
                 await draft.saveJobOptions { edits in
                     try settings.saveJobOptions(edits)
                     await settings.managedMacs.distributeJobOptions()
+                    if edits[.environment] != nil { await settings.github.synchronize() }
                 }
             case (.host(let hosts, let host), .jobOptions):
                 await draft.saveJobOptions { try await hosts.saveJobOptions($0, of: host.id) }

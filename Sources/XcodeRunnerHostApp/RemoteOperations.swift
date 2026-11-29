@@ -51,7 +51,7 @@ final class RemoteOperations {
     ///   - next: Waits for the dashboard's next message.
     ///   - reply: Sends an event or a refusal to the dashboard.
     func run(
-        _ operation: RemoteOperation, for dashboard: HostPairing.ID, slot: Int32? = nil, labels: [String] = [],
+        _ operation: RemoteOperation, for dashboard: HostPairing.ID, slot: Int32? = nil, labels: [String] = [], workflowXcode: String? = nil,
         next: @escaping @Sendable () async throws -> HostLinkRequest,
         reply: @escaping @Sendable (HostLinkReply) async throws -> Void
     ) async throws {
@@ -90,7 +90,7 @@ final class RemoteOperations {
             executable = URL(filePath: "/usr/bin/python3")
             arguments = [script.path, workflowEngine.path, checkout.path, output.path, workflow.file,
                          workflow.event, workflow.repository, workflow.sha, workflow.ref, workflow.base, workflow.output.rawValue, HostPane.macName] + labels
-            if let developer = try installation.developerDirectory() { hostEnvironment["DEVELOPER_DIR"] = developer.path }
+            if let developer = try workflowXcode ?? installation.developerDirectory()?.path { hostEnvironment["DEVELOPER_DIR"] = developer }
         } else {
             executable = tool
             // Git working copies may borrow objects by absolute path. A storage move needs a new workspace.
@@ -250,8 +250,8 @@ final class RemoteOperations {
         #else
         labels.append("x64")
         #endif
-        let environment: Subprocess.Environment = try installation.developerDirectory().map {
-            .inherit.updating(["DEVELOPER_DIR": $0.path])
+        let environment: Subprocess.Environment = try (jobXcode ?? installation.developerDirectory()?.path).map {
+            .inherit.updating(["DEVELOPER_DIR": $0])
         } ?? .inherit
         labels = labels.filter { !RunnerEnvironment.isVersionLabel($0.lowercased()) }
         labels += try await RunnerEnvironment.detect(installation, jobXcode: jobXcode)
@@ -404,6 +404,7 @@ extension HostSettingsModel {
         var needsDownload = false
         var reasons: [String] = []
         var labels: [String] = []
+        var workflowXcode: String?
         let reservation: HostExecutionPool.Reservation?
         do {
             guard !isPaused else { throw RemoteOperationFailure("Paused.") }
@@ -412,7 +413,8 @@ extension HostSettingsModel {
             let defaults = try optionsForJobs()
             let workload: RunnerWorkload
             if let workflow = operation.workflow {
-                (labels, workload) = try await operations.route(for: workflow, jobXcode: defaults.values(for: .environment)["DEVELOPER_DIR"])
+                workflowXcode = try defaults.values(for: .environment)["DEVELOPER_DIR"] ?? installation.developerDirectory()?.path
+                (labels, workload) = try await operations.route(for: workflow, jobXcode: workflowXcode)
             } else {
                 workload = operation.workload
                 labels = []
@@ -440,10 +442,11 @@ extension HostSettingsModel {
         }
         if let reservation {
             let matchedLabels = labels
+            let selectedWorkflowXcode = workflowXcode
             do {
                 try await reservation.withDescriptor { descriptor in
                     guard await !self.isPaused else { throw HostAvailability.unavailable("Paused.") }
-                    try await self.operations.run(operation, for: dashboard, slot: descriptor, labels: matchedLabels, next: next, reply: reply)
+                    try await self.operations.run(operation, for: dashboard, slot: descriptor, labels: matchedLabels, workflowXcode: selectedWorkflowXcode, next: next, reply: reply)
                 }
                 return
             } catch HostAvailability.unavailable(let reason) {

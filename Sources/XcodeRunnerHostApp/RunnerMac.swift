@@ -65,7 +65,7 @@ enum RunnerEnvironment {
                 environment: environment, output: .bytes(limit: 1 << 22), error: .string(limit: 4096))
             if simctl.terminationStatus.isSuccess {
                 struct Listing: Decodable { let runtimes: [Runtime] }
-                runtimes = try JSONDecoder().decode(Listing.self, from: Data(simctl.standardOutput)).runtimes
+                runtimes = (try? JSONDecoder().decode(Listing.self, from: Data(simctl.standardOutput)).runtimes) ?? []
             }
         }
         // macOS and other installed Xcodes can still serve jobs when the chosen toolchain or simctl is unavailable.
@@ -244,7 +244,8 @@ struct LocalRunnerMac: RunnerMac {
         do { inventory.environmentLabels = try await detectEnvironment(installation) }
         catch is CancellationError { throw CancellationError() }
         catch {
-            inventory.environmentLabels = inventory.appliedLabels.filter(RunnerEnvironment.isVersionLabel)
+            inventory.environmentLabels = RunnerEnvironment.labels(macOS: ProcessInfo.processInfo.operatingSystemVersion,
+                selected: nil, installed: InstalledXcode.installed().map(\.version), runtimes: []).sorted()
             inventory.environmentError = error.localizedDescription
         }
         return inventory
