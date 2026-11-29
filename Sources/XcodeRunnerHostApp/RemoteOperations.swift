@@ -97,10 +97,10 @@ final class RemoteOperations {
             let project = operation.arguments.prefix { $0 != "--" }.first {
                 $0.hasPrefix("--workspace=") || $0.hasPrefix("--project=") || $0.hasPrefix("--package=")
             } ?? ""
-            let identity = [storage.buildDirectory.path, key, operation.directory, project].joined(separator: "\0")
+            let identity = [key, operation.directory, project].joined(separator: "\0")
             let packageKey = SHA256.hash(data: Data(identity.utf8)).map { String(format: "%02x", $0) }.joined()
-            hostEnvironment["XCODE_RUNNER_PACKAGE_WORKSPACES"] = storage.buildDirectory
-                .appending(path: "Packages-" + packageKey).path(percentEncoded: false)
+            hostEnvironment["XCODE_RUNNER_PACKAGE_WORKSPACES"] = storage.directory
+                .appending(path: "RemotePackages/" + packageKey).path(percentEncoded: false)
             let cache = storage.compilationCacheDirectory.appending(path: "remote")
             arguments = [operation.action, "--output-directory=\(output.path(percentEncoded: false))",
                          "--compilation-cache=\(cache.path(percentEncoded: false))"]

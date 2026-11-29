@@ -13,6 +13,25 @@ public enum XcodeBuildSource: Sendable, Equatable {
         }
     }
 
+    /// An unpinned graph must resolve as a fresh checkout, including dependencies on moving branches.
+    var hasResolvedPackageVersions: Bool {
+        let manager = FileManager.default
+        switch self {
+        case .workspace(let workspace):
+            return manager.fileExists(atPath: workspace.appending(path: "xcshareddata/swiftpm/Package.resolved").path)
+        case .project(let project):
+            return Self.workspace(project.appending(path: "project.xcworkspace")).hasResolvedPackageVersions
+        case .package(let root):
+            // With no explicit -project or -workspace, xcodebuild can discover either next to Package.swift.
+            guard let items = try? manager.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) else { return false }
+            let workspaces = items.filter { $0.pathExtension == "xcworkspace" }
+            if !workspaces.isEmpty { return workspaces.allSatisfy { Self.workspace($0).hasResolvedPackageVersions } }
+            let projects = items.filter { $0.pathExtension == "xcodeproj" }
+            if !projects.isEmpty { return projects.allSatisfy { Self.project($0).hasResolvedPackageVersions } }
+            return manager.fileExists(atPath: root.appending(path: "Package.resolved").path)
+        }
+    }
+
     func canonicalized() throws -> Self {
         switch self {
         case .workspace(let url): .workspace(try url.compilerCanonicalURL())

@@ -58,8 +58,10 @@ struct XcodeRunnerKitTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
+        try Data(#"{"version":3,"pins":[]}"#.utf8).write(to: root.appending(path: "Package.resolved"))
         let executable = try script(#"""
-        while [ "$1" != "-clonedSourcePackagesDirPath" ]; do shift || exit 2; done
+        while [ "$#" -gt 0 ] && [ "$1" != "-clonedSourcePackagesDirPath" ]; do shift; done
+        if [ "$#" -eq 0 ]; then echo unpinned; exit; fi
         cd "$2" || exit 3
         if [ -f revision ]; then cat revision; fi
         printf '%s' "$REVISION" > revision
@@ -86,6 +88,8 @@ struct XcodeRunnerKitTests {
         #expect(firstValue == "original")
         #expect(second == "original")
         #expect(try await build("next change") == "first change")
+        try FileManager.default.removeItem(at: root.appending(path: "Package.resolved"))
+        #expect(try await build("unpinned") == "unpinned\n")
     }
 
     @Test func capturesOutputAndPreservesArgumentsWithSpaces() async throws {

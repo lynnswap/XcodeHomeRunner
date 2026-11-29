@@ -157,7 +157,7 @@ public struct XcodeRunner: Sendable {
             if let buildServiceExecutableURL {
                 environment["SWBBUILDSERVICE_PATH"] = buildServiceExecutableURL.path(percentEncoded: false)
             }
-            if let packageWorkspacesDirectory, !request.arguments.contains(where: {
+            if let packageWorkspacesDirectory, request.source.hasResolvedPackageVersions, !request.arguments.contains(where: {
                 $0 == "-clonedSourcePackagesDirPath" || $0.hasPrefix("-clonedSourcePackagesDirPath=")
             }) {
                 packageWorkspace = try PackageWorkspace.acquire(in: packageWorkspacesDirectory)
@@ -254,8 +254,8 @@ public struct XcodeRunner: Sendable {
             executionError = error
         }
 
-        if status == .exited(0), let marker = packageWorkspace?.publishOnSuccess {
-            do { try Data().write(to: marker, options: .atomic) } catch { cleanupErrors.append(error) }
+        if status == .exited(0) {
+            do { try packageWorkspace?.complete() } catch { cleanupErrors.append(error) }
         }
         do { try packageWorkspace?.lock.close() } catch { cleanupErrors.append(error) }
         do { try log?.close() } catch { cleanupErrors.append(error) }
@@ -291,40 +291,51 @@ public struct XcodeRunner: Sendable {
 private struct PackageWorkspace {
     let directory: URL
     let lock: FileHandle
-    let publishOnSuccess: URL?
+    let seed: URL
+    let dirty: URL
+
+    func complete() throws {
+        // Each successful job can publish its working copy. The first link wins, and that
+        // directory stays read-only at the path recorded in Git alternates and origin URLs.
+        if symlink(directory.lastPathComponent, seed.path) != 0, errno != EEXIST {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [NSURLErrorKey: seed])
+        }
+        try FileManager.default.removeItem(at: dirty)
+    }
 
     static func acquire(in root: URL) throws -> Self {
         let manager = FileManager.default
+        try XcodeRunner.createDirectory(root.deletingLastPathComponent(), ifMissing: true)
         try XcodeRunner.createDirectory(root, ifMissing: true)
         let seed = root.appending(path: "Seed")
-        let ready = root.appending(path: "seed-ready")
-        if !manager.fileExists(atPath: ready.path), let lock = try lock(in: root, name: "Seed") {
-            if !manager.fileExists(atPath: ready.path) {
-                try XcodeRunner.createDirectory(seed, ifMissing: true)
-                return Self(directory: seed, lock: lock, publishOnSuccess: ready)
-            }
-            try lock.close()
-        }
         var index = 0
         while true {
             let name = String(index)
-            if let lock = try lock(in: root, name: name) {
-                let destination = root.appending(path: name)
-                if !manager.fileExists(atPath: destination.path) {
-                    if manager.fileExists(atPath: ready.path) {
-                        // Foundation uses copy-on-write on APFS. Publish only a complete copy;
-                        // the lock also owns any staging directory left by a killed process.
-                        let staging = root.appending(path: name + ".copy")
-                        if manager.fileExists(atPath: staging.path) { try manager.removeItem(at: staging) }
-                        try manager.copyItem(at: seed, to: staging)
-                        try manager.moveItem(at: staging, to: destination)
-                    } else {
-                        try manager.createDirectory(at: destination, withIntermediateDirectories: false)
-                    }
-                }
-                return Self(directory: destination, lock: lock, publishOnSuccess: nil)
-            }
             index += 1
+            guard let lock = try lock(in: root, name: name) else { continue }
+            let frozen: String?
+            do { frozen = try manager.destinationOfSymbolicLink(atPath: seed.path) }
+            catch let error as CocoaError where error.code == .fileReadNoSuchFile { frozen = nil }
+            if frozen == name {
+                try lock.close()
+                continue
+            }
+            let destination = root.appending(path: name)
+            let dirty = root.appending(path: name + ".in-use")
+            // The kernel lock outlives a killed parent if xcodebuild is still running. When it
+            // becomes available, an uncleared marker means even a half-written Git checkout is disposable.
+            if manager.fileExists(atPath: dirty.path), manager.fileExists(atPath: destination.path) {
+                try manager.removeItem(at: destination)
+            }
+            try Data().write(to: dirty)
+            if !manager.fileExists(atPath: destination.path) {
+                if let frozen {
+                    try manager.copyItem(at: root.appending(path: frozen), to: destination)
+                } else {
+                    try XcodeRunner.createDirectory(destination, ifMissing: false)
+                }
+            }
+            return Self(directory: destination, lock: lock, seed: seed, dirty: dirty)
         }
     }
 

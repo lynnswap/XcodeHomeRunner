@@ -105,7 +105,7 @@ result bundle back to `XcodeRunnerOutput` on the dashboard. Pass
 `--output-directory` to change that location. Interrupt the CLI to cancel.
 
 The executing Mac supplies the Xcode, build service, pool and compiler cache.
-It also keeps Swift package working copies for repeat builds of the same project.
+It keeps Swift package working copies for repeat builds of a project with a checked-in `Package.resolved`.
 The first successful build supplies a seed. New concurrent builds get separate
 writable copies, which use copy-on-write on APFS. Later builds reuse an idle
 copy. Passing `-clonedSourcePackagesDirPath` to xcodebuild selects your own
@@ -350,7 +350,7 @@ The job data folder you select at installation holds these directories.
 | --- | --- |
 | `Work/<runner-name>` | Checkouts and temporary job files |
 | `CompilationCache/<repository-ID>` | Compiler cache shared by jobs of that repository |
-| `Build/Packages-<key>` | Swift package seed and writable copies for a dashboard project |
+| `RemotePackages/<key>` | Swift package seed and writable copies for a dashboard project. Rebuilt after moving storage. |
 | `Build/<operation-UUID>` | DerivedData, logs, and result bundles |
 
 Tools and service logs live under `~/Library/Application Support/XcodeRunnerKit`.
