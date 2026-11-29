@@ -243,7 +243,7 @@ and leaves existing registrations on that Mac.
 A workflow can run on any available Mac that matches all its `runs-on` labels.
 During GitHub synchronization, each Mac detects its macOS version, Xcode installations,
 and Simulator runtimes available to the selected Xcode. Installing or removing software
-updates the routing labels. The dashboard uses the same labels for local workflows.
+updates the routing labels at the next synchronization. A job that needs a fixed Xcode across host configuration changes can select its developer directory explicitly. The dashboard uses the same labels for local workflows.
 
 | Example label | Requirement |
 | --- | --- |
