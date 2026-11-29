@@ -195,8 +195,7 @@ select a queue per job with a `runs-on` label:
 | `xcode-runnerkit-macos` | Native macOS builds and tests |
 | `xcode-runnerkit-checks` | Short macOS checks selected by the workflow author |
 
-Replace the old `xcode-runnerkit` label when selecting a macOS queue. Keep any
-OS, architecture and Mac labels the job requires. When its queue is full, a
+Use the workload label with any OS, architecture or tool version the job requires. When its queue is full, a
 GitHub job waits on GitHub. Each accepted job holds its slot through cleanup.
 
 Each managed registration has a GitHub runner scale set with its routing
@@ -241,8 +240,21 @@ and leaves existing registrations on that Mac.
 
 ## Configure a workflow
 
-For workflows dispatched by GitHub, match the host’s labels in `runs-on`.
-Set **Runner labels** in a runner’s pane to target specific tools or hardware.
+A workflow can run on any available Mac that matches all its `runs-on` labels.
+During GitHub synchronization, each Mac detects its macOS version, Xcode installations,
+and Simulator runtimes available to the selected Xcode. Installing or removing software
+updates the routing labels. The dashboard uses the same labels for local workflows.
+
+| Example label | Requirement |
+| --- | --- |
+| `macos-27` | A Mac running macOS 27 |
+| `xcode-27.2` | Xcode 27.2 selected for builds |
+| `xcode-installed-26.6` | Xcode 26.6 installed for workflows that select their own developer directory |
+| `ios-simulator-27.2` | A Simulator slot with an available iOS 27.2 runtime |
+
+Versions can be specified at major, minor or patch precision when reported by the tool.
+For example, an iOS 27.2 test can use `[self-hosted, macOS, ARM64, xcode-runnerkit-simulator, ios-simulator-27.2]`.
+Use **Additional labels** for requirements that the host cannot detect.
 
 ```yaml
 jobs:

@@ -77,7 +77,12 @@ private struct OverviewSection: View {
                 }
                 if let error = model.poolConfigurationError { ErrorText(error) }
                 if let error = report.configurationCleanupError { ErrorText(error) }
-                TextField("Runner labels", text: $model.runnerLabelsInput, prompt: Text("None"))
+                if let labels = report.environmentLabels, !labels.isEmpty {
+                    LabeledContent("Environment labels") {
+                        Text(labels.joined(separator: ", ")).textSelection(.enabled)
+                    }
+                }
+                TextField("Additional labels", text: $model.runnerLabelsInput, prompt: Text("None"))
                     .disabled(model.isSavingRunnerLabels)
                     .accessibilityIdentifier("runner-labels")
                     .help("Separate multiple labels with commas.")

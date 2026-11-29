@@ -1,6 +1,73 @@
 import Foundation
+import Subprocess
 import XcodeRunnerKit
 import XcodeRunnerHostSupport
+
+/// Version labels describe the software on the executing Mac. The selected Xcode supplies simctl.
+enum RunnerEnvironment {
+    struct Runtime: Decodable {
+        let identifier: String
+        let version: String
+        let isAvailable: Bool
+    }
+
+    static let simulators = ["ios-simulator", "watchos-simulator", "tvos-simulator", "visionos-simulator"]
+    static func isSimulatorLabel(_ label: String) -> Bool {
+        simulators.contains { isVersion(label, of: $0) }
+    }
+
+    static func isVersionLabel(_ label: String) -> Bool {
+        isSimulatorLabel(label) || ["macos", "xcode", "xcode-installed"].contains { isVersion(label, of: $0) }
+    }
+
+    private static func isVersion(_ label: String, of prefix: String) -> Bool {
+        guard label.hasPrefix(prefix + "-") else { return false }
+        let version = label.dropFirst(prefix.count + 1)
+        return !version.isEmpty && version.split(separator: ".", omittingEmptySubsequences: false).allSatisfy { Int($0) != nil }
+    }
+
+    static func labels(macOS: OperatingSystemVersion, selected: String?, installed: [String], runtimes: [Runtime]) -> Set<String> {
+        var labels: Set<String> = []
+        func add(_ prefix: String, _ version: String) {
+            let components = version.split(separator: ".")
+            guard !components.isEmpty, components.allSatisfy({ UInt($0) != nil }) else { return }
+            for length in 1...components.count {
+                labels.insert(prefix + "-" + components.prefix(length).joined(separator: "."))
+            }
+        }
+        add("macos", "\(macOS.majorVersion).\(macOS.minorVersion).\(macOS.patchVersion)")
+        for version in installed { add("xcode-installed", version) }
+        if let selected { add("xcode", selected); add("xcode-installed", selected) }
+        let platforms = ["iOS": "ios-simulator", "tvOS": "tvos-simulator", "watchOS": "watchos-simulator",
+                         "xrOS": "visionos-simulator", "visionOS": "visionos-simulator"]
+        let prefix = "com.apple.CoreSimulator.SimRuntime."
+        for runtime in runtimes where runtime.isAvailable && runtime.identifier.hasPrefix(prefix) {
+            let name = runtime.identifier.dropFirst(prefix.count).prefix { $0 != "-" }
+            if let platform = platforms[String(name)] { add(platform, runtime.version) }
+        }
+        return labels
+    }
+
+    static func detect(_ installation: HostInstallation) async throws -> [String] {
+        let environment: Subprocess.Environment = try installation.developerDirectory().map {
+            .inherit.updating(["DEVELOPER_DIR": $0.path])
+        } ?? .inherit
+        let xcode = try await Subprocess.run(.path("/usr/bin/xcodebuild"), arguments: ["-version"], environment: environment,
+                                             output: .string(limit: 4096), error: .discarded)
+        let version = xcode.terminationStatus.isSuccess ? xcode.standardOutput.split(whereSeparator: \.isWhitespace).dropFirst().first.map(String.init) : nil
+        var runtimes: [Runtime] = []
+        if version != nil {
+            let simctl = try await Subprocess.run(.path("/usr/bin/xcrun"), arguments: ["simctl", "list", "runtimes", "--json"],
+                environment: environment, output: .bytes(limit: 1 << 22), error: .string(limit: 4096))
+            if simctl.terminationStatus.isSuccess {
+                struct Listing: Decodable { let runtimes: [Runtime] }
+                runtimes = try JSONDecoder().decode(Listing.self, from: Data(simctl.standardOutput)).runtimes
+            }
+        }
+        return labels(macOS: ProcessInfo.processInfo.operatingSystemVersion, selected: version,
+                      installed: InstalledXcode.installed().map(\.version), runtimes: runtimes).sorted()
+    }
+}
 
 /// The Mac whose runner folders a provisioner reads and changes: this Mac, or a Mac that this host manages.
 protocol RunnerMac: Sendable {
@@ -53,6 +120,7 @@ struct RunnerInventory: Codable, Sendable {
     let appliedLabels: [String]
     /// Absent on Macs that only admit jobs to their original execution pool.
     var additionalCapacity: [String: Int]? = nil
+    var environmentLabels: [String]? = nil
 
     func folder(named name: String) -> RunnerFolder? { folders.first { $0.name == name } }
 }
@@ -146,13 +214,14 @@ struct RunnerFolder: Codable, Sendable {
 struct LocalRunnerMac: RunnerMac {
     let installation: HostInstallation
     var reservations = GitHubJobReservations()
+    let detectEnvironment: @Sendable (HostInstallation) async throws -> [String]
     let resolveHostName: @Sendable () -> String
     let prepare: @Sendable (GitHubRunnerDownload) async throws -> URL
     let installRunner: @Sendable (RunnerProvisioner.InstallationRequest) async throws -> Void
 
     func hostName() -> String { resolveHostName() }
 
-    func runners() throws -> RunnerInventory {
+    func runners() async throws -> RunnerInventory {
         let scan = try installation.runnerDirectories()
         return RunnerInventory(
             folders: scan.directories.map(RunnerFolder.init(reading:)),
@@ -165,7 +234,7 @@ struct LocalRunnerMac: RunnerMac {
                 guard kind != .simulator,
                       let configuration = try kind.pool(in: HostExecutionPool(directory: installation.poolDirectory)).configuration() else { return nil }
                 return (kind.rawValue, configuration.maximumConcurrentJobs)
-            })
+            }), environmentLabels: try await detectEnvironment(installation)
         )
     }
 

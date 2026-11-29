@@ -253,11 +253,8 @@ final class RemoteOperations {
         let environment: Subprocess.Environment = try installation.developerDirectory().map {
             .inherit.updating(["DEVELOPER_DIR": $0.path])
         } ?? .inherit
-        let xcode = try await Subprocess.run(.path("/usr/bin/xcodebuild"), arguments: ["-version"], environment: environment,
-                                             output: .string(limit: 4096), error: .string(limit: 4096))
-        guard xcode.terminationStatus.isSuccess else { throw RemoteOperationFailure(xcode.standardError) }
-        if let version = xcode.standardOutput.split(whereSeparator: { $0.isWhitespace }).dropFirst().first,
-           let major = version.split(separator: ".").first { labels.append("xcode-" + major) }
+        labels = labels.filter { !RunnerEnvironment.isVersionLabel($0.lowercased()) }
+        labels += try await RunnerEnvironment.detect(installation)
         guard let script = Bundle.module.url(forResource: "run-workflow", withExtension: "py") else {
             throw RemoteOperationFailure("The workflow helper is missing.")
         }
@@ -267,6 +264,7 @@ final class RemoteOperations {
         for kind in groups.reversed() {
             guard let index = groups.firstIndex(of: kind), groups[index...].contains(minimum) else { continue }
             let allowed = labels.filter { label in
+                if RunnerEnvironment.isSimulatorLabel(label.lowercased()) { return kind == .simulator }
                 if label.lowercased() == "xcode-runnerkit" { return kind == .simulator }
                 guard let role = RunnerWorkload(rawValue: label.lowercased()) else { return true }
                 return groups[index...].contains(role)

@@ -233,13 +233,13 @@ struct RunnerProvisionerTests {
         var errorDescription: String? { message }
     }
 
-    private func fixture(reservations: GitHubJobReservations = .init()) throws -> (root: URL, client: Client, provisioner: RunnerProvisioner) {
+    private func fixture(reservations: GitHubJobReservations = .init(), environmentLabels: [String] = []) throws -> (root: URL, client: Client, provisioner: RunnerProvisioner) {
         let root = URL.temporaryDirectory.appending(path: "Runner provisioning \(UUID().uuidString)")
         let installation = HostInstallation(homeDirectory: root)
         let client = Client(installation: installation)
         return (root, client, RunnerProvisioner(
             installation: installation, installerURL: root.appending(path: "unused-installer.sh"), reservations: reservations, client: client,
-            hostName: "CI Mac", prepareArchive: { await client.prepareArchive($0) },
+            detectEnvironment: { _ in environmentLabels }, hostName: "CI Mac", prepareArchive: { await client.prepareArchive($0) },
             installRunner: { try await client.install($0) }
         ))
     }
@@ -366,17 +366,17 @@ struct RunnerProvisionerTests {
         #expect(try installation.appliedRunnerLabels() == ["fast"])
 
         // A label that left the list stays recorded until every runner lost it.
-        try installation.saveRunnerLabels(["xcode-27"])
+        try installation.saveRunnerLabels(["metal"])
         await client.failLabelChanges(true)
         let failed = try await provisioner.reconcile(repositories: [firstRepository], capacity: 2, token: "access-token")
         #expect(failed.first?.errorMessage == "Label change failed.")
-        #expect(try installation.appliedRunnerLabels() == ["fast", "xcode-27"])
+        #expect(try installation.appliedRunnerLabels() == ["fast", "metal"])
         await client.failLabelChanges(false)
         let changed = try await provisioner.reconcile(repositories: [firstRepository], capacity: 2, token: "access-token")
         #expect(changed.first?.errorMessage == nil)
-        #expect(await client.customLabels(of: 1, in: firstRepository) == ["ci-host", "xcode-27", "xcode-runnerkit"])
-        #expect(await client.customLabels(of: 100, in: firstRepository) == ["ci-host", "xcode-27", "xcode-runnerkit"])
-        #expect(try installation.appliedRunnerLabels() == ["xcode-27"])
+        #expect(await client.customLabels(of: 1, in: firstRepository) == ["ci-host", "metal", "xcode-runnerkit"])
+        #expect(await client.customLabels(of: 100, in: firstRepository) == ["ci-host", "metal", "xcode-runnerkit"])
+        #expect(try installation.appliedRunnerLabels() == ["metal"])
 
         // Runners that have the list are left alone.
         let changes = await client.labelChanges
@@ -468,11 +468,16 @@ struct RunnerProvisionerTests {
     }
 
     @Test func registersMacOSWorkloadsSeparatelyFromExistingSimulatorRunners() async throws {
-        let (root, client, provisioner) = try fixture()
+        let detected = RunnerEnvironment.labels(macOS: .init(majorVersion: 27, minorVersion: 2, patchVersion: 1),
+            selected: "27.2", installed: ["26.6", "27.2"], runtimes: [
+                .init(identifier: "com.apple.CoreSimulator.SimRuntime.iOS-27-2", version: "27.2", isAvailable: true),
+                .init(identifier: "com.apple.CoreSimulator.SimRuntime.iOS-26-5", version: "26.5", isAvailable: false),
+            ])
+        let (root, client, provisioner) = try fixture(environmentLabels: detected.sorted())
         defer { try? FileManager.default.removeItem(at: root) }
         let base = HostExecutionPool(directory: HostInstallation(homeDirectory: root).poolDirectory)
         try await client.addRunner(repository: firstRepository, identifier: 1, name: "existing",
-                                   labels: ["self-hosted", "macOS", "ARM64", "xcode-runnerkit"])
+                                   labels: ["self-hosted", "macOS", "ARM64", "xcode-runnerkit", "ios-simulator-26.5", "xcode-26.6"])
         // A custom Mac label saved before workload routing must not move legacy Simulator jobs into the check queue.
         try HostInstallation(homeDirectory: root).saveRunnerLabels([RunnerWorkload.checks.rawValue])
         _ = try await base.configureHosted(maximumConcurrentJobs: 1, macOSJobs: 1, checkJobs: 3)
@@ -482,7 +487,11 @@ struct RunnerProvisionerTests {
         let requests = await client.installations
         #expect(requests.count(where: { $0.labels.contains(RunnerWorkload.checks.rawValue) }) == 3)
         #expect(requests.count(where: { $0.labels.contains(RunnerWorkload.macOS.rawValue) }) == 1)
-        #expect(requests.allSatisfy { !$0.labels.contains("xcode-runnerkit") })
+        #expect(requests.allSatisfy { !$0.labels.contains("xcode-runnerkit") && !$0.labels.contains("ios-simulator-27.2") })
+        #expect(requests.allSatisfy { Set(["macos-27", "macos-27.2.1", "xcode-27.2", "xcode-installed-26.6"]).isSubset(of: $0.labels) })
+        #expect(!detected.contains("xcode-26.6") && !detected.contains("ios-simulator-26.5"))
+        let simulator = await client.customLabels(of: 1, in: firstRepository)
+        #expect(simulator.contains("ios-simulator-27.2") && !simulator.contains("ios-simulator-26.5") && !simulator.contains("xcode-26.6"))
     }
 
     @MainActor @Test func oneFreeSlotIsOfferedToOneRepositoryAtATime() {

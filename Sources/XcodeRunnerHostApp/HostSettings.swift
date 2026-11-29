@@ -280,6 +280,7 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
     let hostState: HostState
     let isPaused: Bool
     let runnerLabels: [String]
+    let environmentLabels: [String]?
     let runners: [RunnerSettingsRow]
     let runnerScanError: String?
     let poolStatus: HostExecutionPool.Status?
@@ -316,6 +317,7 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
         hostState = settings.hostState
         isPaused = settings.isPaused
         runnerLabels = settings.runnerLabels
+        environmentLabels = try? settings.installation.appliedRunnerLabels().filter(RunnerEnvironment.isVersionLabel)
         runners = settings.runners
         runnerScanError = settings.runnerScanError
         poolStatus = settings.poolStatus
