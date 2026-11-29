@@ -54,6 +54,40 @@ struct XcodeRunnerKitTests {
         #expect(status.waitingJobCount == 0)
     }
 
+    @Test func concurrentBuildsReuseIndependentPackageCheckouts() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let executable = try script(#"""
+        while [ "$1" != "-clonedSourcePackagesDirPath" ]; do shift || exit 2; done
+        cd "$2" || exit 3
+        if [ -f revision ]; then cat revision; fi
+        printf '%s' "$REVISION" > revision
+        if [ -n "$HOLD" ]; then
+            touch "$HOLD/started"
+            while [ ! -e "$HOLD/release" ]; do sleep 0.02; done
+        fi
+        """#, at: root)
+        var configured = XcodeRunner(executableURL: executable)
+        configured.packageWorkspacesDirectory = root.appending(path: "Packages")
+        let runner = configured
+        func build(_ revision: String, hold: Bool = false) async throws -> String {
+            var request = XcodeBuildRequest(source: .package(root), scheme: "App", outputDirectory: root)
+            request.environment = ["REVISION": revision, "HOLD": hold ? root.path : ""]
+            let result = try await runner.run(.build, request: request)
+            return try String(contentsOf: result.logURL, encoding: .utf8)
+        }
+        _ = try await build("original")
+        async let first = build("first change", hold: true)
+        try await waitForFile(root.appending(path: "started"))
+        let second = try await build("parallel change")
+        try Data().write(to: root.appending(path: "release"))
+        let firstValue = try await first
+        #expect(firstValue == "original")
+        #expect(second == "original")
+        #expect(try await build("next change") == "first change")
+    }
+
     @Test func capturesOutputAndPreservesArgumentsWithSpaces() async throws {
         let root = URL.temporaryDirectory.appending(path: "Runner tests " + UUID().uuidString, directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)

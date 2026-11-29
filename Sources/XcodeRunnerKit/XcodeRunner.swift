@@ -10,6 +10,7 @@ public struct XcodeRunner: Sendable {
     /// The path is passed directly to each xcodebuild child process. It does not
     /// require a launchd environment setting or restarting the calling process.
     public var buildServiceExecutableURL: URL?
+    package var packageWorkspacesDirectory: URL?
     public var executionPool: HostExecutionPool?
     /// A shared Simulator pool. When nil, runs use executionPool.simulatorPool,
     /// or SimulatorPool.defaultDirectory when no execution pool is configured.
@@ -143,6 +144,7 @@ public struct XcodeRunner: Sendable {
         var executionError: (any Error)?
         var cleanupErrors: [any Error] = []
         var log: FileHandle?
+        var packageWorkspace: PackageWorkspace?
         do {
             try Data().write(to: logURL)
             let handle = try FileHandle(forWritingTo: logURL)
@@ -155,10 +157,19 @@ public struct XcodeRunner: Sendable {
             if let buildServiceExecutableURL {
                 environment["SWBBUILDSERVICE_PATH"] = buildServiceExecutableURL.path(percentEncoded: false)
             }
+            if let packageWorkspacesDirectory, !request.arguments.contains(where: {
+                $0 == "-clonedSourcePackagesDirPath" || $0.hasPrefix("-clonedSourcePackagesDirPath=")
+            }) {
+                packageWorkspace = try PackageWorkspace.acquire(in: packageWorkspacesDirectory)
+            }
+            let packageArguments = packageWorkspace.map { ["-clonedSourcePackagesDirPath", $0.directory.path(percentEncoded: false)] } ?? []
             var cacheSettings: [String: String] = [:]
             var commandSource = request.source
             var commandDerivedData = derived
-            if let cache = request.compilationCache {
+            if var cache = request.compilationCache {
+                if let packageWorkspace {
+                    cache.prefixMappings.append(.init(source: packageWorkspace.directory, replacement: "/^xcodeRunnerDerivedData/SourcePackages"))
+                }
                 if let parent = cache.parentDirectory {
                     try Self.createDirectory(parent, ifMissing: true)
                 }
@@ -177,7 +188,7 @@ public struct XcodeRunner: Sendable {
                 "-destination", destination,
                 "-derivedDataPath", commandDerivedData.path(percentEncoded: false),
                 "-resultBundlePath", bundleURL.path(percentEncoded: false),
-            ] + assignments(cacheSettings) + request.arguments + assignments(request.buildSettings)
+            ] + packageArguments + assignments(cacheSettings) + request.arguments + assignments(request.buildSettings)
 
             var options = PlatformOptions()
             options.createSession = true
@@ -185,11 +196,14 @@ public struct XcodeRunner: Sendable {
             options.teardownSequence = [
                 .send(signal: .kill, toProcessGroup: true, allowedDurationToNextStep: .zero),
             ]
-            if let inheritedLeaseDescriptor {
-                // A surviving xcodebuild must retain its Simulator lease after its parent exits.
+            let leases = [inheritedLeaseDescriptor, packageWorkspace?.lock.fileDescriptor].compactMap { $0 }
+            if !leases.isEmpty {
+                // An xcodebuild that outlives its parent still owns its Simulator and package working copies.
                 options.preSpawnProcessConfigurator = { _, fileActions in
-                    let error = posix_spawn_file_actions_addinherit_np(&fileActions, inheritedLeaseDescriptor)
-                    guard error == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(error)) }
+                    for descriptor in leases {
+                        let error = posix_spawn_file_actions_addinherit_np(&fileActions, descriptor)
+                        guard error == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(error)) }
+                    }
                 }
             }
             for attempt in 0..<2 {
@@ -240,6 +254,10 @@ public struct XcodeRunner: Sendable {
             executionError = error
         }
 
+        if status == .exited(0), let marker = packageWorkspace?.publishOnSuccess {
+            do { try Data().write(to: marker, options: .atomic) } catch { cleanupErrors.append(error) }
+        }
+        do { try packageWorkspace?.lock.close() } catch { cleanupErrors.append(error) }
         do { try log?.close() } catch { cleanupErrors.append(error) }
         let result = XcodeBuildResult(
             status: status,
@@ -260,10 +278,61 @@ public struct XcodeRunner: Sendable {
     /// Running at execution time, after any wait for a pool slot, this fails the
     /// operation when a removable volume holding the parent has gone, instead of
     /// recreating its folders on the startup volume.
-    private static func createDirectory(_ url: URL, ifMissing: Bool) throws {
+    fileprivate static func createDirectory(_ url: URL, ifMissing: Bool) throws {
         guard mkdir(url.path(percentEncoded: false), 0o700) != 0 else { return }
         let code = errno
         if ifMissing && code == EEXIST { return }
         throw NSError(domain: NSPOSIXErrorDomain, code: Int(code), userInfo: [NSURLErrorKey: url])
+    }
+}
+
+/// The first successful operation populates the seed in its final location. Its Git object
+/// directories remain at those paths for as long as any cloned working copy can reference them.
+private struct PackageWorkspace {
+    let directory: URL
+    let lock: FileHandle
+    let publishOnSuccess: URL?
+
+    static func acquire(in root: URL) throws -> Self {
+        let manager = FileManager.default
+        try XcodeRunner.createDirectory(root, ifMissing: true)
+        let seed = root.appending(path: "Seed")
+        let ready = root.appending(path: "seed-ready")
+        if !manager.fileExists(atPath: ready.path), let lock = try lock(in: root, name: "Seed") {
+            if !manager.fileExists(atPath: ready.path) {
+                try XcodeRunner.createDirectory(seed, ifMissing: true)
+                return Self(directory: seed, lock: lock, publishOnSuccess: ready)
+            }
+            try lock.close()
+        }
+        var index = 0
+        while true {
+            let name = String(index)
+            if let lock = try lock(in: root, name: name) {
+                let destination = root.appending(path: name)
+                if !manager.fileExists(atPath: destination.path) {
+                    if manager.fileExists(atPath: ready.path) {
+                        // Foundation uses copy-on-write on APFS. Publish only a complete copy;
+                        // the lock also owns any staging directory left by a killed process.
+                        let staging = root.appending(path: name + ".copy")
+                        if manager.fileExists(atPath: staging.path) { try manager.removeItem(at: staging) }
+                        try manager.copyItem(at: seed, to: staging)
+                        try manager.moveItem(at: staging, to: destination)
+                    } else {
+                        try manager.createDirectory(at: destination, withIntermediateDirectories: false)
+                    }
+                }
+                return Self(directory: destination, lock: lock, publishOnSuccess: nil)
+            }
+            index += 1
+        }
+    }
+
+    private static func lock(in root: URL, name: String) throws -> FileHandle? {
+        let url = root.appending(path: name + ".lock")
+        let descriptor = open(url.path, O_RDWR | O_CREAT | O_EXLOCK | O_NONBLOCK | O_CLOEXEC, 0o600)
+        if descriptor >= 0 { return FileHandle(fileDescriptor: descriptor, closeOnDealloc: true) }
+        if errno == EWOULDBLOCK { return nil }
+        throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [NSURLErrorKey: url])
     }
 }
