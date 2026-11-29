@@ -489,6 +489,7 @@ struct RunnerProvisionerTests {
         #expect(requests.count(where: { $0.labels.contains(RunnerWorkload.macOS.rawValue) }) == 1)
         #expect(requests.allSatisfy { !$0.labels.contains("xcode-runnerkit") && !$0.labels.contains("ios-simulator-27.2") })
         #expect(requests.allSatisfy { Set(["macos-27", "macos-27.2.1", "xcode-27.2", "xcode-installed-26.6"]).isSubset(of: $0.labels) })
+        #expect(detected.contains("com.apple.coresimulator.simruntime.ios-27-2"))
         #expect(!detected.contains("xcode-26.6") && !detected.contains("ios-simulator-26.5"))
         let simulator = await client.customLabels(of: 1, in: firstRepository)
         #expect(simulator.contains("ios-simulator-27.2") && !simulator.contains("ios-simulator-26.5") && !simulator.contains("xcode-26.6"))

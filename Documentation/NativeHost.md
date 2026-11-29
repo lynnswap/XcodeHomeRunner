@@ -252,6 +252,7 @@ updates the routing labels. The dashboard uses the same labels for local workflo
 | `xcode-installed-26.6` | Xcode 26.6 installed for workflows that select their own developer directory |
 | `ios-simulator-27.2` | A Simulator slot with an available iOS 27.2 runtime |
 
+For a device-specific runtime, a workflow can also request the installed Apple runtime identifier, such as `com.apple.CoreSimulator.SimRuntime.iOS-27-2-iPhone19-4`.
 Versions can be specified at major, minor or patch precision when reported by the tool.
 For example, an iOS 27.2 test can use `[self-hosted, macOS, ARM64, xcode-runnerkit-simulator, ios-simulator-27.2]`.
 Use **Additional labels** for requirements that the host cannot detect.

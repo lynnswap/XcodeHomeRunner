@@ -13,7 +13,7 @@ enum RunnerEnvironment {
 
     static let simulators = ["ios-simulator", "watchos-simulator", "tvos-simulator", "visionos-simulator"]
     static func isSimulatorLabel(_ label: String) -> Bool {
-        simulators.contains { isVersion(label, of: $0) }
+        label.hasPrefix("com.apple.coresimulator.simruntime.") || simulators.contains { isVersion(label, of: $0) }
     }
 
     static func isVersionLabel(_ label: String) -> Bool {
@@ -46,7 +46,10 @@ enum RunnerEnvironment {
         let prefix = "com.apple.CoreSimulator.SimRuntime."
         for runtime in runtimes where runtime.isAvailable && runtime.identifier.hasPrefix(prefix) {
             let name = runtime.identifier.dropFirst(prefix.count).prefix { $0 != "-" }
-            if let platform = platforms[String(name)] { add(platform, runtime.version) }
+            if let platform = platforms[String(name)] {
+                add(platform, runtime.version)
+                labels.insert(runtime.identifier.lowercased())
+            }
         }
         return labels
     }
