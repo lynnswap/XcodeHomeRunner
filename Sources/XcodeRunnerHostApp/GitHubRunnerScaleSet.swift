@@ -45,7 +45,25 @@ package struct GitHubRunnerScaleSet: Sendable {
     }
 
     private struct Label: Codable { let name: String; var type = "System" }
-    private struct ScaleSet: Decodable { let id: Int; let labels: [Label] }
+    private struct ScaleSet: Decodable {
+        let id: Int
+        let labels: [Label]
+
+        func matches(_ definition: Definition) -> Bool {
+            Set(labels.map { $0.name.lowercased() }) == Set(definition.labels.map { $0.name.lowercased() })
+        }
+    }
+
+    private struct ScaleSetActivity: Decodable {
+        struct Counts: Decodable {
+            let totalAvailableJobs, totalAcquiredJobs, totalAssignedJobs, totalRunningJobs, totalRegisteredRunners: Int
+            var isIdle: Bool {
+                totalAvailableJobs == 0 && totalAcquiredJobs == 0 && totalAssignedJobs == 0
+                    && totalRunningJobs == 0 && totalRegisteredRunners == 0
+            }
+        }
+        let statistics: Counts
+    }
     private struct Listing<Value: Decodable & Sendable>: Decodable, Sendable { let value: [Value] }
     private struct Credentials: Decodable { let url: URL; let token: String }
     private struct Definition: Encodable {
@@ -63,6 +81,7 @@ package struct GitHubRunnerScaleSet: Sendable {
         struct Reference: Decodable { let id: Int }
     }
     private let id: Int
+    private let needsLabelRefresh: Bool
     private let sessionFile: URL
     private struct SavedSession: Codable { let set: Int; let session: UUID }
     let session: Session
@@ -114,16 +133,27 @@ package struct GitHubRunnerScaleSet: Sendable {
         let credentials = try await credentials(repository: grant.repository, registrationToken: grant.registrationToken, transport: transport)
         let sets = credentials.url.appending(path: "_apis/runtime/runnerscalesets")
         let auth = "Bearer " + credentials.token
-        let existing = try await find(name, at: sets, authorization: auth, transport: transport)
         let definition = Definition(name: name, labels: labels.map { Label(name: $0) })
-        let id: Int
-        if let found = existing {
-            id = found.id
-            if Set(found.labels.map { $0.name.lowercased() }) != Set(labels.map { $0.lowercased() }) {
-                let _: ScaleSet = try await json(versioned(sets.appending(path: String(id))), method: "PATCH",
-                    authorization: auth, body: JSONEncoder().encode(definition), transport: transport)
+        var needsLabelRefresh = false
+        var existing = try await find(name, at: sets, authorization: auth, transport: transport)
+        if let found = existing, !found.matches(definition) {
+            let url = versioned(sets.appending(path: String(found.id)))
+            let updated: ScaleSet = try await json(url, method: "PATCH", authorization: auth,
+                body: JSONEncoder().encode(definition), transport: transport)
+            if !updated.matches(definition) {
+                // GitHub can return success while retaining the original routing labels. A host reconnects
+                // after each job, so an existing assignment can finish before we replace its scale set.
+                let activity: ScaleSetActivity = try await json(url.appending(queryItems: [.init(name: "includeStatistics", value: "true")]),
+                    authorization: auth, transport: transport)
+                if activity.statistics.isIdle {
+                    try await delete(url, token: credentials.token, transport: transport)
+                    existing = nil
+                } else { needsLabelRefresh = true }
             }
-        } else {
+        }
+        let id: Int
+        if let existing { id = existing.id }
+        else {
             let created: ScaleSet = try await json(versioned(sets), method: "POST", authorization: auth,
                 body: JSONEncoder().encode(definition), transport: transport)
             id = created.id
@@ -163,7 +193,7 @@ package struct GitHubRunnerScaleSet: Sendable {
                     method: "PATCH", authorization: "Bearer " + credentials.token, transport: transport)
             }
         }
-        return Self(id: id, sessionFile: sessionFile, session: session, endpoint: endpoint,
+        return Self(id: id, needsLabelRefresh: needsLabelRefresh, sessionFile: sessionFile, session: session, endpoint: endpoint,
                     runnersURL: credentials.url.appending(path: "_apis/distributedtask/pools/0/agents"),
                     admin: admin, queue: queue, transport: transport)
     }
@@ -208,13 +238,16 @@ package struct GitHubRunnerScaleSet: Sendable {
                 while !jobs.ended {
                     try Task.checkCancellation()
                     do {
-                        let capacity = { @MainActor @Sendable in jobs.holdsSlot || hasCapacity() ? 1 : 0 }
+                        let capacity = { @MainActor @Sendable in jobs.holdsSlot || (!needsLabelRefresh && hasCapacity()) ? 1 : 0 }
                         guard let message = try await next(after: last, capacity: capacity, ended: { jobs.ended }) else {
                             if !jobs.ended {
                                 if jobs.holdsSlot {
                                     if !jobs.started, try workerIsRunning() { jobs.workerStarted() }
                                     jobs.checkPickup()
-                                } else { try await whileAuthorized(.checkConnection) }
+                                } else {
+                                    try await whileAuthorized(.checkConnection)
+                                    if needsLabelRefresh && jobs.current == nil { break }
+                                }
                             }
                             retryUntil = nil
                             continue
