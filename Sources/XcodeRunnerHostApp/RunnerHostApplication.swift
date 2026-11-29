@@ -633,12 +633,14 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
         let removed = try scan.directories.filter { try $0.isRemoved() }
         let requested = try scan.directories.filter { try $0.isHosted() && $0.hasRegistration() && !removed.contains($0) }
         var registrations: [URL: RunnerDirectory.JobRegistration] = [:]
+        var registeredEnvironmentLabels: Set<String> = []
         var disabled: Set<URL> = []
         var problems: [URL: String] = [:]
         let limits = try settings.pool.configuration()
         for runner in requested {
             do {
                 if let registration = try runner.jobRegistration() {
+                    registeredEnvironmentLabels.formUnion(registration.labels.filter(RunnerEnvironment.isVersionLabel))
                     let kind = registration.workloadLabel.flatMap(RunnerWorkload.init(rawValue:)) ?? .simulator
                     if limits?.limit(for: kind) == 0 { disabled.insert(runner.url) }
                     else { registrations[runner.url] = registration }
@@ -671,6 +673,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
             }
         }
         settings.runnerScanError = nil
+        settings.registeredEnvironmentLabels = registeredEnvironmentLabels.sorted()
         settings.runners = requested.sorted { $0.name < $1.name }.map { runner in
             let state: RunnerServiceState = if isPaused, settings.github.reservations.contains(runner.url) {
                 .finishing

@@ -933,7 +933,7 @@ struct RunnerProvisionerTests {
         }
         let archive = root.appending(path: "verified runner.tar.gz")
         let provisioner = RunnerProvisioner(
-            installation: installation, installerURL: installer, client: client, hostName: "CI Mac",
+            installation: installation, installerURL: installer, client: client, detectEnvironment: { _ in ["macos-27"] }, hostName: "CI Mac",
             prepareArchive: { _ in archive }
         )
         let statuses = try await provisioner.reconcile(repositories: [firstRepository], capacity: 1, token: "access-token")
@@ -947,7 +947,7 @@ struct RunnerProvisionerTests {
         #expect(arguments[0] == firstRepository.fullName)
         #expect(arguments[1] == name)
         #expect(arguments[2] == archive.path(percentEncoded: false))
-        #expect(arguments[3] == "xcode-runnerkit")
+        #expect(arguments[3] == "macos-27,xcode-runnerkit")
         #expect(arguments[4] == "test-checksum")
         #expect(statuses.first?.errorMessage?.contains("[redacted]") == true)
         #expect(statuses.first?.errorMessage?.contains("short-lived-registration-token") == false)

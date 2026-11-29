@@ -317,7 +317,7 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
         hostState = settings.hostState
         isPaused = settings.isPaused
         runnerLabels = settings.runnerLabels
-        environmentLabels = try? settings.installation.appliedRunnerLabels().filter(RunnerEnvironment.isVersionLabel)
+        environmentLabels = settings.registeredEnvironmentLabels
         runners = settings.runners
         runnerScanError = settings.runnerScanError
         poolStatus = settings.poolStatus
@@ -417,6 +417,7 @@ final class HostSettingsModel: HostSettingsDisplay {
     var hostState = HostState.starting
     private(set) var isPaused: Bool
     private(set) var pauseError: String?
+    var registeredEnvironmentLabels: [String] = []
     private(set) var runnerLabels: [String] = []
     /// The labels being edited, separated by commas.
     var runnerLabelsInput = ""

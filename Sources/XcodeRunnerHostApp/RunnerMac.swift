@@ -37,7 +37,10 @@ enum RunnerEnvironment {
         }
         add("macos", "\(macOS.majorVersion).\(macOS.minorVersion).\(macOS.patchVersion)")
         for version in installed { add("xcode-installed", version) }
-        if let selected { add("xcode", selected); add("xcode-installed", selected) }
+        if let selected {
+            add("xcode", selected)
+            add("xcode-installed", selected)
+        }
         let platforms = ["iOS": "ios-simulator", "tvOS": "tvos-simulator", "watchOS": "watchos-simulator",
                          "xrOS": "visionos-simulator", "visionOS": "visionos-simulator"]
         let prefix = "com.apple.CoreSimulator.SimRuntime."
@@ -59,10 +62,9 @@ enum RunnerEnvironment {
         if version != nil {
             let simctl = try await Subprocess.run(.path("/usr/bin/xcrun"), arguments: ["simctl", "list", "runtimes", "--json"],
                 environment: environment, output: .bytes(limit: 1 << 22), error: .string(limit: 4096))
-            if simctl.terminationStatus.isSuccess {
-                struct Listing: Decodable { let runtimes: [Runtime] }
-                runtimes = try JSONDecoder().decode(Listing.self, from: Data(simctl.standardOutput)).runtimes
-            }
+            guard simctl.terminationStatus.isSuccess else { throw HostSettingsError(simctl.standardError) }
+            struct Listing: Decodable { let runtimes: [Runtime] }
+            runtimes = try JSONDecoder().decode(Listing.self, from: Data(simctl.standardOutput)).runtimes
         }
         return labels(macOS: ProcessInfo.processInfo.operatingSystemVersion, selected: version,
                       installed: InstalledXcode.installed().map(\.version), runtimes: runtimes).sorted()
