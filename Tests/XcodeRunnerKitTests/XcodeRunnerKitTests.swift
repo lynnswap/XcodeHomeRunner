@@ -60,9 +60,18 @@ struct XcodeRunnerKitTests {
         defer { try? FileManager.default.removeItem(at: root) }
         try Data(#"{"version":3,"pins":[]}"#.utf8).write(to: root.appending(path: "Package.resolved"))
         let executable = try script(#"""
-        while [ "$#" -gt 0 ] && [ "$1" != "-clonedSourcePackagesDirPath" ]; do shift; done
+        while [ "$#" -gt 0 ] && [ "$1" != "-clonedSourcePackagesDirPath" ]; do
+            if [ "$1" = "-derivedDataPath" ]; then derived="$2"; fi
+            shift
+        done
         if [ "$#" -eq 0 ]; then echo unpinned; exit; fi
         cd "$2" || exit 3
+        [ "$derived/SourcePackages" -ef "$PWD" ] || exit 4
+        [ ! -e artifacts/binary/data ] || exit 5
+        mkdir -p artifacts/binary
+        echo edited > artifacts/binary/data
+        chmod 555 artifacts/binary
+        echo '{"object":{"artifacts":[{"path":"binary"}],"prebuilts":[]}}' > workspace-state.json
         if [ -f revision ]; then cat revision; fi
         printf '%s' "$REVISION" > revision
         if [ -n "$HOLD" ]; then

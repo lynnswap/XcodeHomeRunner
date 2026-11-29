@@ -158,12 +158,17 @@ public struct XcodeRunner: Sendable {
             if let buildServiceExecutableURL {
                 environment["SWBBUILDSERVICE_PATH"] = buildServiceExecutableURL.path(percentEncoded: false)
             }
-            if let packageWorkspacesDirectory, !request.arguments.contains(where: {
+            if let packageWorkspacesDirectory, request.derivedDataDirectory == nil, !request.arguments.contains(where: {
                 $0 == "-clonedSourcePackagesDirPath" || $0.hasPrefix("-clonedSourcePackagesDirPath=")
+                    || $0 == "-derivedDataPath" || $0.hasPrefix("-derivedDataPath=")
             }), let file = request.source.resolvedVersionsFile, let pins = try? Data(contentsOf: file),
                let graph = try? JSONDecoder().decode(PackageWorkspace.Pins.self, from: pins) {
                 let key = SHA256.hash(data: pins).map { String(format: "%02x", $0) }.joined()
                 packageWorkspace = try PackageWorkspace.acquire(in: packageWorkspacesDirectory, key: key, pins: graph)
+            }
+            if let packageWorkspace {
+                try Self.createDirectory(derived, ifMissing: true)
+                try FileManager.default.createSymbolicLink(at: derived.appending(path: "SourcePackages"), withDestinationURL: packageWorkspace.directory)
             }
             let packageArguments = packageWorkspace.map { ["-clonedSourcePackagesDirPath", $0.directory.path(percentEncoded: false)] } ?? []
             var cacheSettings: [String: String] = [:]
@@ -177,7 +182,9 @@ public struct XcodeRunner: Sendable {
                     try Self.createDirectory(parent, ifMissing: true)
                 }
                 try Self.createDirectory(cache.directory, ifMissing: true)
-                try FileManager.default.createDirectory(at: derived, withIntermediateDirectories: request.derivedDataDirectory != nil)
+                if packageWorkspace == nil {
+                    try FileManager.default.createDirectory(at: derived, withIntermediateDirectories: request.derivedDataDirectory != nil)
+                }
                 commandSource = try request.source.canonicalized()
                 commandDerivedData = try derived.compilerCanonicalURL()
                 cacheSettings = cache.buildSettings(sourceDirectory: commandSource.workingDirectory, derivedDataDirectory: commandDerivedData)
@@ -313,7 +320,7 @@ private struct PackageWorkspace {
     func complete() async throws {
         // A build phase can edit a dependency. Keep only clean working copies at the submitted pins.
         // Unsupported checkout layouts stay disposable; the build's own result is already known.
-        guard await hasCleanCheckouts() else { return }
+        guard await hasCleanCheckouts(), try discardExpandedArtifacts() else { return }
         // Each successful job can publish its working copy. The first link wins, and that
         // directory stays read-only at the path recorded in Git alternates and origin URLs.
         if symlink(directory.lastPathComponent, seed.path) != 0, errno != EEXIST {
@@ -369,14 +376,13 @@ private struct PackageWorkspace {
             // The kernel lock outlives a killed parent if xcodebuild is still running. When it
             // becomes available, an uncleared marker means even a half-written Git checkout is disposable.
             if manager.fileExists(atPath: dirty.path), manager.fileExists(atPath: destination.path) {
-                try manager.removeItem(at: destination)
+                try removeWorkingCopy(destination)
             }
             try Data().write(to: dirty)
             if !manager.fileExists(atPath: destination.path) {
                 if let frozen {
                     let source = root.appending(path: frozen)
                     try manager.copyItem(at: source, to: destination)
-                    try relocatePackageState(from: source, to: destination)
                 } else {
                     try XcodeRunner.createDirectory(destination, ifMissing: false)
                 }
@@ -385,26 +391,50 @@ private struct PackageWorkspace {
         }
     }
 
-    private static func relocatePackageState(from source: URL, to destination: URL) throws {
-        // Xcode keeps absolute paths to expanded binary artifacts even after resolving in a clone.
-        // Point those paths at the cloned files. Git alternates may keep borrowing the immutable seed.
-        let state = destination.appending(path: "workspace-state.json")
-        let data: Data
-        do { data = try Data(contentsOf: state) }
-        catch let error as CocoaError where error.code == .fileReadNoSuchFile { return }
-        let prefixes = source.compilerVisiblePaths.map { $0 + "/" }
-        var changed = false
-        func relocate(_ value: Any) -> Any {
-            if let path = value as? String, let prefix = prefixes.first(where: { path.hasPrefix($0) }) {
-                changed = true
-                return destination.appending(path: String(path.dropFirst(prefix.count))).path(percentEncoded: false)
-            }
-            if let object = value as? [String: Any] { return object.mapValues(relocate) }
-            if let array = value as? [Any] { return array.map(relocate) }
-            return value
+    /// Reuse Git working copies only. Xcode restores downloaded binaries from its artifact cache
+    /// and checks their published checksums. Expanded XCFrameworks are writable build inputs.
+    private func discardExpandedArtifacts() throws -> Bool {
+        let files = FileManager.default
+        let state = directory.appending(path: "workspace-state.json")
+        for kind in ["artifacts", "prebuilts"] {
+            let expanded = directory.appending(path: kind)
+            if files.fileExists(atPath: expanded.path) { try Self.removeWorkingCopy(expanded) }
         }
-        let updated = relocate(try JSONSerialization.jsonObject(with: data))
-        if changed { try JSONSerialization.data(withJSONObject: updated, options: .sortedKeys).write(to: state, options: .atomic) }
+        guard files.fileExists(atPath: state.path) else { return true }
+        guard var record = try? JSONSerialization.jsonObject(with: Data(contentsOf: state)) as? [String: Any],
+              var object = record["object"] as? [String: Any] else { return false }
+        var changed = false
+        for kind in ["artifacts", "prebuilts"] {
+            if let list = object[kind] {
+                guard let entries = list as? [Any] else { return false }
+                if !entries.isEmpty { object[kind] = []; changed = true }
+            }
+        }
+        if changed {
+            record["object"] = object
+            try JSONSerialization.data(withJSONObject: record, options: .sortedKeys).write(to: state, options: .atomic)
+        }
+        return true
+    }
+
+    private static func removeWorkingCopy(_ url: URL) throws {
+        let files = FileManager.default
+        do { try files.removeItem(at: url); return }
+        catch let error as CocoaError where error.code == .fileWriteNoPermission {
+            // Read-only directories from a dependency archive need owner write/search permissions
+            // for unlinking their children. lstat keeps symbolic links outside this cleanup.
+            func unlockDirectories(_ directory: URL) throws {
+                var info = stat()
+                guard lstat(directory.path, &info) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+                guard info.st_mode & S_IFMT == S_IFDIR else { return }
+                guard chmod(directory.path, info.st_mode | S_IRWXU) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+                for child in try files.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) {
+                    try unlockDirectories(child)
+                }
+            }
+            try unlockDirectories(url)
+            try files.removeItem(at: url)
+        }
     }
 
     private static func removeIdleGenerations(in project: URL, keeping current: String) throws {
@@ -418,10 +448,10 @@ private struct PackageWorkspace {
             // disposable directory, never a half-deleted seed available for reuse.
             let directory = project.appending(path: key)
             let retired = project.appending(path: key + ".retired")
-            if files.fileExists(atPath: retired.path) { try files.removeItem(at: retired) }
+            if files.fileExists(atPath: retired.path) { try removeWorkingCopy(retired) }
             if files.fileExists(atPath: directory.path) {
                 try files.moveItem(at: directory, to: retired)
-                try files.removeItem(at: retired)
+                try removeWorkingCopy(retired)
             }
             try lease.close()
         }
