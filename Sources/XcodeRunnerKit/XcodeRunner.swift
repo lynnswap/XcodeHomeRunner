@@ -162,10 +162,13 @@ public struct XcodeRunner: Sendable {
                 $0 == "-clonedSourcePackagesDirPath" || $0.hasPrefix("-clonedSourcePackagesDirPath=")
                     || $0 == "-derivedDataPath" || $0.hasPrefix("-derivedDataPath=")
             }), let file = request.source.resolvedVersionsFile, let pins = try? Data(contentsOf: file),
-               let graph = try? JSONDecoder().decode(PackageWorkspace.Pins.self, from: pins),
-               graph.pins.allSatisfy({ $0.state.revision != nil }) {
+               let graph = try? JSONDecoder().decode(PackageWorkspace.Pins.self, from: pins) {
                 let key = SHA256.hash(data: pins).map { String(format: "%02x", $0) }.joined()
-                packageWorkspace = try PackageWorkspace.acquire(in: packageWorkspacesDirectory, key: key, pins: graph)
+                if graph.pins.allSatisfy({ $0.state.revision != nil }) {
+                    packageWorkspace = try PackageWorkspace.acquire(in: packageWorkspacesDirectory, key: key, pins: graph)
+                } else {
+                    PackageWorkspace.removeIdleGenerations(in: packageWorkspacesDirectory, keeping: key)
+                }
             }
             if let packageWorkspace {
                 try Self.createDirectory(derived, ifMissing: true)
@@ -366,7 +369,7 @@ private struct PackageWorkspace {
         let root = project.appending(path: key)
         try XcodeRunner.createDirectory(root, ifMissing: true)
         // Retirement is best-effort. Busy or undeletable old generations can be retried after this build.
-        try? removeIdleGenerations(in: project, keeping: key)
+        removeIdleGenerations(in: project, keeping: key)
         let seed = root.appending(path: "Seed")
         var index = 0
         while true {
@@ -446,23 +449,24 @@ private struct PackageWorkspace {
         }
     }
 
-    private static func removeIdleGenerations(in project: URL, keeping current: String) throws {
+    static func removeIdleGenerations(in project: URL, keeping current: String) {
         let files = FileManager.default
-        let names = try files.contentsOfDirectory(atPath: project.path)
+        guard let names = try? files.contentsOfDirectory(atPath: project.path) else { return }
         for name in names {
             let key = name.hasSuffix(".retired") ? String(name.dropLast(".retired".count)) : name
             guard key != current, key.count == 64, key.allSatisfy(\.isHexDigit),
-                  let lease = try lock(in: project, name: key) else { continue }
-            // Retire the directory as a unit. A process killed during deletion leaves a
-            // disposable directory, never a half-deleted seed available for reuse.
+                  let lease = try? lock(in: project, name: key) else { continue }
+            defer { try? lease.close() }
+            // Retire the directory as a unit. Later jobs can retry removing a retired directory.
             let directory = project.appending(path: key)
             let retired = project.appending(path: key + ".retired")
-            if files.fileExists(atPath: retired.path) { try removeWorkingCopy(retired) }
-            if files.fileExists(atPath: directory.path) {
-                try files.moveItem(at: directory, to: retired)
-                try removeWorkingCopy(retired)
-            }
-            try lease.close()
+            do {
+                if files.fileExists(atPath: retired.path) { try removeWorkingCopy(retired) }
+                if files.fileExists(atPath: directory.path) {
+                    try files.moveItem(at: directory, to: retired)
+                    try removeWorkingCopy(retired)
+                }
+            } catch { continue }
         }
     }
 
