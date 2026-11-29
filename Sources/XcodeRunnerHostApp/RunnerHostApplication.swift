@@ -900,7 +900,8 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
         var jobEnvironment = environment
         // A shell job can still run when saved Xcode settings are unreadable. Managed Xcode commands
         // report their own configuration errors when the workflow actually invokes them.
-        if let developer = try? settings.optionsForJobs().values(for: .environment)["DEVELOPER_DIR"] ?? installation.developerDirectory()?.path {
+        let jobXcode = try? settings.optionsForJobs().values(for: .environment)["DEVELOPER_DIR"]
+        if let developer = jobXcode ?? (try? installation.developerDirectory()?.path) {
             jobEnvironment["DEVELOPER_DIR"] = developer
         }
         jobEnvironment["ACTIONS_RUNNER_INPUT_JITCONFIG"] = configuration
