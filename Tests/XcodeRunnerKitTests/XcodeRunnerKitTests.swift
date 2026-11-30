@@ -192,14 +192,25 @@ struct XcodeRunnerKitTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
-        let executable = try script("printf 'build failure\\n' >&2; exit 7", at: root)
+        let executable = try script("""
+        set -eu
+        while [ "$1" != "-derivedDataPath" ]; do shift; done
+        mkdir -p "$2/SourcePackages/artifacts/sdk"
+        touch "$2/SourcePackages/artifacts/sdk/binary"
+        chmod 555 "$2/SourcePackages/artifacts/sdk"
+        echo 'build failure' >&2
+        exit 7
+        """, at: root)
         let request = XcodeBuildRequest(source: .package(root), scheme: "Probe", outputDirectory: root)
+        var runner = XcodeRunner(executableURL: executable)
+        runner.removesImplicitDerivedData = true
         do {
-            _ = try await XcodeRunner(executableURL: executable).run(.test, request: request)
+            _ = try await runner.run(.test, request: request)
             Issue.record("A failing tool returned successfully.")
         } catch let error as XcodeBuildFailure {
             let result = try #require(error.result)
             #expect(result.status == .exited(7))
+            #expect(!FileManager.default.fileExists(atPath: result.derivedDataDirectory.path))
             #expect(error.underlyingError == nil)
             #expect(error.cleanupErrors.isEmpty)
             #expect(try String(contentsOf: result.logURL, encoding: .utf8).contains("build failure"))

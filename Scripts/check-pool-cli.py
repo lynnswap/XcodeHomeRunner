@@ -251,9 +251,10 @@ exec "$(xcrun --find clang)" "$@"
             assert "Specify exactly one" in result.stderr
         for action in ("build-for-testing", "test-without-building", "build", "test"):
             pool_arguments = [] if action == "build" else ["--pool-directory", pool]
+            derived_arguments = [] if action == "test" else ["--derived-data", root / "FixtureDerivedData"]
             result = command(action, "--package", package, "--scheme", "BuildProbe",
                              "--destination", "platform=macOS,arch=arm64",
-                             "--derived-data", root / "FixtureDerivedData",
+                             *derived_arguments,
                              "--output-directory", root / "FixtureOutput",
                              *pool_arguments,
                              "--setting", "CLI_PROBE_SETTING=accepted",
@@ -263,6 +264,12 @@ exec "$(xcrun --find clang)" "$@"
             assert "Log: " in result.stdout and "Result bundle: " in result.stdout
             if action in ("test", "test-without-building"):
                 assert "BuildProbe payload ready" in result.stdout
+                log = Path(next(line[5:] for line in result.stdout.splitlines() if line.startswith("Log: ")))
+                assert log.is_file() and (log.parent / "Results.xcresult").is_dir()
+                if action == "test":
+                    assert not (log.parent / "DerivedData").exists()
+                else:
+                    assert (root / "FixtureDerivedData/Build/Products").is_dir()
 
         # xcrun and xcodebuild follow DEVELOPER_DIR, so a fake Xcode can fail Simulator deletion.
         fake_tools = root / "FakeXcode.app/Contents/Developer/usr/bin"
