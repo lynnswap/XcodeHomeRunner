@@ -33,9 +33,13 @@ swift build -c release --product xcode-runner
 runner="$PWD/.build/release/xcode-runner"
 ```
 
-The standalone CLI runs Xcode on the Mac where you invoke it. To run
-previously built tests locally, pass the same `--derived-data` directory to
-`build-for-testing` and `test-without-building`.
+The standalone CLI runs Xcode on the Mac where you invoke it.
+After `test` or `test-without-building` finishes, the CLI removes the
+DerivedData it created for that run, including after failure or cancellation.
+The build log and any result bundle stay in the job directory. To keep the
+build products for debugging or reuse, pass `--derived-data <directory>`.
+To run previously built tests, pass the same directory to `build-for-testing`
+and `test-without-building`.
 
 ## iOS Simulators
 

@@ -12,6 +12,7 @@ public struct XcodeRunner: Sendable {
     /// require a launchd environment setting or restarting the calling process.
     public var buildServiceExecutableURL: URL?
     package var packageWorkspacesDirectory: URL?
+    package var removesImplicitDerivedData = false
     public var executionPool: HostExecutionPool?
     /// A shared Simulator pool. When nil, runs use executionPool.simulatorPool,
     /// or SimulatorPool.defaultDirectory when no execution pool is configured.
@@ -271,6 +272,11 @@ public struct XcodeRunner: Sendable {
         if status == .exited(0) {
             do { try await packageWorkspace?.complete() } catch { cleanupErrors.append(error) }
         }
+        if removesImplicitDerivedData && request.derivedDataDirectory == nil {
+            do { try removeBuildDirectory(derived) }
+            catch let error as CocoaError where error.code == .fileNoSuchFile { }
+            catch { cleanupErrors.append(error) }
+        }
         do { try packageWorkspace?.lock.close() } catch { cleanupErrors.append(error) }
         do { try packageWorkspace?.generation.close() } catch { cleanupErrors.append(error) }
         do { try log?.close() } catch { cleanupErrors.append(error) }
@@ -388,7 +394,7 @@ private struct PackageWorkspace {
             // The kernel lock outlives a killed parent if xcodebuild is still running. When it
             // becomes available, an uncleared marker means even a half-written Git checkout is disposable.
             if manager.fileExists(atPath: dirty.path), manager.fileExists(atPath: destination.path) {
-                try removeWorkingCopy(destination)
+                try removeBuildDirectory(destination)
             }
             try Data().write(to: dirty)
             if !manager.fileExists(atPath: destination.path) {
@@ -410,7 +416,7 @@ private struct PackageWorkspace {
         let state = directory.appending(path: "workspace-state.json")
         for kind in ["artifacts", "prebuilts"] {
             let expanded = directory.appending(path: kind)
-            if files.fileExists(atPath: expanded.path) { try Self.removeWorkingCopy(expanded) }
+            if files.fileExists(atPath: expanded.path) { try removeBuildDirectory(expanded) }
         }
         guard files.fileExists(atPath: state.path) else { return true }
         guard var record = try? JSONSerialization.jsonObject(with: Data(contentsOf: state)) as? [String: Any],
@@ -429,26 +435,6 @@ private struct PackageWorkspace {
         return true
     }
 
-    private static func removeWorkingCopy(_ url: URL) throws {
-        let files = FileManager.default
-        do { try files.removeItem(at: url); return }
-        catch let error as CocoaError where error.code == .fileWriteNoPermission {
-            // Read-only directories from a dependency archive need owner write/search permissions
-            // for unlinking their children. lstat keeps symbolic links outside this cleanup.
-            func unlockDirectories(_ directory: URL) throws {
-                var info = stat()
-                guard lstat(directory.path, &info) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-                guard info.st_mode & S_IFMT == S_IFDIR else { return }
-                guard chmod(directory.path, info.st_mode | S_IRWXU) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-                for child in try files.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) {
-                    try unlockDirectories(child)
-                }
-            }
-            try unlockDirectories(url)
-            try files.removeItem(at: url)
-        }
-    }
-
     static func removeIdleGenerations(in project: URL, keeping current: String) {
         let files = FileManager.default
         guard let names = try? files.contentsOfDirectory(atPath: project.path) else { return }
@@ -461,10 +447,10 @@ private struct PackageWorkspace {
             let directory = project.appending(path: key)
             let retired = project.appending(path: key + ".retired")
             do {
-                if files.fileExists(atPath: retired.path) { try removeWorkingCopy(retired) }
+                if files.fileExists(atPath: retired.path) { try removeBuildDirectory(retired) }
                 if files.fileExists(atPath: directory.path) {
                     try files.moveItem(at: directory, to: retired)
-                    try removeWorkingCopy(retired)
+                    try removeBuildDirectory(retired)
                 }
             } catch { continue }
         }
@@ -476,5 +462,25 @@ private struct PackageWorkspace {
         if descriptor >= 0 { return FileHandle(fileDescriptor: descriptor, closeOnDealloc: true) }
         if errno == EWOULDBLOCK { return nil }
         throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [NSURLErrorKey: url])
+    }
+}
+
+private func removeBuildDirectory(_ url: URL) throws {
+    let files = FileManager.default
+    do { try files.removeItem(at: url); return }
+    catch let error as CocoaError where error.code == .fileWriteNoPermission {
+        // Read-only directories from a dependency archive need owner write/search permissions
+        // for unlinking their children. lstat keeps symbolic links outside this cleanup.
+        func unlockDirectories(_ directory: URL) throws {
+            var info = stat()
+            guard lstat(directory.path, &info) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            guard info.st_mode & S_IFMT == S_IFDIR else { return }
+            guard chmod(directory.path, info.st_mode | S_IRWXU) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            for child in try files.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) {
+                try unlockDirectories(child)
+            }
+        }
+        try unlockDirectories(url)
+        try files.removeItem(at: url)
     }
 }

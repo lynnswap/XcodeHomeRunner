@@ -151,6 +151,7 @@ struct BuildOptions: ParsableArguments {
         var runner = XcodeRunner(
             developerDirectory: developerDirectory.map(Self.url) ?? (inheritsXcode ? nil : host?.developerDirectory)
         )
+        runner.removesImplicitDerivedData = action == .test || action == .testWithoutBuilding
         if host != nil, let path = ProcessInfo.processInfo.environment["XCODE_RUNNER_PACKAGE_WORKSPACES"] {
             runner.packageWorkspacesDirectory = URL(filePath: path)
         }
