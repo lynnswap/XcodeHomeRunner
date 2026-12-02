@@ -338,6 +338,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
     private var poolMonitoring: Task<Void, Never>?
     private var simulatorMaintenance: Task<Void, Never>?
     private var resourceMonitoring: Task<Void, Never>?
+    private var volumeMonitoring: Task<Void, Never>?
     private var githubMonitoring: Task<Void, Never>?
     private var storagePreparation: Task<Void, Never>?
     private var signals: [any DispatchSourceSignal] = []
@@ -454,6 +455,12 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
             while !Task.isCancelled {
                 settings.sampleResources()
                 do { try await Task.sleep(for: RunnerMetricSampler.interval) } catch { return }
+            }
+        }
+        volumeMonitoring = Task {
+            while !Task.isCancelled {
+                await settings.refreshExternalVolumes()
+                do { try await Task.sleep(for: .seconds(15)) } catch { return }
             }
         }
         simulatorMaintenance = Task {
@@ -594,6 +601,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
         poolMonitoring?.cancel()
         simulatorMaintenance?.cancel()
         resourceMonitoring?.cancel()
+        volumeMonitoring?.cancel()
         githubMonitoring?.cancel()
         storagePreparation?.cancel()
         Task {

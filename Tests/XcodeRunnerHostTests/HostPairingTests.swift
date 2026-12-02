@@ -1160,6 +1160,8 @@ struct HostPairingTests {
         await runner.refreshPoolStatus()
         runner.sampleResources()
         runner.sampleResources()
+        await runner.refreshExternalVolumes()
+        let mountedVolumes = try #require(runner.externalVolumes)
         var ownDefaults = HostJobOptions()
         ownDefaults.environment = [.init(name: "RUN_GROUP", value: "local")]
         try runner.saveJobOptions([.environment: ownDefaults.environment])
@@ -1196,6 +1198,7 @@ struct HostPairingTests {
 
         // The settings report carries only the latest sample. Opening Activity also retrieves the runner's history.
         let pane = MacPaneModel(macs: macs, id: managed.id, relay: (dashboard, shown.id), removed: {})
+        #expect(pane.report?.externalVolumes == mountedVolumes)
         let activity = Task { await pane.watchActivity() }
         defer { activity.cancel() }
         try await waitUntil { pane.resourceHistory.samples == runner.resourceHistory.samples }

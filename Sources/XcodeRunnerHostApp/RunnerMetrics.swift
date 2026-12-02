@@ -1,6 +1,36 @@
 import Darwin
 import Foundation
 
+/// A mounted external volume on the runner. APFS volumes may share free space, so each reports its own capacity.
+struct RunnerVolume: Codable, Equatable, Identifiable, Sendable {
+    let mountPoint: URL
+    let name: String
+    let totalBytes: Int64?
+    let availableBytes: Int64?
+    let containsJobStorage: Bool
+
+    var id: URL { mountPoint }
+
+    @concurrent static func mountedExternalVolumes(storageDirectory: URL?) async -> [Self]? {
+        let properties: Set<URLResourceKey> = [.volumeIsLocalKey, .volumeIsInternalKey]
+        guard let urls = FileManager.default.mountedVolumeURLs(
+            includingResourceValuesForKeys: nil, options: [.skipHiddenVolumes]
+        ) else { return nil }
+        let storageVolume = try? storageDirectory?.resourceValues(forKeys: [.volumeURLKey]).volume
+        return urls.compactMap { url -> Self? in
+            guard let location = try? url.resourceValues(forKeys: properties),
+                  location.volumeIsLocal == true, location.volumeIsInternal == false else { return nil }
+            let values = try? url.resourceValues(forKeys: [.volumeLocalizedNameKey, .volumeTotalCapacityKey, .volumeAvailableCapacityKey])
+            return Self(
+                mountPoint: url, name: values?.volumeLocalizedName ?? url.lastPathComponent,
+                totalBytes: values?.volumeTotalCapacity.map(Int64.init),
+                availableBytes: values?.volumeAvailableCapacity.map(Int64.init),
+                containsJobStorage: url == storageVolume
+            )
+        }.sorted { $0.mountPoint.path < $1.mountPoint.path }
+    }
+}
+
 /// One sample from the runner Mac. CPU fractions include all its processors.
 struct RunnerMetricSample: Codable, Equatable, Sendable {
     struct CPU: Codable, Equatable, Sendable {

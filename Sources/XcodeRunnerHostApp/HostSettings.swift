@@ -293,6 +293,7 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
     let configurationCleanupError: String?
     let savedStorageDirectory: URL?
     let activeStorageDirectory: URL?
+    let externalVolumes: [RunnerVolume]?
     let storageError: String?
     let savedDeveloperDirectory: URL?
     let installedXcodes: [InstalledXcode]
@@ -330,6 +331,7 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
         configurationCleanupError = settings.configurationCleanupError
         savedStorageDirectory = settings.savedStorageDirectory
         activeStorageDirectory = settings.activeStorageDirectory
+        externalVolumes = settings.externalVolumes
         storageError = settings.storageError
         savedDeveloperDirectory = settings.savedDeveloperDirectory
         installedXcodes = settings.installedXcodes
@@ -441,6 +443,12 @@ final class HostSettingsModel: HostSettingsDisplay {
     let hostDraft = HostSettingsDraft()
     let runnerSave = SettingsSave<RunnerSetting>()
     private(set) var activeStorageDirectory: URL?
+    private(set) var externalVolumes: [RunnerVolume]?
+
+    func refreshExternalVolumes() async {
+        externalVolumes = await RunnerVolume.mountedExternalVolumes(storageDirectory: activeStorageDirectory)
+    }
+
     private(set) var storageError: String?
     private(set) var storageSaveError: String?
     private(set) var savedStorageDirectory: URL?
