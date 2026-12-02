@@ -209,6 +209,14 @@ private struct StorageSection: View {
         let isRestarting = model.isRestarting
         let canEdit = model.canEditStorageDirectory
         Section("Storage") {
+            if let volumes = report.externalVolumes {
+                if volumes.isEmpty {
+                    LabeledContent("External volumes", value: "None mounted")
+                }
+                ForEach(volumes) { volume in
+                    VolumeUsageRow(volume: volume)
+                }
+            }
             TextField("Storage folder", text: $model.storageDirectoryInput, prompt: Text("Not chosen"))
                 .accessibilityIdentifier("storage-folder")
                 .disabled(!canEdit)
@@ -252,6 +260,42 @@ private struct StorageSection: View {
         case 1?: "1 Xcode job was running on \(mac) at the last read."
         case let count?: "\(count) Xcode jobs were running on \(mac) at the last read."
         }
+    }
+}
+
+private struct VolumeUsageRow: View {
+    let volume: RunnerVolume
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            LabeledContent {
+                if let total = volume.totalBytes, total >= 0 {
+                    Text("\(total, format: .byteCount(style: .decimal)) total")
+                }
+            } label: {
+                Label(volume.name, systemImage: "externaldrive.fill")
+                if volume.containsJobStorage { Text("Job storage") }
+            }
+            if let total = volume.totalBytes, total > 0, let free = volume.availableBytes, (0...total).contains(free) {
+                let used = total - free
+                Gauge(value: Double(used), in: 0...Double(total)) {
+                    EmptyView()
+                }
+                .gaugeStyle(.linearCapacity)
+                .tint(.accentColor)
+                .accessibilityLabel("Space used")
+                HStack {
+                    Text("\(used, format: .byteCount(style: .decimal)) used")
+                    Spacer()
+                    Text("\(free, format: .byteCount(style: .decimal)) free")
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            } else {
+                Text("Space usage unavailable").foregroundStyle(.secondary)
+            }
+        }
+        .accessibilityElement(children: .combine)
     }
 }
 
