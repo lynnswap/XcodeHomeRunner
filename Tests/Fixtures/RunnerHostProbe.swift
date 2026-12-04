@@ -90,7 +90,9 @@ private actor Actions {
                             "messageQueueAccessToken": "queue", "statistics": ["totalAssignedJobs": 0, "totalAvailableJobs": available]]
             case ("GET", "acquirablejobs"):
                 if let folder { try Data().write(to: folder.appending(path: "recovered-offer")) }
-                response = ["value": [["runnerRequestId": id]]]
+                response = ["value": [["runnerRequestId": id, "workflowRunId": 47,
+                                       "jobId": "00000000-0000-0000-0000-000000000047",
+                                       "requestLabels": ["fixture"], "queueTime": "2026-01-01T12:00:00.123Z"]]]
             case ("PATCH", _) where parts.contains("sessions"):
                 response = ["sessionId": parts.last!, "messageQueueUrl": "https://fixture.invalid/\(id)/messages",
                             "messageQueueAccessToken": "renewed-queue", "statistics": ["totalAssignedJobs": 0]]
@@ -128,7 +130,8 @@ private actor Actions {
                    !FileManager.default.fileExists(atPath: stale.path),
                    (!FileManager.default.fileExists(atPath: folder.appending(path: "sent-stale-demand").path) ||
                     FileManager.default.fileExists(atPath: folder.appending(path: "verified-demand").path)), started.insert(id).inserted {
-                    response = ["messageId": 2, "body": "[{\"messageType\":\"JobStarted\",\"runnerRequestId\":\(id)}]"]
+                    let body = #"[{"messageType":"JobStarted","runnerRequestId":\#(id),"runnerAssignTime":"2026-01-01T12:02:00Z"}]"#
+                    response = ["messageId": 2, "body": body]
                     break
                 }
                 let required = try? String(contentsOf: folder.appending(path: "required-label"), encoding: .utf8)
@@ -140,7 +143,11 @@ private actor Actions {
                 delivered.insert(id)
                 let assigned = FileManager.default.fileExists(atPath: folder.appending(path: "assigned").path)
                 let type = assigned ? "JobAssigned" : "JobAvailable"
-                response = ["messageId": 1, "body": "[{\"messageType\":\"\(type)\",\"runnerRequestId\":\(id)}]",
+                let request = assigned ? 0 : id
+                let job = assigned ? "00000000-0000-0000-0000-000000000048" : "00000000-0000-0000-0000-000000000047"
+                let completed = assigned ? #"{"messageType":"JobCompleted","runnerRequestId":0,"jobId":"00000000-0000-0000-0000-000000000049","finishTime":"2026-01-01T12:03:00Z"},"# : ""
+                let body = #"[\#(completed){"messageType":"\#(type)","runnerRequestId":\#(request),"workflowRunId":47,"jobId":"\#(job)","requestLabels":["fixture"],"queueTime":"2026-01-01T12:00:00.123Z","scaleSetAssignTime":"2026-01-01T12:01:00Z","jobDisplayName":"fixture job details"}]"#
+                response = ["messageId": 1, "body": body,
                             "statistics": ["totalAssignedJobs": assigned ? 1 : 0]]
             case ("POST", "acquirejobs"):
                 if let folder { try Data().write(to: folder.appending(path: "acquired")) }
