@@ -114,16 +114,21 @@ struct Host: AsyncParsableCommand {
 
     struct Storage: AsyncParsableCommand {
         static let configuration = CommandConfiguration(
-            abstract: "Inspect or initialize the host's job-data directory.",
+            abstract: "Inspect or initialize the job-data directory on this Mac.",
             subcommands: [Status.self, Configure.self]
         )
 
         struct Status: AsyncParsableCommand {
+            static let configuration = CommandConfiguration(
+                abstract: "Show this Mac's active storage directory and identify the Mac.",
+                discussion: pairedStorageHelp
+            )
+
             @Flag var json = false
 
             mutating func run() async throws {
                 let installation = HostInstallation()
-                try report(installation, storage: installation.storage(), json: json)
+                try report(installation, storage: installation.storage(), json: json, macName: localMacName)
             }
         }
 
@@ -152,6 +157,11 @@ struct Host: AsyncParsableCommand {
         }
 
         struct Get: AsyncParsableCommand {
+            static let configuration = CommandConfiguration(
+                abstract: "Read settings on this Mac as JSON.",
+                discussion: pairedStorageHelp
+            )
+
             @Option(help: "Return only this scope: pool, buildService, xcode, storage, githubRepositories, runnerLabels, or paused.")
             var scope: String?
 
@@ -160,7 +170,12 @@ struct Host: AsyncParsableCommand {
                     guard let scope = HostSettingsScope(rawValue: value) else { throw ValidationError("Unknown settings scope: \(value)") }
                     return scope
                 }
-                try writeSettingsJSON(await HostSettingsService().getSettings(scope: selected))
+                let snapshot = await HostSettingsService().getSettings(scope: selected)
+                if selected == .storage {
+                    try writeSettingsJSON(LocalHostSettings(macName: localMacName, settings: snapshot.settings))
+                } else {
+                    try writeSettingsJSON(snapshot)
+                }
             }
         }
 
@@ -174,6 +189,20 @@ struct Host: AsyncParsableCommand {
             }
         }
     }
+}
+
+private let pairedStorageHelp = """
+    With the bundled CLI, use 'xcode-runner host status' to inspect storage on the paired host. \
+    For a managed Mac, use 'xcode-runner host status --mac <id>'.
+    """
+
+private var localMacName: String {
+    Foundation.Host.current().localizedName ?? ProcessInfo.processInfo.hostName
+}
+
+private struct LocalHostSettings: Encodable {
+    let macName: String
+    let settings: [HostSetting]
 }
 
 private func writeSettingsJSON(_ result: some Encodable) throws {
@@ -205,6 +234,7 @@ private func reportBuildService(_ installation: HostInstallation, executable: UR
 }
 
 private struct HostStorageStatus: Encodable {
+    let macName: String?
     let hostRoot: String
     let runnersRoot: String
     let toolsDirectory: String
@@ -216,7 +246,8 @@ private struct HostStorageStatus: Encodable {
     let compilationCacheDirectory: String?
     let buildDirectory: String?
 
-    init(_ installation: HostInstallation, storage: HostInstallation.Storage?) {
+    init(_ installation: HostInstallation, storage: HostInstallation.Storage?, macName: String?) {
+        self.macName = macName
         hostRoot = installation.hostRoot.path(percentEncoded: false)
         runnersRoot = installation.runnersRoot.path(percentEncoded: false)
         toolsDirectory = installation.toolsDirectory.path(percentEncoded: false)
@@ -230,17 +261,33 @@ private struct HostStorageStatus: Encodable {
     }
 }
 
-private func report(_ installation: HostInstallation, storage: HostInstallation.Storage?, json: Bool) throws {
+private func report(_ installation: HostInstallation, storage: HostInstallation.Storage?, json: Bool, macName: String? = nil) throws {
     if json {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
-        let data = try encoder.encode(HostStorageStatus(installation, storage: storage))
-        try FileHandle.standardOutput.write(contentsOf: data + Data("\n".utf8))
-    } else if let storage {
-        print("Job data: \(storage.directory.path(percentEncoded: false))")
-    } else {
-        print("Host storage is not configured.")
+        let data = try encoder.encode(HostStorageStatus(installation, storage: storage, macName: macName))
+        return try FileHandle.standardOutput.write(contentsOf: data + Data("\n".utf8))
     }
+    let line = if let storage {
+        "Job data: \(storage.directory.path(percentEncoded: false))"
+    } else {
+        "Host storage is not configured."
+    }
+    print(line)
+    if let macName {
+        // Keep the storage line first when the caller combines stdout and stderr.
+        fflush(nil)
+        reportLocalMac(macName)
+    }
+}
+
+private func reportLocalMac(_ name: String) {
+    // Keep the annotation best effort when a script redirects stderr.
+    var descriptor = pollfd(fd: STDERR_FILENO, events: Int16(POLLOUT), revents: 0)
+    guard poll(&descriptor, 1, 0) == 1, descriptor.revents & Int16(POLLOUT) != 0 else { return }
+    let previous = signal(SIGPIPE, SIG_IGN)
+    defer { signal(SIGPIPE, previous) }
+    try? FileHandle.standardError.write(contentsOf: Data("Local Mac: \(name)\n".utf8))
 }
 
 /// The app that contains this `xcode-runner`. It runs what needs the app's Keychain items or its requests to a host.
