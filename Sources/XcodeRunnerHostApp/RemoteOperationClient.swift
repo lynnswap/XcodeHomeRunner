@@ -155,12 +155,18 @@ struct Checkout: Equatable, Sendable {
     private static func addIncludedFiles(
         at item: URL, path: String, type: FileAttributeType?, to files: inout Set<String>
     ) throws {
-        guard files.insert(path).inserted, type == .typeDirectory else { return }
-        // The archive runs with no recursion. List descendants explicitly and keep symlinks as links.
-        for name in try FileManager.default.contentsOfDirectory(atPath: item.path(percentEncoded: false)) where !isGitMetadata(name) {
-            let child = item.appending(component: name)
-            try addIncludedFiles(at: child, path: path + "/" + name, type: fileType(at: child), to: &files)
+        if type == .typeDirectory {
+            let children = try FileManager.default.contentsOfDirectory(atPath: item.path).filter { !isGitMetadata($0) }
+            if !children.isEmpty {
+                // Let tar create parents with writable permissions as it does for Git's file list.
+                for name in children {
+                    let child = item.appending(component: name)
+                    try addIncludedFiles(at: child, path: path + "/" + name, type: fileType(at: child), to: &files)
+                }
+                return
+            }
         }
+        files.insert(path)
     }
 
     /// A dashboard results folder may not exist yet, even when a parent is a symlink.

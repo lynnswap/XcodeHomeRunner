@@ -1587,7 +1587,7 @@ struct HostPairingTests {
     @Test func checkoutAddsOnlyTheSelectedIgnoredPaths() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         let package = root.appending(path: "Generated/Local Package")
-        try FileManager.default.createDirectory(at: package, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: package.appending(path: "Empty"), withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         try git("init", "--quiet", in: root)
         try Data("Generated/\nVersion.txt\n".utf8).write(to: root.appending(path: ".gitignore"))
@@ -1606,7 +1606,7 @@ struct HostPairingTests {
             including: ["Local Package", "Local Package/Package.swift", alias, "../Version.txt"], excludingResultsIn: output
         )
         #expect(files.sorted() == [
-            ".gitignore", "Generated/Local Package", "Generated/Local Package/Package.swift", "Generated/Package Alias", "Version.txt",
+            ".gitignore", "Generated/Local Package/Empty", "Generated/Local Package/Package.swift", "Generated/Package Alias", "Version.txt",
         ])
     }
 
