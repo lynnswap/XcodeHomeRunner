@@ -32,37 +32,44 @@ actor GitHubTestTransport {
 }
 
 struct GitHubClientTests {
-    @Test(arguments: [0, 1])
-    func replacesStaleScaleSetLabelsAfterRegisteredRunnersFinish(_ registered: Int) async throws {
+    @Test(arguments: [false, true], [false, true])
+    func replacesStaleScaleSetLabelsAfterRegisteredRunnersFinish(_ hasActiveRunner: Bool, _ lostXcode: Bool) async throws {
         let sets = "/_apis/runtime/runnerscalesets"
-        let old = #"{"id":1,"labels":[{"type":"System","name":"old"}]}"#
+        let oldLabel = lostXcode ? "ios-simulator-27.2" : "old"
+        let old = #"{"id":1,"labels":[{"type":"System","name":"\#(oldLabel)"}]}"#
         let fresh = #"{"id":2,"labels":[{"type":"System","name":"new"}]}"#
+        let assigned = hasActiveRunner && lostXcode ? 1 : 0
+        let available = !hasActiveRunner && lostXcode ? 1 : 0
+        let registered = hasActiveRunner ? 1 : 0
         var replies: [GitHubTestTransport.Reply] = [
             .init(path: "/actions/runner-registration", body: #"{"url":"https://example.com","token":"admin"}"#),
             .init(path: sets, body: #"{"value":[\#(old)]}"#),
-            .init(path: sets + "/1", body: old),
-            .init(path: sets + "/1", body: #"{"statistics":{"totalAvailableJobs":0,"totalAcquiredJobs":0,"totalAssignedJobs":0,"totalRunningJobs":0,"totalRegisteredRunners":\#(registered)}}"#),
         ]
+        if !lostXcode { replies.append(.init(path: sets + "/1", body: old)) }
+        replies.append(.init(path: sets + "/1", body: #"{"statistics":{"totalAvailableJobs":\#(available),"totalAcquiredJobs":0,"totalAssignedJobs":\#(assigned),"totalRunningJobs":0,"totalRegisteredRunners":\#(registered)}}"#))
         if registered == 0 {
             replies += [.init(path: sets + "/1", body: "", status: 204), .init(path: sets, body: fresh)]
         }
         let selected = registered == 0 ? 2 : 1
-        replies.append(.init(path: sets + "/\(selected)/sessions", body: #"{"sessionId":"00000000-0000-0000-0000-000000000001","messageQueueUrl":"https://example.com/queue","messageQueueAccessToken":"queue","statistics":{"totalAssignedJobs":0,"totalAvailableJobs":0}}"#))
-        if registered != 0 { replies.append(.init(path: "/queue", body: "", status: 202)) }
+        replies.append(.init(path: sets + "/\(selected)/sessions", body: #"{"sessionId":"00000000-0000-0000-0000-000000000001","messageQueueUrl":"https://example.com/queue","messageQueueAccessToken":"queue","statistics":{"totalAssignedJobs":\#(assigned),"totalAvailableJobs":0}}"#))
+        if hasActiveRunner { replies.append(.init(path: "/queue", body: "", status: 202)) }
         let transport = GitHubTestTransport(replies)
         let grant = GitHubRunnerScaleSet.Grant(repository: "example/project", registrationToken: "test")
         let session = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: session) }
         let set = try await GitHubRunnerScaleSet.connect(grant: grant, name: "runner", labels: ["new"], owner: "runner",
             sessionFile: session, renewGrant: { grant }, transport: { try await transport.send($0) })
-        if registered != 0 {
+        if hasActiveRunner {
             try await set.listen(pool: HostExecutionPool(directory: session.deletingLastPathComponent()),
-                hasCapacity: { true }, workerIsRunning: { false }, whileAuthorized: { _ in }, begin: {}, finish: {},
+                hasCapacity: { true }, workerIsRunning: { false },
+                whileAuthorized: { #expect($0 == .checkConnection) },
+                begin: { Issue.record("Unexpected reservation during label migration") }, finish: {},
                 run: { _, _ in Issue.record("Unexpected job during label migration") })
             #expect(await transport.requests.last?.value(forHTTPHeaderField: "X-ScaleSetMaxCapacity") == "0")
         }
         let requests = await transport.requests
-        #expect(requests.contains { $0.httpMethod == "DELETE" } == (registered == 0))
+        #expect(requests.contains { $0.httpMethod == "DELETE" } == !hasActiveRunner)
+        #expect(requests.contains { $0.httpMethod == "PATCH" } == !lostXcode)
     }
 
     @Test func repositoryLookupUsesTheRegistrationNameAndReturnsTheStableIdentifier() async throws {

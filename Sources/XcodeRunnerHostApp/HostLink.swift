@@ -98,7 +98,7 @@ enum RunnerRequest: Codable, Sendable {
     case inventory
     case prepareArchive(GitHubRunnerDownload)
     case install(RunnerProvisioner.InstallationRequest)
-    case configureJobRunner(runner: String, repositoryID: Int, labels: [String])
+    case configureJobRunner(runner: String, repositoryID: Int, labels: [String], developerDirectory: String?)
     case retainRegistration(runner: String)
     case markUnregistering(runner: String, repositoryID: Int)
     case markRemoved(runner: String)

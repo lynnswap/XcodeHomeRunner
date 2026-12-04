@@ -254,7 +254,7 @@ final class RemoteOperations {
             .inherit.updating(["DEVELOPER_DIR": $0])
         } ?? .inherit
         labels = labels.filter { !RunnerEnvironment.isVersionLabel($0.lowercased()) }
-        labels += try await RunnerEnvironment.detect(installation, jobXcode: jobXcode)
+        labels += try await RunnerEnvironment.detect(installation, jobXcode: jobXcode).labels
         guard let script = Bundle.module.url(forResource: "run-workflow", withExtension: "py") else {
             throw RemoteOperationFailure("The workflow helper is missing.")
         }

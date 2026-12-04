@@ -49,17 +49,14 @@ package struct GitHubRunnerScaleSet: Sendable {
         let id: Int
         let labels: [Label]
 
-        func matches(_ definition: Definition) -> Bool {
-            Set(labels.map { $0.name.lowercased() }) == Set(definition.labels.map { $0.name.lowercased() })
-        }
+        var routingLabels: Set<String> { Set(labels.map { $0.name.lowercased() }) }
     }
 
     private struct ScaleSetActivity: Decodable {
         struct Counts: Decodable {
             let totalAvailableJobs, totalAcquiredJobs, totalAssignedJobs, totalRunningJobs, totalRegisteredRunners: Int
-            var isIdle: Bool {
-                totalAvailableJobs == 0 && totalAcquiredJobs == 0 && totalAssignedJobs == 0
-                    && totalRunningJobs == 0 && totalRegisteredRunners == 0
+            var hasClaimsOrRunners: Bool {
+                totalAcquiredJobs != 0 || totalAssignedJobs != 0 || totalRunningJobs != 0 || totalRegisteredRunners != 0
             }
         }
         let statistics: Counts
@@ -82,6 +79,7 @@ package struct GitHubRunnerScaleSet: Sendable {
     }
     private let id: Int
     private let needsLabelRefresh: Bool
+    private let hasStaleXcodeLabels: Bool
     private let sessionFile: URL
     private struct SavedSession: Codable { let set: Int; let session: UUID }
     let session: Session
@@ -134,21 +132,33 @@ package struct GitHubRunnerScaleSet: Sendable {
         let sets = credentials.url.appending(path: "_apis/runtime/runnerscalesets")
         let auth = "Bearer " + credentials.token
         let definition = Definition(name: name, labels: labels.map { Label(name: $0) })
+        let desiredLabels = Set(labels.map { $0.lowercased() })
         var needsLabelRefresh = false
+        var hasStaleXcodeLabels = false
         var existing = try await find(name, at: sets, authorization: auth, transport: transport)
-        if let found = existing, !found.matches(definition) {
+        if let found = existing, found.routingLabels != desiredLabels {
             let url = versioned(sets.appending(path: String(found.id)))
-            let updated: ScaleSet = try await json(url, method: "PATCH", authorization: auth,
-                body: JSONEncoder().encode(definition), transport: transport)
-            if !updated.matches(definition) {
-                // GitHub can return success while retaining the original routing labels. A host reconnects
-                // after each job, so an existing assignment can finish before we replace its scale set.
+            let removesXcodeLabels = found.routingLabels.subtracting(desiredLabels).contains(where: RunnerEnvironment.requiresSelectedXcode)
+            let needsReplacement: Bool
+            if removesXcodeLabels {
+                // Even a successful PATCH would leave this set's earlier assignments in its queue.
+                needsReplacement = true
+            } else {
+                let updated: ScaleSet = try await json(url, method: "PATCH", authorization: auth,
+                    body: JSONEncoder().encode(definition), transport: transport)
+                needsReplacement = updated.routingLabels != desiredLabels
+            }
+            if needsReplacement {
                 let activity: ScaleSetActivity = try await json(url.appending(queryItems: [.init(name: "includeStatistics", value: "true")]),
                     authorization: auth, transport: transport)
-                if activity.statistics.isIdle {
+                // Available offers are unclaimed. Stale Xcode offers cannot be drained by running them.
+                if !activity.statistics.hasClaimsOrRunners && (activity.statistics.totalAvailableJobs == 0 || removesXcodeLabels) {
                     try await delete(url, token: credentials.token, transport: transport)
                     existing = nil
-                } else { needsLabelRefresh = true }
+                } else {
+                    needsLabelRefresh = true
+                    hasStaleXcodeLabels = removesXcodeLabels
+                }
             }
         }
         let id: Int
@@ -193,7 +203,8 @@ package struct GitHubRunnerScaleSet: Sendable {
                     method: "PATCH", authorization: "Bearer " + credentials.token, transport: transport)
             }
         }
-        return Self(id: id, needsLabelRefresh: needsLabelRefresh, sessionFile: sessionFile, session: session, endpoint: endpoint,
+        return Self(id: id, needsLabelRefresh: needsLabelRefresh, hasStaleXcodeLabels: hasStaleXcodeLabels,
+                    sessionFile: sessionFile, session: session, endpoint: endpoint,
                     runnersURL: credentials.url.appending(path: "_apis/distributedtask/pools/0/agents"),
                     admin: admin, queue: queue, transport: transport)
     }
@@ -232,7 +243,7 @@ package struct GitHubRunnerScaleSet: Sendable {
         let jobs = Jobs(pool: pool, set: self, workerIsRunning: workerIsRunning, authorize: { try await whileAuthorized(.acceptJob) }, begin: begin, finish: finish, run: run)
         try await withTaskCancellationHandler {
             do {
-                try await jobs.receive([], statistics: session.statistics, recovering: true)
+                if !hasStaleXcodeLabels { try await jobs.receive([], statistics: session.statistics, recovering: true) }
                 var last: Int?
                 var retryUntil: ContinuousClock.Instant?
                 while !jobs.ended {
@@ -256,7 +267,9 @@ package struct GitHubRunnerScaleSet: Sendable {
                         let events = body.isEmpty ? [] : try JSONDecoder().decode([Offer].self, from: Data(body.utf8))
                         if jobs.holdsSlot, !jobs.started, try workerIsRunning() { jobs.workerStarted() }
                         if let assigned = message.statistics?.totalAssignedJobs { jobs.observeDemand(assigned) }
-                        try await jobs.receive(events, statistics: message.statistics)
+                        // A recovered assignment may be described only by an aggregate count. Launching any
+                        // worker here could pick up a job that matched an unavailable Xcode or runtime.
+                        if !hasStaleXcodeLabels { try await jobs.receive(events, statistics: message.statistics) }
                         try await acknowledge(message.messageId)
                         last = message.messageId
                         retryUntil = nil

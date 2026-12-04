@@ -28,6 +28,7 @@ private actor Actions {
     private var delivered: Set<Int> = []
     private var started: Set<Int> = []
     private var emptyMessages: Set<Int> = []
+    private var routingLabels: [Int: [String]] = [:]
 
     init(home: URL) { self.home = home }
 
@@ -60,7 +61,17 @@ private actor Actions {
                 }
                 let withdrawn = folder.map { FileManager.default.fileExists(atPath: $0.appending(path: "withdrawn").path) } ?? false
                 response = ["statistics": ["totalAssignedJobs": withdrawn ? 0 : 1, "totalAvailableJobs": withdrawn ? 1 : 0]]
-            case ("POST", "runnerscalesets"): response = ["id": id, "labels": [["name": "fixture", "type": "System"]]]
+            case ("POST", "runnerscalesets"):
+                struct Definition: Decodable {
+                    struct Label: Codable { let name: String; let type: String }
+                    let labels: [Label]
+                }
+                let labels = try JSONDecoder().decode(Definition.self, from: request.httpBody ?? Data()).labels
+                routingLabels[id] = labels.map(\.name)
+                if let folder {
+                    try JSONEncoder().encode(routingLabels[id]).write(to: folder.appending(path: "routing-labels"), options: .atomic)
+                }
+                response = ["id": id, "labels": labels.map { ["name": $0.name, "type": $0.type] }]
             case ("POST", "sessions"):
                 delivered.remove(id)
                 started.remove(id)
@@ -120,7 +131,9 @@ private actor Actions {
                     response = ["messageId": 2, "body": "[{\"messageType\":\"JobStarted\",\"runnerRequestId\":\(id)}]"]
                     break
                 }
-                if delivered.contains(id) || FileManager.default.fileExists(atPath: folder.appending(path: "no-work").path) {
+                let required = try? String(contentsOf: folder.appending(path: "required-label"), encoding: .utf8)
+                if delivered.contains(id) || FileManager.default.fileExists(atPath: folder.appending(path: "no-work").path)
+                    || required.map({ routingLabels[id]?.contains($0) != true }) == true {
                     try await Task.sleep(for: .milliseconds(100))
                     return (Data(), HTTPURLResponse(url: url, statusCode: 202, httpVersion: nil, headerFields: nil)!)
                 }

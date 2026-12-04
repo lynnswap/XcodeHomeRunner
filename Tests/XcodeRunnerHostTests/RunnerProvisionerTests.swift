@@ -233,13 +233,15 @@ struct RunnerProvisionerTests {
         var errorDescription: String? { message }
     }
 
-    private func fixture(reservations: GitHubJobReservations = .init(), environmentLabels: [String] = []) throws -> (root: URL, client: Client, provisioner: RunnerProvisioner) {
+    private func fixture(
+        reservations: GitHubJobReservations = .init(), environment: RunnerEnvironment.Detection = .init(labels: [])
+    ) throws -> (root: URL, client: Client, provisioner: RunnerProvisioner) {
         let root = URL.temporaryDirectory.appending(path: "Runner provisioning \(UUID().uuidString)")
         let installation = HostInstallation(homeDirectory: root)
         let client = Client(installation: installation)
         return (root, client, RunnerProvisioner(
             installation: installation, installerURL: root.appending(path: "unused-installer.sh"), reservations: reservations, client: client,
-            detectEnvironment: { _ in environmentLabels }, hostName: "CI Mac", prepareArchive: { await client.prepareArchive($0) },
+            detectEnvironment: { _ in environment }, hostName: "CI Mac", prepareArchive: { await client.prepareArchive($0) },
             installRunner: { try await client.install($0) }
         ))
     }
@@ -473,7 +475,8 @@ struct RunnerProvisionerTests {
                 .init(identifier: "com.apple.CoreSimulator.SimRuntime.iOS-27-2", version: "27.2", isAvailable: true),
                 .init(identifier: "com.apple.CoreSimulator.SimRuntime.iOS-26-5", version: "26.5", isAvailable: false),
             ])
-        let (root, client, provisioner) = try fixture(environmentLabels: detected.sorted())
+        let developerDirectory = "/Applications/Xcode.app/Contents/Developer"
+        let (root, client, provisioner) = try fixture(environment: .init(labels: detected.sorted(), developerDirectory: developerDirectory))
         defer { try? FileManager.default.removeItem(at: root) }
         let base = HostExecutionPool(directory: HostInstallation(homeDirectory: root).poolDirectory)
         try await client.addRunner(repository: firstRepository, identifier: 1, name: "existing",
@@ -493,6 +496,11 @@ struct RunnerProvisionerTests {
         #expect(!detected.contains("xcode-26.6") && !detected.contains("ios-simulator-26.5"))
         let simulator = await client.customLabels(of: 1, in: firstRepository)
         #expect(simulator.contains("ios-simulator-27.2") && !simulator.contains("ios-simulator-26.5") && !simulator.contains("xcode-26.6"))
+        let registrations = try HostInstallation(homeDirectory: root).runnerDirectories().directories
+        for runner in registrations {
+            let job = try #require(try runner.jobRegistration())
+            #expect(job.developerDirectory == developerDirectory)
+        }
     }
 
     @MainActor @Test func oneFreeSlotIsOfferedToOneRepositoryAtATime() {
@@ -934,7 +942,7 @@ struct RunnerProvisionerTests {
         }
         let archive = root.appending(path: "verified runner.tar.gz")
         let provisioner = RunnerProvisioner(
-            installation: installation, installerURL: installer, client: client, detectEnvironment: { _ in ["macos-27"] }, hostName: "CI Mac",
+            installation: installation, installerURL: installer, client: client, detectEnvironment: { _ in .init(labels: ["macos-27"]) }, hostName: "CI Mac",
             prepareArchive: { _ in archive }
         )
         let statuses = try await provisioner.reconcile(repositories: [firstRepository], capacity: 1, token: "access-token")

@@ -147,7 +147,7 @@ actor RunnerProvisioner {
         installerURL: URL,
         reservations: GitHubJobReservations = .init(),
         client: any RunnerProvisioningClient = GitHubClient(),
-        detectEnvironment: @escaping @Sendable (HostInstallation) async throws -> [String] = { try await RunnerEnvironment.detect($0) },
+        detectEnvironment: @escaping @Sendable (HostInstallation) async throws -> RunnerEnvironment.Detection = { try await RunnerEnvironment.detect($0) },
         hostName: @autoclosure @escaping @Sendable () -> String = ProcessInfo.processInfo.hostName,
         prepareArchive: (@Sendable (GitHubRunnerDownload) async throws -> URL)? = nil,
         installRunner: (@Sendable (InstallationRequest) async throws -> Void)? = nil
@@ -268,6 +268,7 @@ actor RunnerProvisioner {
         if let detected = inventory.environmentLabels {
             macLabels = macLabels.filter { !RunnerEnvironment.isVersionLabel($0) }.union(detected)
         }
+        let developerDirectory = inventory.developerDirectory
         let appliedLabels = Set(inventory.appliedLabels.map { $0.lowercased() })
         var retiredLabels = appliedLabels.subtracting(macLabels)
         if inventory.environmentLabels != nil {
@@ -344,7 +345,8 @@ actor RunnerProvisioner {
                     }
                     if let local = local.first(where: { $0.matches(runner) }) {
                         let system = Set(runner.labels.map { $0.name.lowercased() }).subtracting(current)
-                        try await configureJobRunner(local, repository: repository, labels: system.union(next).sorted())
+                        try await configureJobRunner(local, repository: repository, labels: system.union(next).sorted(),
+                                                     developerDirectory: developerDirectory)
                     }
                 }
                 hasItsLabels = true
@@ -436,7 +438,8 @@ actor RunnerProvisioner {
                     knownRunners = Self.managedRunners(local: local, remote: remote)
                     for runner in local where runner.job == nil {
                         if let registered = knownRunners.first(where: runner.matches) {
-                            try await configureJobRunner(runner, repository: repository, labels: registered.labels.map { $0.name.lowercased() }.sorted())
+                            try await configureJobRunner(runner, repository: repository, labels: registered.labels.map { $0.name.lowercased() }.sorted(),
+                                                         developerDirectory: developerDirectory)
                         }
                     }
                 }
@@ -566,10 +569,12 @@ actor RunnerProvisioner {
         return statuses
     }
 
-    private func configureJobRunner(_ runner: LocalRunner, repository: GitHubRepository, labels: [String]) async throws {
+    private func configureJobRunner(_ runner: LocalRunner, repository: GitHubRepository, labels: [String], developerDirectory: String?) async throws {
         // Older paired Macs continue to run their original service until they upgrade.
-        if runner.folder.supportsJobRegistration, runner.job?.labels != labels || (runner.job?.workloadLabel == nil && labels.contains(where: { RunnerWorkload(rawValue: $0) != nil })) {
-            try await mac.configureJobRunner(runner.folder.name, repositoryID: repository.id, labels: labels)
+        let directory = labels.contains(where: RunnerEnvironment.requiresSelectedXcode) ? developerDirectory : nil
+        let needsWorkload = runner.job?.workloadLabel == nil && labels.contains { RunnerWorkload(rawValue: $0) != nil }
+        if runner.folder.supportsJobRegistration, runner.job?.labels != labels || runner.job?.developerDirectory != directory || needsWorkload {
+            try await mac.configureJobRunner(runner.folder.name, repositoryID: repository.id, labels: labels, developerDirectory: directory)
         }
     }
 

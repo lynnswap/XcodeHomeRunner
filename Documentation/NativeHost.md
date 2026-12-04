@@ -268,8 +268,13 @@ and leaves existing registrations on that Mac.
 
 A workflow can run on any available Mac that matches all its `runs-on` labels.
 During GitHub synchronization, each Mac detects its macOS version, Xcode installations,
-and Simulator runtimes available to the selected Xcode. Installing or removing software
-updates the routing labels at the next synchronization. A job that needs a fixed Xcode across host configuration changes can select its developer directory explicitly. The dashboard uses the same labels for local workflows.
+and Simulator runtimes available to the selected Xcode. A GitHub runner that
+advertises a selected-Xcode or Simulator runtime label starts jobs with the
+developer directory detected for those labels. If that Xcode or runtime becomes
+unavailable, the runner withdraws the affected labels before accepting more jobs
+through that scale set. Synchronization adds labels for newly available software.
+A workflow can still set its developer directory explicitly. The dashboard uses
+these labels for local workflows.
 
 | Example label | Requirement |
 | --- | --- |
