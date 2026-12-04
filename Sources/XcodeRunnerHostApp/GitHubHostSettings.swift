@@ -708,6 +708,31 @@ final class GitHubHostSettings {
 }
 
 extension GitHubHostSettings {
+    func packageGrants(for repositories: [String]) async throws -> [String: Bool] {
+        guard let management, management.hasReadPairings else {
+            throw HostSettingsError("Could not determine this Mac's managing host.")
+        }
+        guard let manager = management.manager else { return try savedPackageGrants(for: repositories) }
+        let endpoint = NWEndpoint.service(name: PackageFetch.serviceName(manager.id), type: HostLink.managementService,
+                                          domain: "local.", interface: nil)
+        let reply = try await HostLink.send(.packageGrants(repositories), to: endpoint, key: manager.symmetricKey,
+                                           identity: manager.id.uuidString, timeout: .seconds(5))
+        guard management.manager == manager, case .packageGrants(let grants) = reply else {
+            throw HostLinkError.unexpectedReply
+        }
+        return grants
+    }
+
+    func savedPackageGrants(for repositories: [String]) throws -> [String: Bool] {
+        guard let management, management.hasReadPairings, management.manager == nil else {
+            throw HostSettingsError("Could not confirm that this Mac manages its package grants.")
+        }
+        let names = try packageRepositories()
+        return Set(repositories.filter(PackageFetch.validRepository)).reduce(into: [:]) { grants, repository in
+            grants[repository] = names.contains { $0.caseInsensitiveCompare(repository) == .orderedSame }
+        }
+    }
+
     /// Only the managing host uses its account token. Its runner receives a short-lived registration token.
     func runnerAdmission(repositoryID: Int, access: GitHubRunnerAccess) async throws -> HostLinkReply {
         if let manager = management?.manager {

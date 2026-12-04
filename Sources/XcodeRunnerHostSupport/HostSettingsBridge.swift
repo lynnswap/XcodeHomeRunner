@@ -9,6 +9,10 @@ package enum HostSettingsBridge {
     package static let serviceName = "lynnpd.xcodehomerunner.settings"
 
     package static func request(_ request: HostSettingsBridgeRequest) async throws -> HostSettingsBridgeResponse {
+        try await self.request(request, timeout: nil)
+    }
+
+    package static func request(_ request: HostSettingsBridgeRequest, timeout: TimeInterval?) async throws -> HostSettingsBridgeResponse {
         let data = try JSONEncoder().encode(request)
         let connection = NSXPCConnection(machServiceName: serviceName)
         connection.remoteObjectInterface = NSXPCInterface(with: HostSettingsBridgeProtocol.self)
@@ -25,6 +29,11 @@ package enum HostSettingsBridge {
             }
             remote.perform(data) { response in
                 pending.finish(Result { try JSONDecoder().decode(HostSettingsBridgeResponse.self, from: response) })
+            }
+            if let timeout {
+                DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { [weak pending] in
+                    pending?.finish(.failure(HostSettingsError("The host settings request timed out.")))
+                }
             }
         }
     }
@@ -73,6 +82,8 @@ package enum HostSettingsBridgeRequest: Codable, Sendable {
     case updateRunnerLabels([String])
     /// Pauses or resumes this Mac, as the host's window does. A refusal is in `error`.
     case setPaused(Bool)
+    /// Checks only the named repositories on the Mac that manages this installation's package access.
+    case packageGrants(hostRoot: String, repositories: [String])
     /// A request that a dashboard sends a host, encoded as the app encodes it for a paired Mac. The host answers it
     /// as it answers a dashboard, and the answer is in `reply`.
     case link(Data)
@@ -84,13 +95,15 @@ package struct HostSettingsBridgeResponse: Codable, Sendable {
     package let settings: HostGitHubRepositorySettings?
     package let error: String?
     package let synchronizationError: String?
+    package let packageGrants: [String: Bool]?
     /// The host's answer to a `link` or `pairing` request, encoded as the app encodes it.
     package let reply: Data?
     package init(
         settings: HostGitHubRepositorySettings? = nil, error: String? = nil, synchronizationError: String? = nil,
-        reply: Data? = nil
+        reply: Data? = nil, packageGrants: [String: Bool]? = nil
     ) {
         self.settings = settings; self.error = error; self.synchronizationError = synchronizationError
         self.reply = reply
+        self.packageGrants = packageGrants
     }
 }

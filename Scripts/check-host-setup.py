@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from execution_pool_probe import build_execution_pool_probe
 
 scripts = Path(__file__).resolve().parent
@@ -125,6 +126,134 @@ with tempfile.TemporaryDirectory(prefix="Host storage concurrent initialization 
             if process.poll() is None:
                 process.kill()
                 process.wait(timeout=HANG_LIMIT)
+
+
+with tempfile.TemporaryDirectory(prefix="Host package failure ") as temporary:
+    root = Path(temporary)
+    layout = json.loads(configure(root / "home", root / "storage").stdout)
+    package = root / "Probe"
+    sources = package / "Sources/Probe"
+    sources.mkdir(parents=True)
+    (sources / "Probe.swift").write_text("public struct Probe {}\n")
+    # SwiftPM records release fingerprints by URL outside the checkout.
+    repository = f"example-{uuid.uuid4().hex[:16]}/FixtureDependency"
+    url = f"https://github.com/{repository}.git"
+    manifest = package / "Package.swift"
+    manifest.write_text(f'''// swift-tools-version: 6.4
+import PackageDescription
+let package = Package(name: "Probe", products: [.library(name: "Probe", targets: ["Probe"])],
+    dependencies: [.package(url: "{url}", from: "1.0.0")],
+    targets: [.target(name: "Probe", dependencies: [.product(name: "FixtureDependency", package: "FixtureDependency")])])
+''')
+    # Xcode and SwiftPM run normally. Only Git's transport for the fixture URL is replaced.
+    transport = root / "git-failure"
+    transport.write_text('#!/bin/sh\nprintf "%s\\n" "$FIXTURE_GIT_FAILURE" >&2\nexit 128\n')
+    transport.chmod(0o700)
+    ext_command = str(transport).replace("%", "%%").replace(" ", "% ")
+    # This temporary installation has no running settings service, even on a Mac with its own host.
+    pool = root / "pool"
+    subprocess.run([str(executable), "pool", "configure", "--pool-directory", str(pool),
+                    "--maximum-concurrent-jobs", "1"], check=True, capture_output=True)
+    environment = {**os.environ, "XCODE_RUNNER_HOST_STORAGE_DIRECTORY": layout["storageDirectory"],
+                   "XCODE_RUNNER_HOST_ROOT": layout["hostRoot"], "GITHUB_REPOSITORY_ID": "101",
+                   "GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": f"url.ext::{ext_command}.insteadOf",
+                   "GIT_CONFIG_VALUE_0": url, "GIT_CONFIG_KEY_1": "protocol.ext.allow", "GIT_CONFIG_VALUE_1": "always"}
+    guide = f"Could not verify the private package grant for {repository}."
+    forbidden = f"fatal: unable to access '{url}/': The requested URL returned error: 403"
+    rpc_forbidden = "error: RPC failed; HTTP 403 curl 22 The requested URL returned error: 403"
+    relay_reason = "The host has not allowed this package repository."
+
+    def build_with_dependency(environment, *arguments, quiet=False):
+        return subprocess.run(
+            [str(executable), "build", "--package", str(package), "--scheme", "Probe", "--pool-directory", str(pool), *arguments,
+             "--", "-scmProvider", "system", "-disablePackageRepositoryCache", *(["-quiet"] if quiet else [])],
+            env=environment, capture_output=True, text=True, timeout=HANG_LIMIT)
+
+    def check_failure(result, error, expected, unidentified=0, quiet_hint=0, unknown_server=0, host_only=0):
+        assert result.returncode == os.EX_IOERR, (result.returncode, result.stdout, result.stderr)
+        log = Path(next(line[5:] for line in result.stderr.splitlines() if line.startswith("Log: "))).read_text()
+        for output in (result.stdout, log):
+            assert error in output and output.count(guide) == expected, output
+            assert "has no private package grant" not in output, output
+            assert output.count("without identifying the repository") == unidentified, output
+            assert output.count("Rerun without -quiet") == quiet_hint, output
+            assert output.count("without identifying the server") == unknown_server, output
+            assert output.count("Verify Git reached that repository before changing access.") == host_only, output
+
+    authentication = "fatal: could not read Username for 'https://github.com': terminal prompts disabled"
+    password_prompt = "fatal: could not read Password for 'https://fixture-user@github.com': terminal prompts disabled"
+    for error in (authentication, password_prompt):
+        check_failure(build_with_dependency({**environment, "FIXTURE_GIT_FAILURE": error}), error, 1, host_only=1)
+    for error, expected in [(forbidden, 1),
+                            ("fatal: unable to access 'https://github.com/': Could not resolve host: github.com", 0),
+                            (f"fatal: repository '{url}/' not found", 0)]:
+        check_failure(build_with_dependency({**environment, "FIXTURE_GIT_FAILURE": error}), error, expected)
+    for error in (rpc_forbidden, f"fatal: remote error: {relay_reason}"):
+        check_failure(build_with_dependency({**environment, "FIXTURE_GIT_FAILURE": error}), error, 0, unknown_server=1)
+    original_manifest = manifest.read_text()
+    alternate_url = url.replace("https://github.com/", "https://GitHub.com:443/")
+    alternate_error = forbidden.replace(url, alternate_url)
+    manifest.write_text(original_manifest.replace(url, alternate_url))
+    check_failure(build_with_dependency({**environment, "GIT_CONFIG_VALUE_0": alternate_url, "FIXTURE_GIT_FAILURE": alternate_error}),
+                  alternate_error, 1)
+    manifest.write_text(original_manifest)
+
+    # A new version constraint has to update the existing checkout. Git's error precedes the final summary.
+    def make_dependency(name):
+        dependency = root / name
+        dependency_sources = dependency / "Sources" / name
+        dependency_sources.mkdir(parents=True)
+        (dependency_sources / f"{name}.swift").write_text(f"public struct {name} {{}}\n")
+        (dependency / "Package.swift").write_text(f'''// swift-tools-version: 6.4
+import PackageDescription
+let package = Package(name: "{name}", products: [.library(name: "{name}", targets: ["{name}"])], targets: [.target(name: "{name}")])
+''')
+        for arguments in [("init",), ("add", "."), ("commit", "-m", "Initial package"), ("tag", "1.0.0")]:
+            subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", *arguments],
+                           cwd=dependency, check=True, capture_output=True)
+        return dependency
+
+    dependency = make_dependency("FixtureDependency")
+    derived = ["--derived-data", str(root / "CachedDependencies")]
+    primary_rewrite = {"GIT_CONFIG_KEY_0": f"url.{dependency.as_uri()}.insteadOf"}
+    cached = build_with_dependency({**environment, **primary_rewrite}, *derived)
+    assert cached.returncode == 0, (cached.stdout, cached.stderr)
+    manifest.write_text(manifest.read_text().replace('from: "1.0.0"', 'from: "2.0.0"'))
+    update = build_with_dependency({**environment, "FIXTURE_GIT_FAILURE": forbidden}, *derived)
+    assert update.stdout.replace("’", "'").count("Couldn't fetch updates from remote repositories:") >= 2, update.stdout
+    check_failure(update, forbidden, 1)
+    loopback = "http://127.0.0.1:43210/"
+    loopback_error = forbidden.replace("https://github.com/", loopback)
+    check_failure(build_with_dependency({**environment, "FIXTURE_GIT_FAILURE": loopback_error}, *derived), loopback_error, 0)
+    relay_metadata = Path(layout["hostRoot"]) / "github-packages.json"
+    relay_metadata.write_text(json.dumps({"origin": loopback, "repositories": [repository]}))
+    check_failure(build_with_dependency({**environment, "FIXTURE_GIT_FAILURE": loopback_error}, *derived), loopback_error, 1)
+    relay_not_found = f"fatal: repository '{url.replace('https://github.com/', loopback)}/' not found"
+    check_failure(build_with_dependency({**environment, "FIXTURE_GIT_FAILURE": relay_not_found}), relay_not_found, 1)
+    check_failure(build_with_dependency({**environment, "FIXTURE_GIT_FAILURE": rpc_forbidden}), rpc_forbidden, 0, unknown_server=1)
+
+    spare = make_dependency("SpareDependency")
+    spare_url = url.replace("FixtureDependency.git", "SpareDependency.git")
+    manifest.write_text(manifest.read_text()
+                        .replace(f'.package(url: "{url}", from: "2.0.0")',
+                                 f'.package(url: "{url}", from: "1.0.0"), .package(url: "{spare_url}", from: "1.0.0")')
+                        .replace('.product(name: "FixtureDependency", package: "FixtureDependency")',
+                                 '.product(name: "FixtureDependency", package: "FixtureDependency"), '
+                                 '.product(name: "SpareDependency", package: "SpareDependency")'))
+    spare_rewrite = {"GIT_CONFIG_COUNT": "3", "GIT_CONFIG_KEY_2": f"url.{spare.as_uri()}.insteadOf", "GIT_CONFIG_VALUE_2": spare_url}
+    cached = build_with_dependency({**environment, **primary_rewrite, **spare_rewrite}, *derived)
+    assert cached.returncode == 0, (cached.stdout, cached.stderr)
+    subprocess.run(["git", "tag", "2.0.0"], cwd=spare, check=True, capture_output=True)
+    manifest.write_text(manifest.read_text().replace('from: "1.0.0"', 'from: "2.0.0"'))
+    ambiguous = build_with_dependency({**environment, **spare_rewrite, "FIXTURE_GIT_FAILURE": authentication}, *derived)
+    assert f"Updating from {url}" in ambiguous.stdout and f"Updating from {spare_url}" in ambiguous.stdout, ambiguous.stdout
+    check_failure(ambiguous, authentication, 0, unidentified=1)
+    relay_status = loopback_error.replace("403", "502")
+    rejection = f"remote: {relay_reason}\n{relay_status}"
+    rejected = build_with_dependency({**environment, **spare_rewrite, "FIXTURE_GIT_FAILURE": rejection}, *derived)
+    check_failure(rejected, relay_status, 1)
+    quiet = build_with_dependency({**environment, **spare_rewrite, "FIXTURE_GIT_FAILURE": forbidden}, *derived, quiet=True)
+    check_failure(quiet, "fetch updates from remote repositories:", 0, quiet_hint=1)
 
 
 with tempfile.TemporaryDirectory(prefix="Hosted CLI unavailable storage ") as temporary:

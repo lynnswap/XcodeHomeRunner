@@ -51,6 +51,7 @@ final class HostManagement {
     private let version: Int
     private let hostID: UUID
     private(set) var manager: HostPairing?
+    private(set) var hasReadPairings = false
     /// The Macs that show this Mac in their window. They change its settings and leave its runners to this Mac or
     /// its managing host.
     private(set) var dashboards: [HostPairing] = []
@@ -88,6 +89,7 @@ final class HostManagement {
             hostID = record?.hostID ?? UUID()
             manager = record?.manager
             dashboards = record?.dashboards ?? []
+            hasReadPairings = true
         } catch {
             hostID = UUID()
             errorMessage = "Could not read this Mac's pairing: \(error.localizedDescription)"
@@ -141,7 +143,7 @@ final class HostManagement {
                             return try await reply(.refused("Edit package access on the managing host."))
                         }
                         try await reply(await settings.github.changePackageAccess(change))
-                    case .runnerAdmission, .fetchPackage, .packageData, .packageEnd:
+                    case .runnerAdmission, .packageGrants, .fetchPackage, .packageData, .packageEnd:
                         try await reply(.refused("Use the managing host’s package service."))
                     case .runnerSlots:
                         guard let settings = await self.settings else {
@@ -413,6 +415,7 @@ final class HostManagement {
         if open.role == .manager, let previous = manager { stopListening(to: previous.id) }
         manager = record.manager
         dashboards = record.dashboards
+        hasReadPairings = true
         if open.role == .manager { managementChanged() }
         listen(to: pairing, as: open.role)
     }
