@@ -49,6 +49,10 @@ extension URL {
 
 /// Shares compiler outputs while keeping each job's build database isolated.
 public struct CompilationCache: Sendable {
+    static let enableSetting = "COMPILATION_CACHE_ENABLE_CACHING"
+    static let enableSwiftSetting = "SWIFT_ENABLE_COMPILE_CACHE"
+    static let disabledSettings = [enableSetting: "NO", enableSwiftSetting: "NO", "CLANG_ENABLE_COMPILE_CACHE": "NO"]
+
     /// The shared CAS directory. A run creates it when it is missing.
     public var directory: URL
     /// Whether checkouts at different paths share entries.
@@ -94,7 +98,7 @@ public struct CompilationCache: Sendable {
             PrefixMapping(source: derivedDataDirectory, replacement: "/^xcodeRunnerDerivedData"),
         ]
         var settings = [
-            "COMPILATION_CACHE_ENABLE_CACHING": "YES",
+            Self.enableSetting: "YES",
             "COMPILATION_CACHE_CAS_PATH": directory.path(percentEncoded: false),
             "COMPILATION_CACHE_ENABLE_DIAGNOSTIC_REMARKS": enablesDiagnosticRemarks ? "YES" : "NO",
             "SWIFT_ENABLE_PREFIX_MAPPING": "YES",

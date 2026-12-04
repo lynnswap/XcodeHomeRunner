@@ -188,6 +188,126 @@ struct XcodeRunnerKitTests {
         #expect(log == expectedService + "\n/existing/legacy-service\n")
     }
 
+    enum CachedBuildOutcome: String, CaseIterable, Sendable {
+        case recovered, externalConfiguration, retryFailed, cacheDisabledByArgument, cacheDisabledBySetting, testWithoutBuilding
+        case otherServiceCrash, otherCompilerFailure
+
+        var retries: Bool { self == .recovered || self == .externalConfiguration || self == .retryFailed }
+    }
+
+    @Test(arguments: CachedBuildOutcome.allCases)
+    func recoversOnlyFromCachedDiagnosticsCrashes(_ outcome: CachedBuildOutcome) async throws {
+        let root = URL.temporaryDirectory.appending(path: "Cache recovery " + UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let executable = try script(#"""
+        set -eu
+        action="$1"
+        cache=project
+        swift_cache=project
+        clang_cache=project
+        while [ "$#" -gt 0 ]; do
+            case "$1" in
+                -resultBundlePath) shift; bundle="$1" ;;
+                COMPILATION_CACHE_ENABLE_CACHING=*) cache="${1#*=}" ;;
+                SWIFT_ENABLE_COMPILE_CACHE=*) swift_cache="${1#*=}" ;;
+                CLANG_ENABLE_COMPILE_CACHE=*) clang_cache="${1#*=}" ;;
+            esac
+            shift
+        done
+        mkdir "$bundle"
+        echo "$action cache=$cache"
+        if [ "$cache" = NO ] && [ "$OUTCOME" = externalConfiguration ]; then
+            original=$(sed -n 's/^#include? "\(.*\)"$/\1/p' "$XCODE_XCCONFIG_FILE")
+            [ "$original" -ef "$BUILD_CONFIGURATION" ]
+            grep -Fx 'SWIFT_ENABLE_COMPILE_CACHE=NO' "$XCODE_XCCONFIG_FILE" >/dev/null
+        fi
+        if [ "$cache" = NO ] && { [ "$OUTCOME" = recovered ] || [ "$OUTCOME" = externalConfiguration ]; }; then
+            [ "$swift_cache" = NO ] && [ "$clang_cache" = NO ] || exit 66
+            echo '** TEST SUCCEEDED **'
+            exit 0
+        fi
+        if [ "$OUTCOME" != otherServiceCrash ]; then
+            printf '%s\n' 'bad_optional_access was thrown in -fno-exceptions mode' >&2
+        fi
+        echo 'SwiftCompile normal arm64'
+        if [ "$OUTCOME" != otherCompilerFailure ]; then
+            echo 'error: unexpected service error: The Xcode build system has crashed. Build again to continue.'
+        fi
+        if [ "$swift_cache" = NO ] && [ "$OUTCOME" = retryFailed ]; then exit 70; fi
+        exit 65
+        """#, at: root)
+        var request = XcodeBuildRequest(source: .package(root), scheme: "Probe", outputDirectory: root.appending(path: "output"))
+        if outcome != .externalConfiguration {
+            request.compilationCache = CompilationCache(directory: root.appending(path: "CAS"))
+        }
+        request.environment = ["OUTCOME": outcome.rawValue, "XCODE_XCCONFIG_FILE": ""]
+        if outcome == .cacheDisabledByArgument {
+            request.arguments = ["SWIFT_ENABLE_COMPILE_CACHE=YES", "SWIFT_ENABLE_COMPILE_CACHE = NO"]
+        }
+        if outcome == .cacheDisabledBySetting {
+            request.arguments = ["SWIFT_ENABLE_COMPILE_CACHE=YES"]
+            request.buildSettings["SWIFT_ENABLE_COMPILE_CACHE"] = "NO"
+        }
+        if outcome == .retryFailed {
+            request.buildSettings["COMPILATION_CACHE_ENABLE_CACHING"] = "NO"
+        }
+        if outcome == .recovered {
+            request.arguments = ["SWIFT_ENABLE_COMPILE_CACHE=NO", "SWIFT_ENABLE_COMPILE_CACHE = YES"]
+            request.buildSettings["CLANG_ENABLE_COMPILE_CACHE"] = "YES"
+        }
+        if outcome == .externalConfiguration {
+            let configuration = root.appending(path: "Local settings.xcconfig")
+            try "SWIFT_ENABLE_COMPILE_CACHE = YES\n".write(to: configuration, atomically: true, encoding: .utf8)
+            request.environment["XCODE_XCCONFIG_FILE"] = configuration.lastPathComponent
+            request.environment["BUILD_CONFIGURATION"] = configuration.path(percentEncoded: false)
+        }
+        let action: XcodeBuildAction = switch outcome {
+        case .testWithoutBuilding: .testWithoutBuilding
+        case .retryFailed: .build
+        default: .test
+        }
+        let streamed = root.appending(path: "streamed")
+        try Data().write(to: streamed)
+        let handle = try FileHandle(forWritingTo: streamed)
+        defer { try? handle.close() }
+
+        let result: XcodeBuildResult
+        do {
+            result = try await XcodeRunner(executableURL: executable).run(action, request: request) {
+                try handle.write(contentsOf: $0)
+            }
+        } catch let failure as XcodeBuildFailure {
+            result = try #require(failure.result)
+        }
+        let expectedExit: Int32 = switch outcome {
+        case .recovered, .externalConfiguration: 0
+        case .retryFailed: 70
+        default: 65
+        }
+        #expect(result.status == .exited(expectedExit))
+        let log = try String(contentsOf: result.logURL, encoding: .utf8)
+        #expect(log == (try String(contentsOf: streamed, encoding: .utf8)))
+        let attempts = log.split(separator: "\n").filter { $0.hasPrefix("\(action.rawValue) cache=") }
+        let firstCache: String = switch outcome {
+        case .retryFailed: "NO"
+        case .externalConfiguration: "project"
+        default: "YES"
+        }
+        let expectedAttempts = ["\(action.rawValue) cache=\(firstCache)"]
+            + (outcome.retries ? ["\(action.rawValue) cache=NO"] : [])
+        #expect(attempts.map(String.init) == expectedAttempts)
+        let firstBundle = result.jobDirectory.appending(path: "Results-before-cache-retry.xcresult")
+        #expect(FileManager.default.fileExists(atPath: firstBundle.path) == outcome.retries)
+        if outcome.retries {
+            let firstCrash = try #require(log.range(of: "The Xcode build system has crashed."))
+            let reason = try #require(log.range(of: "Retrying with compilation caching disabled"))
+            _ = try #require(log.range(of: "\(action.rawValue) cache=NO", range: reason.upperBound..<log.endIndex))
+            #expect(firstCrash.upperBound < reason.lowerBound)
+            #expect(log.contains("Uncached xcodebuild exited with status \(expectedExit)."))
+        }
+    }
+
     @Test func nonzeroExitRetainsStatusAndDiagnostics() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
