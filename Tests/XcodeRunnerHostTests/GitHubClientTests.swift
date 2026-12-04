@@ -100,28 +100,39 @@ struct GitHubClientTests {
         #expect(requests.contains { $0.httpMethod == "PATCH" } == !lostXcode)
     }
 
-    @Test func jobTimelineRotatesAndAppendsAcrossHostRestarts() async throws {
+    @Test func jobTimelineRepairsAnInterruptedWriteAndRotatesCompleteRecords() async throws {
         let directory = URL.temporaryDirectory.appending(path: UUID().uuidString)
         let files = FileManager.default
         try files.createDirectory(at: directory, withIntermediateDirectories: false)
         defer { try? files.removeItem(at: directory) }
         let current = directory.appending(path: "github-job-timeline.jsonl")
         let previous = directory.appending(path: "github-job-timeline.previous.jsonl")
-        // Use the actual encoded record size to force rotation after each complete record.
         let timeline = GitHubJobTimeline(logsDirectory: directory)
         let entry = GitHubJobTimeline.Entry(event: .admissionQueued, workload: RunnerWorkload.checks.rawValue, runnerRequestID: 1)
         timeline.record(entry)
         await timeline.flush()
         let size = UInt64(try Data(contentsOf: current).count)
-        let restarted = GitHubJobTimeline(logsDirectory: directory, maximumBytes: size)
-        for request in [Int64(2), 3] {
+        let interrupted = try FileHandle(forWritingTo: current)
+        try interrupted.seekToEnd()
+        try interrupted.write(contentsOf: Data("{\"event\":\"poolSamp".utf8))
+        try interrupted.close()
+
+        // Allow exactly two complete records per file.
+        let restarted = GitHubJobTimeline(logsDirectory: directory, maximumBytes: 2 * size)
+        var second = entry
+        second.runnerRequestID = 2
+        restarted.record(second)
+        await restarted.flush()
+        #expect(try timelineEntries(at: current).map { $0["runnerRequestID"] as? Int } == [1, 2])
+
+        for request in [Int64(3), 4, 5] {
             var next = entry
             next.runnerRequestID = request
             restarted.record(next)
         }
         await restarted.flush()
-        #expect(try timelineEntries(at: previous).map { $0["runnerRequestID"] as? Int } == [2])
-        #expect(try timelineEntries(at: current).map { $0["runnerRequestID"] as? Int } == [3])
+        #expect(try timelineEntries(at: previous).map { $0["runnerRequestID"] as? Int } == [3, 4])
+        #expect(try timelineEntries(at: current).map { $0["runnerRequestID"] as? Int } == [5])
     }
 
     private func timelineEntries(at url: URL) throws -> [[String: Any]] {

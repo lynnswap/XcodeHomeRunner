@@ -164,12 +164,28 @@ final class GitHubJobTimeline: Sendable {
         }
 
         private func openFile() throws -> FileHandle {
-            let descriptor = open(current.path(percentEncoded: false), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0o600)
+            let descriptor = open(current.path(percentEncoded: false), O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0o600)
             guard descriptor >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
             let opened = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
-            bytes = try opened.seekToEnd()
+            let end = try opened.seekToEnd()
+            bytes = try Self.endOfLastLine(in: opened, before: end)
+            if bytes < end { try opened.truncate(atOffset: bytes) }
             file = opened
             return opened
+        }
+
+        /// A process can exit after writing only part of the final record.
+        private static func endOfLastLine(in file: FileHandle, before end: UInt64) throws -> UInt64 {
+            var offset = end
+            while offset > 0 {
+                let length = Int(min(offset, 4096))
+                offset -= UInt64(length)
+                try file.seek(toOffset: offset)
+                if let chunk = try file.read(upToCount: length), let newline = chunk.lastIndex(of: 0x0a) {
+                    return offset + UInt64(newline - chunk.startIndex + 1)
+                }
+            }
+            return 0
         }
     }
 }

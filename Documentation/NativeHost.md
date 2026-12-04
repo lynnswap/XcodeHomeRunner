@@ -460,12 +460,13 @@ Read the previous file first when the wait crosses a rotation.
 1. Start with GitHub's job creation and start times, the requested labels, and
    the workflow run ID. Find the run's `offerReceived`, `assignmentReceived`,
    or `jobStarted` entries by `workflowRunID` when GitHub includes it. Use
-   `repositoryID`, `listener.scaleSetID`, and `runnerRequestID` to follow the
-   request across sessions. For an assignment reported only as a count, follow
-   `listener.sessionID` to the JIT `runnerID` on `runnerLaunched`. The GitHub
-   job's runner ID can help match it after pickup. Several jobs can share a
-   workflow run ID, and the scale-set request ID is a separate identifier from
-   the job ID in the Actions REST API.
+   `repositoryID`, `listener.scaleSetID`, and a nonzero `runnerRequestID` to
+   follow the request across sessions. If the request ID is zero or missing,
+   use `jobID`, when present, to match GitHub events. For an assignment reported
+   only as a count, follow `listener.sessionID` to the JIT `runnerID` on
+   `runnerLaunched` and use that runner ID to match pickup. Several jobs can
+   share a workflow run ID. The scale-set request ID and job UUID are separate
+   from the job ID in the Actions REST API.
 2. Before the first offer or assignment, compare the requested labels with
    `listener.labels` and look for `pollSent` records with positive `capacity`.
    Match `pollResponded` by `pollID` for a successful HTTP response. A cancelled,
