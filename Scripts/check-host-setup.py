@@ -169,7 +169,7 @@ let package = Package(name: "Probe", products: [.library(name: "Probe", targets:
              "--", "-scmProvider", "system", "-disablePackageRepositoryCache", *(["-quiet"] if quiet else [])],
             env=environment, capture_output=True, text=True, timeout=HANG_LIMIT)
 
-    def check_failure(result, error, expected, unidentified=0, quiet_hint=0, unknown_server=0):
+    def check_failure(result, error, expected, unidentified=0, quiet_hint=0, unknown_server=0, host_only=0):
         assert result.returncode == os.EX_IOERR, (result.returncode, result.stdout, result.stderr)
         log = Path(next(line[5:] for line in result.stderr.splitlines() if line.startswith("Log: "))).read_text()
         for output in (result.stdout, log):
@@ -178,9 +178,11 @@ let package = Package(name: "Probe", products: [.library(name: "Probe", targets:
             assert output.count("without identifying the repository") == unidentified, output
             assert output.count("Rerun without -quiet") == quiet_hint, output
             assert output.count("without identifying the server") == unknown_server, output
+            assert output.count("Verify Git reached that repository before changing access.") == host_only, output
 
-    for error, expected in [("fatal: could not read Username for 'https://github.com': terminal prompts disabled", 1),
-                            (forbidden, 1),
+    authentication = "fatal: could not read Username for 'https://github.com': terminal prompts disabled"
+    check_failure(build_with_dependency({**environment, "FIXTURE_GIT_FAILURE": authentication}), authentication, 1, host_only=1)
+    for error, expected in [(forbidden, 1),
                             ("fatal: unable to access 'https://github.com/': Could not resolve host: github.com", 0),
                             (f"fatal: repository '{url}/' not found", 0)]:
         check_failure(build_with_dependency({**environment, "FIXTURE_GIT_FAILURE": error}), error, expected)
@@ -232,7 +234,6 @@ let package = Package(name: "{name}", products: [.library(name: "{name}", target
     assert cached.returncode == 0, (cached.stdout, cached.stderr)
     subprocess.run(["git", "tag", "2.0.0"], cwd=spare, check=True, capture_output=True)
     manifest.write_text(manifest.read_text().replace('from: "1.0.0"', 'from: "2.0.0"'))
-    authentication = "fatal: could not read Username for 'https://github.com': terminal prompts disabled"
     ambiguous = build_with_dependency({**environment, **spare_rewrite, "FIXTURE_GIT_FAILURE": authentication}, *derived)
     assert f"Updating from {url}" in ambiguous.stdout and f"Updating from {spare_url}" in ambiguous.stdout, ambiguous.stdout
     check_failure(ambiguous, authentication, 0, unidentified=1)

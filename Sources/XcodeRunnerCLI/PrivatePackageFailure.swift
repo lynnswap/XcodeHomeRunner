@@ -48,7 +48,7 @@ final class PrivatePackageFailure: Sendable {
             let granted = grants?[failure.repository]
             // GitHub also hides inaccessible repositories behind "not found". A saved grant makes its app access worth checking.
             guard failure.authenticationFailed || granted == true else { return nil }
-            return Self.diagnostic(for: failure.repository, granted: granted)
+            return Self.diagnostic(for: failure, granted: granted)
         }
         if failures.unidentifiedAuthenticationFailure {
             messages.append("XcodeRunner: Git reported an authentication failure during package updates without identifying the repository. Could not verify its private package grant. Check the GitHub dependencies under Private Package Access on the managing host or its paired dashboard.")
@@ -71,20 +71,24 @@ final class PrivatePackageFailure: Sendable {
         try? FileHandle.standardOutput.write(contentsOf: data)
     }
 
-    private static func diagnostic(for repository: String, granted: Bool?) -> String {
-        switch granted {
+    private static func diagnostic(for failure: Failure, granted: Bool?) -> String {
+        let repository = failure.repository
+        let source = failure.reportedRepositoryPath ? "" : "Git reported only the host, so the repository it reached could not be verified. This check applies to the declared dependency URL. Verify Git reached that repository before changing access. "
+        let guidance = switch granted {
         case false?:
-            "XcodeRunner: The managing host has no private package grant for \(repository). If this is an intended private dependency, add it under Private Package Access in Settings on the host or its paired dashboard, then retry. Run `xcode-runner host settings package-access add \(repository) --local` on the managing host or `xcode-runner host settings package-access add \(repository)` on its paired dashboard."
+            "The managing host has no private package grant for \(repository). If this is an intended private dependency, add it under Private Package Access in Settings on the host or its paired dashboard, then retry. Run `xcode-runner host settings package-access add \(repository) --local` on the managing host or `xcode-runner host settings package-access add \(repository)` on its paired dashboard."
         case true?:
-            "XcodeRunner: The managing host grants private package access to \(repository). Check the GitHub App installation and its Contents: read permission, and verify the managing host is signed in to GitHub. If the dependency URL uses different capitalization, use the spelling from Private Package Access so Git can route it through the host."
+            "The managing host grants private package access to \(repository). Check the GitHub App installation and its Contents: read permission, and verify the managing host is signed in to GitHub. If the dependency URL uses different capitalization, use the spelling from Private Package Access so Git can route it through the host."
         case nil:
-            "XcodeRunner: Could not verify the private package grant for \(repository). Check Private Package Access in Settings on the managing host or its paired dashboard."
+            "Could not verify the private package grant for \(repository). Check Private Package Access in Settings on the managing host or its paired dashboard."
         }
+        return "XcodeRunner: " + source + guidance
     }
 
     private struct Failure {
         let repository: String
         let authenticationFailed: Bool
+        let reportedRepositoryPath: Bool
     }
 
     private struct Failures {
@@ -96,7 +100,12 @@ final class PrivatePackageFailure: Sendable {
 
         mutating func record(_ failure: Failure) {
             let key = failure.repository.lowercased()
-            if repositories[key] == nil || failure.authenticationFailed { repositories[key] = failure }
+            let previous = repositories[key]
+            repositories[key] = Failure(
+                repository: previous?.repository ?? failure.repository,
+                authenticationFailed: failure.authenticationFailed || previous?.authenticationFailed == true,
+                reportedRepositoryPath: failure.reportedRepositoryPath || previous?.reportedRepositoryPath == true
+            )
         }
     }
 
@@ -190,18 +199,19 @@ final class PrivatePackageFailure: Sendable {
                 if case .unknownServer = remote {
                     failures.unidentifiedServer = true
                 } else if remote.matches(current.repository) {
-                    failures.record(Failure(repository: current.repository, authenticationFailed: authenticationFailed))
+                    failures.record(Failure(repository: current.repository, authenticationFailed: authenticationFailed,
+                                            reportedRepositoryPath: remote.reportedRepositoryPath))
                 }
             } else if readingUpdateErrors {
                 let names = updating.compactMap { repository(in: $0[...]) }
                 switch remote {
                 case .named:
                     if let name = names.first(where: { remote.matches($0) }) {
-                        updateFailures.record(Failure(repository: name, authenticationFailed: authenticationFailed))
+                        updateFailures.record(Failure(repository: name, authenticationFailed: authenticationFailed, reportedRepositoryPath: true))
                     }
                 case .hostOnly:
                     if updating.count == 1, let name = names.first {
-                        updateFailures.record(Failure(repository: name, authenticationFailed: authenticationFailed))
+                        updateFailures.record(Failure(repository: name, authenticationFailed: authenticationFailed, reportedRepositoryPath: false))
                     } else if !names.isEmpty, authenticationFailed {
                         updateFailures.unidentifiedAuthenticationFailure = true
                     }
@@ -247,6 +257,11 @@ final class PrivatePackageFailure: Sendable {
             case .hostOnly: true
             case .unknownServer, .other: false
             }
+        }
+
+        var reportedRepositoryPath: Bool {
+            if case .named = self { return true }
+            return false
         }
     }
 
