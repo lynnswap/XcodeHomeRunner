@@ -39,6 +39,8 @@ package struct GitHubRunnerScaleSet: Sendable {
             let requestLabels: [String]?
             let queueTime: String?
             let scaleSetAssignTime: String?
+            let runnerAssignTime: String?
+            let finishTime: String?
 
             init(from decoder: any Decoder) throws {
                 let values = try decoder.container(keyedBy: CodingKeys.self)
@@ -47,9 +49,13 @@ package struct GitHubRunnerScaleSet: Sendable {
                 requestLabels = try? values.decode([String].self, forKey: .requestLabels)
                 queueTime = try? values.decode(String.self, forKey: .queueTime)
                 scaleSetAssignTime = try? values.decode(String.self, forKey: .scaleSetAssignTime)
+                runnerAssignTime = try? values.decode(String.self, forKey: .runnerAssignTime)
+                finishTime = try? values.decode(String.self, forKey: .finishTime)
             }
 
-            private enum CodingKeys: String, CodingKey { case workflowRunId, jobId, requestLabels, queueTime, scaleSetAssignTime }
+            private enum CodingKeys: String, CodingKey {
+                case workflowRunId, jobId, requestLabels, queueTime, scaleSetAssignTime, runnerAssignTime, finishTime
+            }
 
             func record(in entry: inout GitHubJobTimeline.Entry) {
                 entry.workflowRunID = workflowRunId
@@ -57,6 +63,8 @@ package struct GitHubRunnerScaleSet: Sendable {
                 entry.requestedLabels = requestLabels
                 entry.queueTime = GitHubRunnerScaleSet.serverTime(queueTime)
                 entry.scaleSetAssignTime = GitHubRunnerScaleSet.serverTime(scaleSetAssignTime)
+                entry.runnerAssignTime = GitHubRunnerScaleSet.serverTime(runnerAssignTime)
+                entry.finishTime = GitHubRunnerScaleSet.serverTime(finishTime)
             }
         }
 

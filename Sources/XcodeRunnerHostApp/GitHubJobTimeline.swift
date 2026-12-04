@@ -76,6 +76,8 @@ final class GitHubJobTimeline: Sendable {
         var requestedLabels: [String]?
         var queueTime: Date?
         var scaleSetAssignTime: Date?
+        var runnerAssignTime: Date?
+        var finishTime: Date?
         var source: AdmissionSource?
         var acquired: Bool?
         var outcome: Outcome?

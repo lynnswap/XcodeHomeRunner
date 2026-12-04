@@ -491,7 +491,9 @@ if you need to archive them while the host is writing.
    acquire request and whether GitHub granted it. `runnerLaunched` marks the
    start of the local runner supervisor.
    `workerObserved` or `jobStarted`, when present, records when the host first
-   observed the worker or received GitHub's start message.
+   observed the worker or received GitHub's start message. GitHub's timestamps,
+   such as `runnerAssignTime` and `finishTime`, appear separately when provided
+   so messages delivered together can still show different server-side times.
 
 The pool is sampled, so short changes can fall between samples. Its counts
 include direct builds and other operations using the same pool, which the

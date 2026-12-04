@@ -527,6 +527,7 @@ with tempfile.TemporaryDirectory(prefix='RunnerHost admission ') as temporary:
             assert [record['event'] for record in events] == milestones, events
             assert [record['timestamp'] for record in events] == sorted(record['timestamp'] for record in events)
             assert events[3]['acquired'] is True and events[4]['runnerID'] == request_id
+            assert events[5]['runnerAssignTime'] == '2026-01-01T12:02:00.000Z'
             recorded = timeline.read_text()
             assert not any(value in recorded for value in ('fixture job details', 'fixture/Project', str(job), 'renewed-queue'))
             pid = json.loads((job/'sent-stale-demand').read_text())['pid']
@@ -574,6 +575,7 @@ with tempfile.TemporaryDirectory(prefix='RunnerHost admission ') as temporary:
             assert unavailable['listener']['name'] == assigned['listener']['name']
             assert assigned['runnerRequestID'] == completed['runnerRequestID'] == 0
             assert assigned['jobID'] != completed['jobID']
+            assert completed['finishTime'] == '2026-01-01T12:03:00.000Z'
             assert queued['source'] == 'assignmentCount' and 'jobID' not in queued and 'jobID' not in ended
             assert queued['pollID'] == ended['pollID'] == assigned['pollID'] == completed['pollID']
         finally:
