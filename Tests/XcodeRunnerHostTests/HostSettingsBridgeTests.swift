@@ -134,30 +134,62 @@ struct HostSettingsBridgeTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let settings = host(HostInstallation(homeDirectory: root))
+        settings.runners = [
+            RunnerSettingsRow(directory: root.appending(path: "runner"), name: "Example", state: .running, configurationError: nil),
+        ]
         let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
         func fields(_ value: some Encodable) throws -> [String: Any] {
             try #require(JSONSerialization.jsonObject(with: encoder.encode(value)) as? [String: Any])
         }
 
         var wire = try fields(HostSettingsReport(settings))
         wire.removeValue(forKey: "buildProvenance")
-        let older = try JSONDecoder().decode(HostSettingsReport.self, from: JSONSerialization.data(withJSONObject: wire))
-        #expect(try fields(HostControl.Status.Output(older))["buildProvenance"] is NSNull)
+        // An older peer sends its routing payload under _0.
+        let repositories = ["owner/Library"]
+        wire["packageRouting"] = ["applied": ["_0": repositories]]
+        func decode(_ fields: [String: Any]) throws -> HostSettingsReport {
+            try JSONDecoder().decode(HostSettingsReport.self, from: JSONSerialization.data(withJSONObject: fields))
+        }
+        let older = try decode(wire)
+        let hostStatus = try fields(HostControl.Status.Output(older))
+        #expect(hostStatus["buildProvenance"] is NSNull)
+        #expect(hostStatus["packageRouting"] as? [String: [String: [String]]] == ["applied": ["repositories": repositories]])
+        // A peer using the old keys can read the settings this version sends.
+        #expect(try fields(older)["packageRouting"] as? [String: [String: [String]]] == ["applied": ["_0": repositories]])
 
         let provenance = ["sourceCommit": String(repeating: "a", count: 40), "builtAt": "2026-01-01T00:00:00Z"]
         wire["buildProvenance"] = provenance
-        let newer = try JSONDecoder().decode(HostSettingsReport.self, from: JSONSerialization.data(withJSONObject: wire))
-        let hostStatus = try fields(HostControl.Status.Output(newer))
-        #expect(hostStatus["buildProvenance"] as? [String: String] == provenance)
-        #expect(hostStatus["hostState"] as? String == older.hostState.rawValue)
+        let message = "Package routing is unavailable"
+        wire["packageRouting"] = ["failed": ["_0": message]]
+        let newer = try decode(wire)
 
         let id = UUID()
-        let online = ManagedMacsReport.Mac(id: id, name: "Runner", status: .online, settings: newer, readAt: .now)
-        let offline = ManagedMacsReport.Mac(id: id, name: "Runner", status: .notFound, settings: newer, readAt: .now)
+        let readAt = Date(timeIntervalSince1970: 42)
+        let online = ManagedMacsReport.Mac(id: id, name: "Runner", status: .online, settings: newer, readAt: readAt)
         let runnerStatus = try fields(HostControl.Status.Output(online))
+        #expect(runnerStatus["id"] as? String == id.uuidString)
+        #expect(runnerStatus["status"] as? [String: [String: String]] == ["online": [:]])
+        #expect(runnerStatus["readAt"] as? String == "1970-01-01T00:00:42Z")
         #expect(runnerStatus["buildProvenance"] as? [String: String] == provenance)
-        #expect((runnerStatus["settings"] as? [String: Any])?["hostState"] as? String == older.hostState.rawValue)
-        #expect(try fields(HostControl.Status.Output(offline))["buildProvenance"] is NSNull)
+        #expect(runnerStatus["hostState"] as? String == hostStatus["hostState"] as? String)
+        #expect(runnerStatus["hostState"] as? String == older.hostState.rawValue)
+        #expect((runnerStatus["runners"] as? [[String: String]])?.map { $0["name"] } == ["Example"])
+        #expect((hostStatus["runners"] as? [[String: String]])?.map { $0["name"] } == ["Example"])
+        #expect(runnerStatus["packageRouting"] as? [String: [String: String]] == ["failed": ["message": message]])
+        #expect(runnerStatus["settings"] == nil)
+
+        let offline = ManagedMacsReport.Mac(id: id, name: "Runner", status: .notFound, settings: newer, readAt: readAt)
+        let cached = try fields(HostControl.Status.Output(offline))
+        #expect(cached["buildProvenance"] is NSNull)
+        #expect(cached["readAt"] as? String == runnerStatus["readAt"] as? String)
+        #expect(cached["packageRouting"] as? [String: [String: String]] == ["failed": ["message": message]])
+
+        let unavailable = ManagedMacsReport.Mac(id: id, name: "Runner", status: .notFound, settings: nil, readAt: nil)
+        let missing = try fields(HostControl.Status.Output(unavailable))
+        #expect(missing["status"] as? [String: [String: String]] == ["notFound": [:]])
+        #expect(missing["buildProvenance"] is NSNull)
+        #expect(missing["readAt"] == nil && missing["hostState"] == nil && missing["runners"] == nil && missing["packageRouting"] == nil)
     }
 
     @Test func commandsConnectTheHostToGitHub() async throws {
@@ -242,8 +274,15 @@ struct HostSettingsBridgeTests {
         let paused = try await HostControl.managed("Managed", on: nil, over: bridge) { .setPaused(true, mac: $0) }
         #expect(paused.id == mac.id && paused.settings?.isPaused == true)
         #expect(managed.installation.isPaused())
+        let encoder = JSONEncoder()
+        let hostStatus = try await HostControl.Status.output(host: nil, mac: nil, over: bridge)
+        let runnerStatus = try await HostControl.Status.output(host: nil, mac: mac.id.uuidString, over: bridge)
+        let hostFields = try #require(JSONSerialization.jsonObject(with: encoder.encode(hostStatus)) as? [String: Any])
+        let runnerFields = try #require(JSONSerialization.jsonObject(with: encoder.encode(runnerStatus)) as? [String: Any])
+        #expect(hostFields["isPaused"] as? Bool == false)
+        #expect(runnerFields["isPaused"] as? Bool == true)
         await #expect(throws: HostSettingsError.self) {
-            _ = try await HostControl.managed("Another Mac", on: nil, over: bridge) { .read(refreshing: $0) }
+            _ = try await HostControl.Status.output(host: nil, mac: "Another Mac", over: bridge)
         }
 
         await managed.management.shutDown()

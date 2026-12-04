@@ -53,6 +53,17 @@ Report skipped jobs as skipped. If the run cannot start, report the error messag
 - If the requested destination cannot run, say so instead of substituting another.
 - Follow the repository's test scope. Tests the repository runs directly on this Mac can stay there, and a full workflow is not needed after every edit.
 
+## Read a Mac's status
+
+When asked to inspect status, run `xcode-runner host status` for the host or
+`xcode-runner host status --mac RUNNER_ID` for a managed Mac. Both return fields
+such as `.hostState`, `.runners`, and `.packageRouting` at the top level. For a
+managed Mac, use `.status` and `.readAt` to check whether the report is current.
+Missing `.runners` means the host has no report. Read routing at
+`.packageRouting.applied.repositories` or `.packageRouting.failed.message`.
+Older CLI versions put managed Macs' reports under `.settings` and routing
+payloads under `_0`.
+
 ## Limits
 
 Workflows run directly on the runner Mac. Repository secrets and GitHub-generated pull request payloads are unavailable. The runner's Mac is persistent, so trust a pull request's source before sending it.
