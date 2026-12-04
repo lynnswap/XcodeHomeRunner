@@ -100,6 +100,13 @@ with tempfile.TemporaryDirectory(prefix="Host storage permissions ") as temporar
     storage.mkdir(mode=0o750)
     parent_mode = stat.S_IMODE(storage.stat().st_mode)
     check_storage_read(home, None, "Host storage is not configured.")
+    reader, writer = os.pipe()
+    os.close(reader)
+    with os.fdopen(writer, "wb") as disconnected_stderr:
+        status = subprocess.run([str(executable), "host", "storage", "status"],
+                                env={**os.environ, "HOME": str(home)}, stdout=subprocess.PIPE,
+                                stderr=disconnected_stderr, check=True, text=True)
+    assert status.stdout == "Host storage is not configured.\n"
     layout = json.loads(configure(home, storage).stdout)
     directory = str(storage.resolve())
     check_storage_read(home, directory, f"Job data: {directory}")

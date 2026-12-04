@@ -171,7 +171,11 @@ struct Host: AsyncParsableCommand {
                     return scope
                 }
                 let snapshot = await HostSettingsService().getSettings(scope: selected)
-                try writeSettingsJSON(LocalHostSettings(macName: localMacName, settings: snapshot.settings))
+                if selected == .storage {
+                    try writeSettingsJSON(LocalHostSettings(macName: localMacName, settings: snapshot.settings))
+                } else {
+                    try writeSettingsJSON(snapshot)
+                }
             }
         }
 
@@ -265,8 +269,10 @@ private func report(_ installation: HostInstallation, storage: HostInstallation.
         return try FileHandle.standardOutput.write(contentsOf: data + Data("\n".utf8))
     }
     if let macName {
-        // Keep the storage line on stdout for callers that capture it.
-        try FileHandle.standardError.write(contentsOf: Data("Local Mac: \(macName)\n".utf8))
+        // A caller that captures the storage line may close stderr or its reader.
+        let previous = signal(SIGPIPE, SIG_IGN)
+        defer { signal(SIGPIPE, previous) }
+        try? FileHandle.standardError.write(contentsOf: Data("Local Mac: \(macName)\n".utf8))
     }
     if let storage {
         print("Job data: \(storage.directory.path(percentEncoded: false))")
