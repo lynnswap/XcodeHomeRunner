@@ -358,7 +358,7 @@ with tempfile.TemporaryDirectory(prefix='RunnerHost pause ') as temporary:
             watched.close()
 
 # GitHub jobs use the Xcode recorded with their labels even when discovery would now select another toolchain.
-for remove_xcode in (None, 'before-acquire', 'during-jit'):
+for remove_xcode, wide_environment in ((None, False), (None, True), ('before-acquire', False), ('during-jit', False)):
     with tempfile.TemporaryDirectory(prefix='RunnerHost Xcode ') as temporary:
         root = Path(temporary)
         home = root/'home'
@@ -388,7 +388,13 @@ fi''',
         registration_path.write_text(json.dumps(registration))
         (runner/'no-work').touch()
         (runner/'required-label').write_text(runtime)
-        (runner/'.env').write_text('DEVELOPER_DIR=/different-xcode\r\nOTHER=kept\r\n', encoding='utf-16')
+        if wide_environment:
+            environment_bytes = 'DEVELOPER_DIR=/different-xcode\r\nOTHER=kept\r\n'.encode('utf-16')
+            expected_environment = 'OTHER=kept\r\n'.encode('utf-16')
+        else:
+            expected_environment = b'\xef\xbb\xbfOTHER=kept\xff\r\n'
+            environment_bytes = expected_environment[:3] + b'DEVELOPER_DIR=/different-xcode\r\n' + expected_environment[3:]
+        (runner/'.env').write_bytes(environment_bytes)
         env = {**os.environ, 'HOME': str(home), 'DEVELOPER_DIR': str(root/'Unavailable selection'),
                'FIXTURE_PYTHON': str(Path(sys.executable).resolve())}
         with (root/'host.log').open('wb') as log:
@@ -414,7 +420,8 @@ fi''',
                 if not remove_xcode:
                     worker = json.loads((runner/'pid.json').read_text())
                     assert worker['developerDirectory'] == str(developer)
-                    assert (runner/'.xcode-home-runner-job/.env').read_text() == 'OTHER=kept\n'
+                    assert (runner/'.xcode-home-runner-job/.env').read_bytes() == expected_environment
+                if not remove_xcode and not wide_environment:
                     # A hosted xcode-runner command ignores changes to the host default and honors workflow env.
                     defaults = host_root/'JobDefaults'
                     defaults.mkdir()

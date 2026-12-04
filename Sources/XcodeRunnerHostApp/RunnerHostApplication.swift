@@ -918,20 +918,12 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
             }
         }
         for name in [".path", ".env"] {
-            let source = directory.appending(path: name)
             let target = runtime.appending(path: name)
             do {
-                let data: Data
+                var data = try Data(contentsOf: directory.appending(path: name))
                 if pinsXcode, name == ".env" {
                     // Runner.Listener loads .env after inheriting the service's environment.
-                    // Foundation detects the byte order mark, as the listener does.
-                    var encoding = String.Encoding.utf8
-                    let contents = try String(contentsOf: source, usedEncoding: &encoding)
-                    let lines = contents
-                        .split(omittingEmptySubsequences: false, whereSeparator: { $0 == "\n" || $0 == "\r\n" || $0 == "\r" })
-                    data = Data(lines.filter { !$0.hasPrefix("DEVELOPER_DIR=") }.joined(separator: "\n").utf8)
-                } else {
-                    data = try Data(contentsOf: source)
+                    data = removingDeveloperDirectory(from: data)
                 }
                 try data.write(to: target, options: .atomic)
             }
@@ -940,6 +932,41 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
             }
         }
         return runtime
+    }
+
+    private nonisolated static func removingDeveloperDirectory(from data: Data) -> Data {
+        // .NET's reader accepts these BOMs and defaults to UTF-8. Match encoded keys and
+        // line endings so that the listener still decodes every other value itself.
+        let formats: [(bom: [UInt8], encoding: String.Encoding, unitSize: Int)] = [
+            ([0xff, 0xfe, 0, 0], .utf32LittleEndian, 4),
+            ([0, 0, 0xfe, 0xff], .utf32BigEndian, 4),
+            ([0xff, 0xfe], .utf16LittleEndian, 2),
+            ([0xfe, 0xff], .utf16BigEndian, 2),
+            ([0xef, 0xbb, 0xbf], .utf8, 1),
+        ]
+        let (bom, encoding, unitSize) = formats.first { data.starts(with: $0.bom) } ?? ([], .utf8, 1)
+        guard let key = "DEVELOPER_DIR=".data(using: encoding),
+              let lf = "\n".data(using: encoding), let cr = "\r".data(using: encoding) else { return data }
+
+        var result = Data(bom)
+        var lineStart = data.startIndex + bom.count
+        var cursor = lineStart
+        while cursor + unitSize <= data.endIndex {
+            var end = cursor + unitSize
+            let unit = data[cursor..<end]
+            if unit == lf || unit == cr {
+                if unit == cr, end + unitSize <= data.endIndex, data[end..<(end + unitSize)] == lf {
+                    end += unitSize
+                }
+                let line = data[lineStart..<end]
+                if !line.starts(with: key) { result.append(line) }
+                lineStart = end
+            }
+            cursor = end
+        }
+        let tail = data[lineStart...]
+        if !tail.starts(with: key) { result.append(tail) }
+        return result
     }
 
     private func launchJob(_ directory: URL, name: String, configuration: String, slot: Int32, pinnedDeveloperDirectory: String?) async throws {
