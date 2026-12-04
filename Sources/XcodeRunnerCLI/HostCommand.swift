@@ -268,17 +268,21 @@ private func report(_ installation: HostInstallation, storage: HostInstallation.
         let data = try encoder.encode(HostStorageStatus(installation, storage: storage, macName: macName))
         return try FileHandle.standardOutput.write(contentsOf: data + Data("\n".utf8))
     }
-    if let macName {
-        // A caller that captures the storage line may close stderr or its reader.
-        let previous = signal(SIGPIPE, SIG_IGN)
-        defer { signal(SIGPIPE, previous) }
-        try? FileHandle.standardError.write(contentsOf: Data("Local Mac: \(macName)\n".utf8))
-    }
     if let storage {
         print("Job data: \(storage.directory.path(percentEncoded: false))")
     } else {
         print("Host storage is not configured.")
     }
+    if let macName { reportLocalMac(macName) }
+}
+
+private func reportLocalMac(_ name: String) {
+    // Keep the annotation best effort when a script redirects stderr.
+    var descriptor = pollfd(fd: STDERR_FILENO, events: Int16(POLLOUT), revents: 0)
+    guard poll(&descriptor, 1, 0) == 1, descriptor.revents & Int16(POLLOUT) != 0 else { return }
+    let previous = signal(SIGPIPE, SIG_IGN)
+    defer { signal(SIGPIPE, previous) }
+    try? FileHandle.standardError.write(contentsOf: Data("Local Mac: \(name)\n".utf8))
 }
 
 /// The app that contains this `xcode-runner`. It runs what needs the app's Keychain items or its requests to a host.

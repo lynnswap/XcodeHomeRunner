@@ -39,15 +39,19 @@ def storage_status(home):
     return layout
 
 
+def storage_text(home, stderr=subprocess.PIPE):
+    return subprocess.run([str(executable), "host", "storage", "status"],
+                          env={**os.environ, "HOME": str(home)}, stdout=subprocess.PIPE,
+                          stderr=stderr, check=True, text=True, timeout=HANG_LIMIT)
+
+
 def check_storage_read(home, directory, message):
-    environment = {**os.environ, "HOME": str(home)}
-    status = subprocess.run([str(executable), "host", "storage", "status"],
-                            env=environment, check=True, capture_output=True, text=True)
+    status = storage_text(home)
     assert status.stdout == message + "\n"
     assert status.stderr == f"Local Mac: {mac_name}\n"
     assert storage_status(home).get("storageDirectory") == directory
     result = subprocess.run([str(executable), "host", "settings", "get", "--scope", "storage"],
-                            env=environment, check=True, capture_output=True, text=True)
+                            env={**os.environ, "HOME": str(home)}, check=True, capture_output=True, text=True)
     snapshot = json.loads(result.stdout)
     assert snapshot["macName"] == mac_name
     setting, = snapshot["settings"]
@@ -104,14 +108,19 @@ with tempfile.TemporaryDirectory(prefix="Host storage permissions ") as temporar
     storage = root / "Selected parent"
     storage.mkdir(mode=0o750)
     parent_mode = stat.S_IMODE(storage.stat().st_mode)
-    check_storage_read(home, None, "Host storage is not configured.")
+    unconfigured = "Host storage is not configured."
+    check_storage_read(home, None, unconfigured)
     reader, writer = os.pipe()
-    os.close(reader)
-    with os.fdopen(writer, "wb") as disconnected_stderr:
-        status = subprocess.run([str(executable), "host", "storage", "status"],
-                                env={**os.environ, "HOME": str(home)}, stdout=subprocess.PIPE,
-                                stderr=disconnected_stderr, check=True, text=True)
-    assert status.stdout == "Host storage is not configured.\n"
+    with os.fdopen(reader, "rb") as pipe_reader, os.fdopen(writer, "wb") as pipe_writer:
+        os.set_blocking(writer, False)
+        try:
+            while True:
+                os.write(writer, b"x" * 512)
+        except BlockingIOError:
+            os.set_blocking(writer, True)
+        assert storage_text(home, stderr=pipe_writer).stdout == unconfigured + "\n"
+        pipe_reader.close()
+        assert storage_text(home, stderr=pipe_writer).stdout == unconfigured + "\n"
     layout = json.loads(configure(home, storage).stdout)
     directory = str(storage.resolve())
     check_storage_read(home, directory, f"Job data: {directory}")
