@@ -182,7 +182,7 @@ struct BuildOptions: ParsableArguments {
             }
         }
         let configuredRunner = runner
-        let packageFailure = host.map { _ in PrivatePackageFailure() }
+        let packageFailure = host.map { PrivatePackageFailure(hostRoot: $0.hostRoot) }
         let task = Task {
             do {
                 return try await configuredRunner.run(action, request: request) { data in
@@ -190,8 +190,8 @@ struct BuildOptions: ParsableArguments {
                     try FileHandle.standardOutput.write(contentsOf: data)
                 }
             } catch let failure as XcodeBuildFailure {
-                if let host, let result = failure.result, case .exited(let code) = result.status, code != 0 {
-                    await packageFailure?.report(in: result.logURL, hostRoot: host.hostRoot)
+                if let result = failure.result, case .exited(let code) = result.status, code != 0 {
+                    await packageFailure?.report(in: result.logURL)
                 }
                 throw failure
             }

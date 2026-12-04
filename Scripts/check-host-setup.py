@@ -167,39 +167,68 @@ let package = Package(name: "Probe", products: [.library(name: "Probe", targets:
              "--", "-scmProvider", "system", "-disablePackageRepositoryCache"],
             env=environment, capture_output=True, text=True, timeout=HANG_LIMIT)
 
-    def check_failure(result, error, expected):
+    def check_failure(result, error, expected, unidentified=0):
         assert result.returncode == os.EX_IOERR, (result.returncode, result.stdout, result.stderr)
         log = Path(next(line[5:] for line in result.stderr.splitlines() if line.startswith("Log: "))).read_text()
         for output in (result.stdout, log):
             assert error in output and output.count(guide) == expected, output
             assert "has no private package grant" not in output, output
+            assert output.count("without identifying the repository") == unidentified, output
 
     for error, expected in [("fatal: could not read Username for 'https://github.com': terminal prompts disabled", 1),
                             (forbidden, 1),
                             ("fatal: unable to access 'https://github.com/': Could not resolve host: github.com", 0),
-                            ("remote: Repository not found.", 0)]:
+                            (f"fatal: repository '{url}/' not found", 0)]:
         check_failure(build_with_dependency({**environment, "FIXTURE_GIT_FAILURE": error}), error, expected)
 
     # A new version constraint has to update the existing checkout. Git's error precedes the final summary.
-    dependency = root / "FixtureDependency"
-    dependency_sources = dependency / "Sources/FixtureDependency"
-    dependency_sources.mkdir(parents=True)
-    (dependency_sources / "FixtureDependency.swift").write_text("public struct FixtureDependency {}\n")
-    (dependency / "Package.swift").write_text('''// swift-tools-version: 6.4
+    def make_dependency(name):
+        dependency = root / name
+        dependency_sources = dependency / "Sources" / name
+        dependency_sources.mkdir(parents=True)
+        (dependency_sources / f"{name}.swift").write_text(f"public struct {name} {{}}\n")
+        (dependency / "Package.swift").write_text(f'''// swift-tools-version: 6.4
 import PackageDescription
-let package = Package(name: "FixtureDependency", products: [.library(name: "FixtureDependency", targets: ["FixtureDependency"])],
-    targets: [.target(name: "FixtureDependency")])
+let package = Package(name: "{name}", products: [.library(name: "{name}", targets: ["{name}"])], targets: [.target(name: "{name}")])
 ''')
-    for arguments in [("init",), ("add", "."), ("commit", "-m", "Initial package"), ("tag", "1.0.0")]:
-        subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", *arguments],
-                       cwd=dependency, check=True, capture_output=True)
+        for arguments in [("init",), ("add", "."), ("commit", "-m", "Initial package"), ("tag", "1.0.0")]:
+            subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", *arguments],
+                           cwd=dependency, check=True, capture_output=True)
+        return dependency
+
+    dependency = make_dependency("FixtureDependency")
     derived = ["--derived-data", str(root / "CachedDependencies")]
-    cached = build_with_dependency({**environment, "GIT_CONFIG_KEY_0": f"url.{dependency.as_uri()}.insteadOf"}, *derived)
+    primary_rewrite = {"GIT_CONFIG_KEY_0": f"url.{dependency.as_uri()}.insteadOf"}
+    cached = build_with_dependency({**environment, **primary_rewrite}, *derived)
     assert cached.returncode == 0, (cached.stdout, cached.stderr)
     manifest.write_text(manifest.read_text().replace('from: "1.0.0"', 'from: "2.0.0"'))
     update = build_with_dependency({**environment, "FIXTURE_GIT_FAILURE": forbidden}, *derived)
     assert update.stdout.replace("’", "'").count("Couldn't fetch updates from remote repositories:") >= 2, update.stdout
     check_failure(update, forbidden, 1)
+    loopback = "http://127.0.0.1:43210/"
+    loopback_error = forbidden.replace("https://github.com/", loopback)
+    check_failure(build_with_dependency({**environment, "FIXTURE_GIT_FAILURE": loopback_error}, *derived), loopback_error, 0)
+    relay_metadata = Path(layout["hostRoot"]) / "github-packages.json"
+    relay_metadata.write_text(json.dumps({"origin": loopback}))
+    check_failure(build_with_dependency({**environment, "FIXTURE_GIT_FAILURE": loopback_error}, *derived), loopback_error, 1)
+
+    spare = make_dependency("SpareDependency")
+    spare_url = url.replace("FixtureDependency.git", "SpareDependency.git")
+    manifest.write_text(manifest.read_text()
+                        .replace(f'.package(url: "{url}", from: "2.0.0")',
+                                 f'.package(url: "{url}", from: "1.0.0"), .package(url: "{spare_url}", from: "1.0.0")')
+                        .replace('.product(name: "FixtureDependency", package: "FixtureDependency")',
+                                 '.product(name: "FixtureDependency", package: "FixtureDependency"), '
+                                 '.product(name: "SpareDependency", package: "SpareDependency")'))
+    spare_rewrite = {"GIT_CONFIG_COUNT": "3", "GIT_CONFIG_KEY_2": f"url.{spare.as_uri()}.insteadOf", "GIT_CONFIG_VALUE_2": spare_url}
+    cached = build_with_dependency({**environment, **primary_rewrite, **spare_rewrite}, *derived)
+    assert cached.returncode == 0, (cached.stdout, cached.stderr)
+    subprocess.run(["git", "tag", "2.0.0"], cwd=spare, check=True, capture_output=True)
+    manifest.write_text(manifest.read_text().replace('from: "1.0.0"', 'from: "2.0.0"'))
+    authentication = "fatal: could not read Username for 'https://github.com': terminal prompts disabled"
+    ambiguous = build_with_dependency({**environment, **spare_rewrite, "FIXTURE_GIT_FAILURE": authentication}, *derived)
+    assert f"Updating from {url}" in ambiguous.stdout and f"Updating from {spare_url}" in ambiguous.stdout, ambiguous.stdout
+    check_failure(ambiguous, authentication, 0, unidentified=1)
 
 
 with tempfile.TemporaryDirectory(prefix="Hosted CLI unavailable storage ") as temporary:
