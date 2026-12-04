@@ -792,7 +792,7 @@ struct HostPairingTests {
         let managed = managedMac(at: root) { installation in
             try? GitHubHostConfiguration(repositories: [repository])
                 .save(to: installation.hostRoot.appending(path: "github-host.json"))
-            return GitHubHostSettings(detectEnvironment: { _ in [] },
+            return GitHubHostSettings(detectEnvironment: { _ in .init(labels: []) },
                 installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory), client: client,
                 authentication: GitHubAuthentication(clientID: "app", client: client, store: MemorySecretStore()),
                 provisioner: RunnerProvisioner(
@@ -862,7 +862,7 @@ struct HostPairingTests {
         let macs = PairedMacs(store: MemorySecretStore(), name: "Manager", role: .manager, browses: false)
         let manager = HostSettingsModel(
             installation: installation,
-            github: GitHubHostSettings(detectEnvironment: { _ in [] },
+            github: GitHubHostSettings(detectEnvironment: { _ in .init(labels: []) },
                 installation: installation, pool: pool, client: managerClient,
                 authentication: GitHubAuthentication(clientID: "app", client: managerClient, store: store)
             ),
@@ -1155,7 +1155,7 @@ struct HostPairingTests {
         let host = managedMac(at: root) { installation in
             try? GitHubHostConfiguration(repositories: [repository])
                 .save(to: installation.hostRoot.appending(path: "github-host.json"))
-            return GitHubHostSettings(detectEnvironment: { _ in [] },
+            return GitHubHostSettings(detectEnvironment: { _ in .init(labels: []) },
                 installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory), client: client,
                 authentication: GitHubAuthentication(clientID: "app", client: client, store: credentials),
                 provisioner: RunnerProvisioner(
@@ -1218,7 +1218,7 @@ struct HostPairingTests {
         })
         var openedOnHost: [URL] = []
         let host = managedMac(at: root) { installation in
-            GitHubHostSettings(detectEnvironment: { _ in [] },
+            GitHubHostSettings(detectEnvironment: { _ in .init(labels: []) },
                 installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory),
                 app: GitHubApp(clientID: "app", slug: "host-app"), client: client, authentication: authentication,
                 openURL: { openedOnHost.append($0); return true }

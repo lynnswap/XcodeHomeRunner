@@ -76,7 +76,7 @@ final class GitHubHostSettings {
     var canDisconnect: Bool { !isBusy && !isLoadingRepositories }
 
     init(
-        detectEnvironment: @escaping @Sendable (HostInstallation) async throws -> [String] = { try await RunnerEnvironment.detect($0) },
+        detectEnvironment: @escaping @Sendable (HostInstallation) async throws -> RunnerEnvironment.Detection = { try await RunnerEnvironment.detect($0) },
         installation: HostInstallation, pool: HostExecutionPool, app: GitHubApp = .xcodeHomeRunner,
         client: GitHubClient = .init(), authentication: GitHubAuthentication? = nil, provisioner: RunnerProvisioner? = nil,
         openURL: @escaping @MainActor (URL) -> Bool = { NSWorkspace.shared.open($0) }
@@ -652,8 +652,8 @@ final class GitHubHostSettings {
                 case .install(let installation): try await mac.install(installation)
                 case let .markUnregistering(runner, repositoryID):
                     return try await mac.markUnregistering(runner, from: repositoryID) ? .completed : .finishingGitHubJob
-                case let .configureJobRunner(runner, repositoryID, labels):
-                    try await mac.configureJobRunner(runner, repositoryID: repositoryID, labels: labels)
+                case let .configureJobRunner(runner, repositoryID, labels, developerDirectory):
+                    try await mac.configureJobRunner(runner, repositoryID: repositoryID, labels: labels, developerDirectory: developerDirectory)
                 case .retainRegistration(let runner): try await mac.retainRegistration(runner)
                 case .markRemoved(let runner): try await mac.markRemoved(runner)
                 case .markLabelsApplied(let labels): try await mac.markLabelsApplied(labels)

@@ -49,6 +49,7 @@ package struct RunnerDirectory: Sendable, Hashable {
         package let repositoryID: Int
         package let labels: [String]
         package var workloadLabel: String? = nil
+        package var developerDirectory: String? = nil
     }
 
     package func jobRegistration() throws -> JobRegistration? {
@@ -56,11 +57,13 @@ package struct RunnerDirectory: Sendable, Hashable {
         catch CocoaError.fileReadNoSuchFile { return nil }
     }
 
-    @discardableResult package func configureJobRunner(repositoryID: Int, labels: [String], workloadLabel: String?) throws -> JobRegistration {
+    @discardableResult package func configureJobRunner(
+        repositoryID: Int, labels: [String], workloadLabel: String?, developerDirectory: String? = nil
+    ) throws -> JobRegistration {
         let existing = try jobRegistration()
         let suffix = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(16)
         let value = JobRegistration(name: existing?.name ?? "\(name.prefix(42))-ci-\(suffix)",
-                                    repositoryID: repositoryID, labels: labels, workloadLabel: workloadLabel)
+                                    repositoryID: repositoryID, labels: labels, workloadLabel: workloadLabel, developerDirectory: developerDirectory)
         if value != existing {
             try JSONEncoder().encode(value).write(to: url.appending(path: ".xcode-home-runner-job.json"), options: .atomic)
         }

@@ -126,6 +126,10 @@ struct BuildOptions: ParsableArguments {
             throw ValidationError("Specify --compilation-cache with cache diagnostics, source directory mapping, or prefix mappings.")
         }
         request.environment = try Self.assignments(environment)
+        // The worker provides the same default Xcode as its routing labels. Workflow and CLI overrides
+        // still apply, even if the host's job defaults changed after it registered the labels.
+        let pinsXcode = ProcessInfo.processInfo.environment["XCODE_RUNNER_GITHUB_XCODE_PINNED"] == "1"
+        let explicitXcode = request.environment["DEVELOPER_DIR"]
         request.buildSettings = try Self.assignments(settings)
         request.arguments = additionalArguments
         if let host, host.jobOptions.hasEnabledEntries {
@@ -141,12 +145,13 @@ struct BuildOptions: ParsableArguments {
             guard owner.terminationStatus.isSuccess else { throw ValidationError(owner.standardError) }
             let manager = try JSONDecoder().decode(UUID?.self, from: Data(owner.standardOutput))
             try host.jobOptions.options(managedBy: manager).apply(to: &request)
+            if pinsXcode { request.environment["DEVELOPER_DIR"] = explicitXcode }
         }
         if host?.usesPackageAccess == true, !additionalArguments.contains("-scmProvider") {
             request.arguments += ["-scmProvider", "system"]
         }
         // The host's saved Xcode is for operations that name none, in an option or in DEVELOPER_DIR.
-        let inheritsXcode = request.environment["DEVELOPER_DIR"] != nil
+        let inheritsXcode = pinsXcode || request.environment["DEVELOPER_DIR"] != nil
             || ProcessInfo.processInfo.environment["DEVELOPER_DIR"] != nil
         var runner = XcodeRunner(
             developerDirectory: developerDirectory.map(Self.url) ?? (inheritsXcode ? nil : host?.developerDirectory)
