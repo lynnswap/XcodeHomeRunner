@@ -34,6 +34,14 @@ xcrun xcresulttool get test-results summary --path "/path/from/the/log/Results.x
 
 In the summary, check that the selected tests ran, `passedTests` is above zero and `failedTests` is zero. On failure, inspect `testFailures`. If the summary is unavailable or does not explain the result (including a build failure before any test runs), read the selected tests’ outcomes, executed count and first failure from the transferred log. Report an unverified selection if the log has no evidence that those tests ran.
 
+## Send generated inputs
+
+If Xcode cannot find a local package on the runner, check the path in the dashboard checkout and run `git check-ignore -- <path>`. Run the repository's generation step if the package is missing locally. If Git ignores the package, rerun with `--include-path path/to/generated/package`.
+
+You can repeat `--include-path` on dashboard `build`, `build-for-testing`, and `test` commands. Use existing paths relative to the current directory and inside the checkout. Select only the files or directories the job needs, and keep the results directory separate from those paths. Directory selections include their contents except for `.git` metadata.
+
+Direct builds and tests have no Git metadata on the runner. If a build script needs a revision or version, resolve it in the dashboard checkout and pass the input the script expects, for example `--environment "BUILD_REVISION=$(git rev-parse HEAD)"` for a script that reads `BUILD_REVISION`.
+
 ## Run a whole workflow
 
 ```sh

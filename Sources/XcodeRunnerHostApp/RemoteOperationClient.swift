@@ -40,9 +40,9 @@ struct Checkout: Equatable, Sendable {
         )
     }
 
-    /// The files that Git tracks or would add, as they are in the working tree, with those of submodules and of
-    /// other repositories inside the checkout. Paths are relative to `root`.
-    func files(excludingResultsIn destination: URL? = nil) async throws -> [String] {
+    /// The files that Git tracks or would add, together with any paths explicitly selected for transfer.
+    /// The result includes files from nested repositories and is relative to `root`.
+    func files(including paths: [String] = [], excludingResultsIn destination: URL? = nil) async throws -> [String] {
         var excluded = Set<String>()
         if let destination {
             let base = root.resolvingSymlinksInPath().standardizedFileURL.pathComponents
@@ -61,7 +61,163 @@ struct Checkout: Equatable, Sendable {
                 }
             }
         }
-        return try await Self.files(in: root, under: "", excluding: excluded)
+        let files = try await Self.files(in: root, under: "", excluding: excluded)
+        guard !paths.isEmpty else { return files }
+        let selections = try includedItems(paths, excludingResultsIn: destination)
+        var additionalFiles = Set<String>()
+        for selection in selections {
+            try Self.addIncludedFiles(at: selection.url, path: selection.path, type: selection.type, to: &additionalFiles)
+        }
+        let additional = additionalFiles.subtracting(files)
+        return files + newArchiveEntries(additional, alongside: files)
+    }
+
+    private func newArchiveEntries(_ additional: Set<String>, alongside files: [String]) -> [String] {
+        guard !additional.isEmpty else { return [] }
+        let prefixes = Set(additional.flatMap(Self.pathPrefixes))
+        let foldedPrefixes = Set(prefixes.map { $0.lowercased() })
+        let gitPrefixes = Set(files.lazy.flatMap(Self.pathPrefixes).filter { foldedPrefixes.contains($0.lowercased()) })
+
+        // Git can still list the old spelling after a case-only rename. Attach new files to the same
+        // archive directories as the Git files so a case-sensitive runner sees them together.
+        func canonicalPath(_ path: String) -> String? {
+            try? root.appending(path: path).resourceValues(forKeys: [.canonicalPathKey]).canonicalPath
+        }
+        var aliases: [String: String] = [:]
+        for prefix in gitPrefixes.subtracting(prefixes).sorted() {
+            if let canonical = canonicalPath(prefix), aliases[canonical] == nil {
+                aliases[canonical] = prefix
+            }
+        }
+        guard !aliases.isEmpty else { return additional.sorted() }
+        return additional.sorted().compactMap { path in
+            for prefix in Self.pathPrefixes(path) {
+                guard !gitPrefixes.contains(prefix), let canonical = canonicalPath(prefix),
+                      let existing = aliases[canonical] else { continue }
+                if prefix == path { return nil }
+                return existing + path.dropFirst(prefix.count)
+            }
+            return path
+        }
+    }
+
+    private static func pathPrefixes(_ path: String) -> [String] {
+        var prefix = path[...]
+        var prefixes = [path]
+        while let slash = prefix.lastIndex(of: "/") {
+            prefix = prefix[..<slash]
+            prefixes.append(String(prefix))
+        }
+        return prefixes
+    }
+
+    /// Check the requested paths without listing their descendants. A retry can wait for a runner, so the
+    /// transfer resolves the paths again when it assembles the archive.
+    func validateIncludedPaths(_ paths: [String], excludingResultsIn destination: URL) throws {
+        _ = try includedItems(paths, excludingResultsIn: destination)
+    }
+
+    private func includedItems(
+        _ paths: [String], excludingResultsIn destination: URL?
+    ) throws -> [(url: URL, path: String, type: FileAttributeType?)] {
+        guard !paths.isEmpty else { return [] }
+        let base = root.resolvingSymlinksInPath().standardizedFileURL
+        let workingDirectory = base.appending(path: directory, directoryHint: .isDirectory)
+        let baseComponents = base.pathComponents
+        let output = destination.map { Self.resolvedLocation($0).pathComponents }
+        return try paths.map { path in
+            do {
+                let item = try Self.includedItem(path, in: workingDirectory, rootComponents: baseComponents)
+                let type = try Self.fileType(at: item)
+                let resolved = Self.resolvedLocation(item).pathComponents
+                guard resolved.starts(with: baseComponents) else {
+                    throw RemoteOperationFailure("--include-path resolves outside the checkout: \(path)")
+                }
+                let entry: [String]
+                if type == .typeSymbolicLink {
+                    let name = try item.resourceValues(forKeys: [.nameKey]).name ?? item.lastPathComponent
+                    entry = item.deletingLastPathComponent().resolvingSymlinksInPath().pathComponents + [name]
+                } else {
+                    entry = resolved
+                }
+                if let output, output.starts(with: baseComponents),
+                   entry.starts(with: output) || output.starts(with: entry) {
+                    throw RemoteOperationFailure("--include-path overlaps --output-directory: \(path). Choose a separate directory for results.")
+                }
+                return (item, entry.dropFirst(baseComponents.count).joined(separator: "/"), type)
+            } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+                throw RemoteOperationFailure("--include-path does not exist: \(path). Generate or correct the path on the dashboard and retry.")
+            }
+        }
+    }
+
+    private static func includedItem(_ path: String, in workingDirectory: URL, rootComponents: [String]) throws -> URL {
+        let outside = RemoteOperationFailure("--include-path requires a relative path to a file or directory inside the checkout: \(path)")
+        guard !path.isEmpty, !path.hasPrefix("/") else { throw outside }
+        let components = path.split(separator: "/").map(String.init)
+        var item = workingDirectory
+        for (index, component) in components.enumerated() {
+            switch component {
+            case ".":
+                continue
+            case "..":
+                guard item.pathComponents.count > rootComponents.count else { throw outside }
+                item.deleteLastPathComponent()
+            default:
+                guard !isGitMetadata(component) else {
+                    throw RemoteOperationFailure("--include-path cannot include Git metadata: \(path)")
+                }
+                item.append(component: component)
+                if index < components.count - 1 {
+                    let type = try fileType(at: item)
+                    if type == .typeSymbolicLink {
+                        throw RemoteOperationFailure("Use the file's real path with --include-path instead of a symlinked parent: \(path)")
+                    }
+                    guard type == .typeDirectory else {
+                        throw RemoteOperationFailure("--include-path uses a file as a directory: \(path)")
+                    }
+                }
+            }
+        }
+        guard item.pathComponents.count > rootComponents.count else { throw outside }
+        return item
+    }
+
+    private static func isGitMetadata(_ name: String) -> Bool {
+        name.lowercased() == ".git"
+    }
+
+    private static func fileType(at item: URL) throws -> FileAttributeType? {
+        // A trailing slash in the filesystem path would make the lookup follow a directory symlink.
+        try FileManager.default.attributesOfItem(atPath: item.path)[.type] as? FileAttributeType
+    }
+
+    private static func addIncludedFiles(
+        at item: URL, path: String, type: FileAttributeType?, to files: inout Set<String>
+    ) throws {
+        if type == .typeDirectory {
+            let children = try FileManager.default.contentsOfDirectory(atPath: item.path).filter { !isGitMetadata($0) }
+            if !children.isEmpty {
+                // Let tar create parents with writable permissions as it does for Git's file list.
+                for name in children {
+                    let child = item.appending(component: name)
+                    try addIncludedFiles(at: child, path: path + "/" + name, type: fileType(at: child), to: &files)
+                }
+                return
+            }
+        }
+        files.insert(path)
+    }
+
+    /// A dashboard results folder may not exist yet, even when a parent is a symlink.
+    private static func resolvedLocation(_ url: URL) -> URL {
+        var ancestor = url.standardizedFileURL
+        var missing: [String] = []
+        while ancestor.pathComponents.count > 1, !FileManager.default.fileExists(atPath: ancestor.path(percentEncoded: false)) {
+            missing.append(ancestor.lastPathComponent)
+            ancestor.deleteLastPathComponent()
+        }
+        return missing.reversed().reduce(ancestor.resolvingSymlinksInPath()) { $0.appending(component: $1) }
     }
 
     private static func files(in repository: URL, under prefix: String, excluding: Set<String>) async throws -> [String] {
@@ -472,7 +628,7 @@ enum RemoteOperationClient {
     static func run(
         _ action: String, arguments: [String], workflow: WorkflowInvocation? = nil, in checkout: Checkout, on host: PairedMac, at endpoint: NWEndpoint,
         outputDirectory: URL, automatic: Bool = false, allowRuntimeDownload: Bool = false, version: Int = HostLink.version,
-        progress: RemoteOperationProgress? = nil, warning: @escaping @Sendable (String) -> Void = { _ in },
+        progress: RemoteOperationProgress? = nil, includePaths: [String] = [], warning: @escaping @Sendable (String) -> Void = { _ in },
         output: @escaping @Sendable (Data) throws -> Void
     ) async throws -> Int32 {
         let operation = RemoteOperation(
@@ -485,7 +641,8 @@ enum RemoteOperationClient {
         return try await exchange(request, with: host, at: endpoint, version: version, progress: progress) { accepted, exchange in
             guard case .operation(.accepted(let hostCheckout, let hostOutput, let runner)) = accepted else { throw unexpected(accepted) }
             progress?.show(.transferring(runner))
-            try await send(checkout.files(excludingResultsIn: outputDirectory), of: checkout, workflow: workflow, through: exchange)
+            try await send(checkout.files(including: includePaths, excludingResultsIn: outputDirectory),
+                           of: checkout, workflow: workflow, through: exchange)
             if let runner { progress?.show(.waitingForStart(runner)) }
             else { progress?.finish() }
             var rewriter = PathRewriter([
@@ -568,7 +725,7 @@ enum RemoteOperationClient {
     /// - Parameter command: The command and its options.
     /// - Returns: The process's exit status, which is the command's unless this Mac or the host could not run it.
     @MainActor static func run(
-        _ command: [String], installation: HostInstallation, outputDirectory: URL
+        _ command: [String], installation: HostInstallation, outputDirectory: URL, includePaths: [String] = []
     ) async -> Int32 {
         let terminal = RemoteOperationTerminalOutput()
         defer { terminal.finish() }
@@ -578,7 +735,7 @@ enum RemoteOperationClient {
             }
             let checkout = try await Checkout.containing(.currentDirectory())
             return try await run(
-                command, in: checkout, host: host, outputDirectory: outputDirectory, endpoint: find,
+                command, in: checkout, host: host, outputDirectory: outputDirectory, includePaths: includePaths, endpoint: find,
                 progress: terminal.writeProgress, output: terminal.writeStdout
             )
         } catch {
@@ -597,18 +754,19 @@ enum RemoteOperationClient {
     }
 
     static func run(
-        _ command: [String], in checkout: Checkout, host: PairedMac, outputDirectory: URL,
+        _ command: [String], in checkout: Checkout, host: PairedMac, outputDirectory: URL, includePaths: [String] = [],
         endpoint: @Sendable (PairedMac) async throws -> NWEndpoint,
         progress: @escaping @Sendable (String) -> Void = { _ in },
         output: @escaping @Sendable (Data) throws -> Void
     ) async throws -> Int32 {
+        try checkout.validateIncludedPaths(includePaths, excludingResultsIn: outputDirectory)
         let reporter = RemoteOperationProgress(write: progress)
         reporter.show(.connecting(host.name))
         return try await withThrowingTaskGroup(of: Void.self) { group in
             group.addTask { await reporter.reportElapsedTime() }
             defer { group.cancelAll() }
             return try await run(command, in: checkout, host: host, outputDirectory: outputDirectory, endpoint: endpoint,
-                                 reporter: reporter, output: output)
+                                 reporter: reporter, includePaths: includePaths, output: output)
         }
     }
 
@@ -616,6 +774,7 @@ enum RemoteOperationClient {
         _ command: [String], in checkout: Checkout, host: PairedMac, outputDirectory: URL,
         endpoint: @Sendable (PairedMac) async throws -> NWEndpoint,
         reporter: RemoteOperationProgress,
+        includePaths: [String],
         output: @escaping @Sendable (Data) throws -> Void
     ) async throws -> Int32 {
         var allowRuntimeDownload = false
@@ -634,7 +793,7 @@ enum RemoteOperationClient {
             do {
                 return try await run(command[0], arguments: workflow == nil ? Array(command.dropFirst()) : [], workflow: workflow,
                                      in: checkout, on: host, at: address, outputDirectory: outputDirectory, automatic: true,
-                                     allowRuntimeDownload: allowRuntimeDownload, progress: reporter,
+                                     allowRuntimeDownload: allowRuntimeDownload, progress: reporter, includePaths: includePaths,
                                      warning: { reporter.finish("Warning: \($0)") }, output: output)
             } catch HostAvailability.needsRuntimeDownload where !allowRuntimeDownload {
                 allowRuntimeDownload = true
