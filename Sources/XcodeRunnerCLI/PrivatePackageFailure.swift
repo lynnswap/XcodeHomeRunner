@@ -13,12 +13,12 @@ final class PrivatePackageFailure: Sendable {
     private let output = Mutex(Output())
     private let hostRoot: URL
     private let quiet: Bool
-    private let startingRelay: Relay?
+    private let startingRelayOrigin: String?
 
     init(hostRoot: URL, quiet: Bool) {
         self.hostRoot = hostRoot
         self.quiet = quiet
-        startingRelay = Self.relay(at: hostRoot)
+        startingRelayOrigin = Self.relayOrigin(at: hostRoot)
     }
 
     func observe(_ data: Data) {
@@ -33,8 +33,8 @@ final class PrivatePackageFailure: Sendable {
     func report(in log: URL) async {
         guard !Task.isCancelled, output.withLock({ $0.failedResolution }) else { return }
         // The relay can stop after a revocation, before the job can ask the host about its grant.
-        let relays = [startingRelay, Self.relay(at: hostRoot)].compactMap { $0 }
-        guard let failures = try? await Self.failedRepositories(in: log, relays: relays) else { return }
+        let relayOrigins = [startingRelayOrigin, Self.relayOrigin(at: hostRoot)].compactMap { $0 }
+        guard let failures = try? await Self.failedRepositories(in: log, relayOrigins: relayOrigins) else { return }
         let repositories = failures.repositories.values.sorted { $0.repository < $1.repository }
         let grants: [String: Bool]? = if repositories.isEmpty {
             nil
@@ -53,11 +53,14 @@ final class PrivatePackageFailure: Sendable {
         if failures.unidentifiedAuthenticationFailure {
             messages.append("XcodeRunner: Git reported an authentication failure during package updates without identifying the repository. Could not verify its private package grant. Check the GitHub dependencies under Private Package Access on the managing host or its paired dashboard.")
         }
-        if quiet, failures.omittedUpdateDetails, messages.isEmpty {
-            messages.append("XcodeRunner: Xcode did not include enough detail to identify the package update error. Rerun without -quiet to see the Git error.")
+        if failures.unidentifiedServer {
+            messages.append("XcodeRunner: Git reported an access error without identifying the server that refused the request. Could not verify the private package grant. Check which remote Git used and its access settings.")
         }
         if failures.xcodeAuthenticationFailure {
             messages.append("XcodeRunner: Xcode reported rejected GitHub credentials without identifying the repository. Could not verify its private package grant. To fetch a dependency through the managing host's package relay, retry with -scmProvider system.")
+        }
+        if quiet, failures.omittedUpdateDetails, messages.isEmpty {
+            messages.append("XcodeRunner: Xcode did not include enough detail to identify the package update error. Rerun without -quiet to see the Git error.")
         }
         guard !messages.isEmpty else { return }
         let data = Data(("\n" + messages.joined(separator: "\n") + "\n").utf8)
@@ -87,6 +90,7 @@ final class PrivatePackageFailure: Sendable {
     private struct Failures {
         var repositories: [String: Failure] = [:]
         var unidentifiedAuthenticationFailure = false
+        var unidentifiedServer = false
         var omittedUpdateDetails = false
         var xcodeAuthenticationFailure = false
 
@@ -96,24 +100,18 @@ final class PrivatePackageFailure: Sendable {
         }
     }
 
-    private struct Relay: Decodable {
-        let origin: String
-        let repositories: [String]?
-    }
-
-    private static func relay(at hostRoot: URL) -> Relay? {
+    private static func relayOrigin(at hostRoot: URL) -> String? {
         // The relay publishes its loopback URL next to the Git configuration. Other local mirrors can also use loopback.
+        struct Relay: Decodable { let origin: String }
         guard let data = try? Data(contentsOf: hostRoot.appending(path: "github-packages.json")),
               let relay = try? JSONDecoder().decode(Relay.self, from: data),
               relay.origin.wholeMatch(of: #/http:\/\/127\.0\.0\.1:[0-9]+\//#) != nil else { return nil }
-        return relay
+        return relay.origin
     }
 
-    private static func failedRepositories(in log: URL, relays: [Relay]) async throws -> Failures {
+    private static func failedRepositories(in log: URL, relayOrigins: [String]) async throws -> Failures {
         let file = try FileHandle(forReadingFrom: log)
         defer { try? file.close() }
-        let relayOrigins = relays.map(\.origin)
-        let routedRepositories = Set(relays.flatMap { $0.repositories ?? [] }.map { $0.lowercased() })
         var resolving = false
         var candidate: (repository: String, indentation: Int)?
         var failures = Failures()
@@ -153,6 +151,7 @@ final class PrivatePackageFailure: Sendable {
                 if resolving {
                     for failure in updateFailures.repositories.values { failures.record(failure) }
                     failures.unidentifiedAuthenticationFailure = updateFailures.unidentifiedAuthenticationFailure
+                    failures.unidentifiedServer = failures.unidentifiedServer || updateFailures.unidentifiedServer
                     failures.omittedUpdateDetails = updating.isEmpty
                 } else {
                     readingUpdateErrors = true
@@ -188,22 +187,26 @@ final class PrivatePackageFailure: Sendable {
             guard authenticationFailed || isRepositoryNotFound(detail) else { continue }
             let remote = GitRemote(detail, relayOrigins: relayOrigins)
             if resolving, let current = candidate {
-                guard remote.matches(current.repository, routedRepositories: routedRepositories) else { continue }
-                failures.record(Failure(repository: current.repository, authenticationFailed: authenticationFailed))
+                if case .unknownServer = remote {
+                    failures.unidentifiedServer = true
+                } else if remote.matches(current.repository) {
+                    failures.record(Failure(repository: current.repository, authenticationFailed: authenticationFailed))
+                }
             } else if readingUpdateErrors {
                 let names = updating.compactMap { repository(in: $0[...]) }
                 switch remote {
                 case .named:
-                    if let name = names.first(where: { remote.matches($0, routedRepositories: routedRepositories) }) {
+                    if let name = names.first(where: { remote.matches($0) }) {
                         updateFailures.record(Failure(repository: name, authenticationFailed: authenticationFailed))
                     }
-                case .hostOnly, .relayOnly:
-                    let possible = names.filter { remote.matches($0, routedRepositories: routedRepositories) }
-                    if updating.count == 1, let name = possible.first {
+                case .hostOnly:
+                    if updating.count == 1, let name = names.first {
                         updateFailures.record(Failure(repository: name, authenticationFailed: authenticationFailed))
-                    } else if !possible.isEmpty, authenticationFailed {
+                    } else if !names.isEmpty, authenticationFailed {
                         updateFailures.unidentifiedAuthenticationFailure = true
                     }
+                case .unknownServer:
+                    if !names.isEmpty { updateFailures.unidentifiedServer = true }
                 case .other:
                     break
                 }
@@ -215,12 +218,12 @@ final class PrivatePackageFailure: Sendable {
     private enum GitRemote {
         case named(String)
         case hostOnly
-        case relayOnly
+        case unknownServer
         case other
 
         init(_ detail: Substring, relayOrigins: [String]) {
             guard let match = detail.firstMatch(of: #/'(https?:\/\/[^']+)'/#) else {
-                self = isRelayRejection(detail) || isRPCPermissionError(detail) ? .relayOnly : .other
+                self = isRelayRejection(detail) || isRPCPermissionError(detail) ? .unknownServer : .other
                 return
             }
             var url = match.1
@@ -238,12 +241,11 @@ final class PrivatePackageFailure: Sendable {
             }
         }
 
-        func matches(_ name: String, routedRepositories: Set<String>) -> Bool {
+        func matches(_ name: String) -> Bool {
             switch self {
             case .named(let repository): repository.caseInsensitiveCompare(name) == .orderedSame
             case .hostOnly: true
-            case .relayOnly: routedRepositories.contains(name.lowercased())
-            case .other: false
+            case .unknownServer, .other: false
             }
         }
     }

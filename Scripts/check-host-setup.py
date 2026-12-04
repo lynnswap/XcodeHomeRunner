@@ -169,7 +169,7 @@ let package = Package(name: "Probe", products: [.library(name: "Probe", targets:
              "--", "-scmProvider", "system", "-disablePackageRepositoryCache", *(["-quiet"] if quiet else [])],
             env=environment, capture_output=True, text=True, timeout=HANG_LIMIT)
 
-    def check_failure(result, error, expected, unidentified=0, quiet_hint=0):
+    def check_failure(result, error, expected, unidentified=0, quiet_hint=0, unknown_server=0):
         assert result.returncode == os.EX_IOERR, (result.returncode, result.stdout, result.stderr)
         log = Path(next(line[5:] for line in result.stderr.splitlines() if line.startswith("Log: "))).read_text()
         for output in (result.stdout, log):
@@ -177,14 +177,15 @@ let package = Package(name: "Probe", products: [.library(name: "Probe", targets:
             assert "has no private package grant" not in output, output
             assert output.count("without identifying the repository") == unidentified, output
             assert output.count("Rerun without -quiet") == quiet_hint, output
+            assert output.count("without identifying the server") == unknown_server, output
 
     for error, expected in [("fatal: could not read Username for 'https://github.com': terminal prompts disabled", 1),
                             (forbidden, 1),
-                            (rpc_forbidden, 0),
-                            (f"fatal: remote error: {relay_reason}", 0),
                             ("fatal: unable to access 'https://github.com/': Could not resolve host: github.com", 0),
                             (f"fatal: repository '{url}/' not found", 0)]:
         check_failure(build_with_dependency({**environment, "FIXTURE_GIT_FAILURE": error}), error, expected)
+    for error in (rpc_forbidden, f"fatal: remote error: {relay_reason}"):
+        check_failure(build_with_dependency({**environment, "FIXTURE_GIT_FAILURE": error}), error, 0, unknown_server=1)
 
     # A new version constraint has to update the existing checkout. Git's error precedes the final summary.
     def make_dependency(name):
@@ -216,7 +217,7 @@ let package = Package(name: "{name}", products: [.library(name: "{name}", target
     relay_metadata = Path(layout["hostRoot"]) / "github-packages.json"
     relay_metadata.write_text(json.dumps({"origin": loopback, "repositories": [repository]}))
     check_failure(build_with_dependency({**environment, "FIXTURE_GIT_FAILURE": loopback_error}, *derived), loopback_error, 1)
-    check_failure(build_with_dependency({**environment, "FIXTURE_GIT_FAILURE": rpc_forbidden}), rpc_forbidden, 1)
+    check_failure(build_with_dependency({**environment, "FIXTURE_GIT_FAILURE": rpc_forbidden}), rpc_forbidden, 0, unknown_server=1)
 
     spare = make_dependency("SpareDependency")
     spare_url = url.replace("FixtureDependency.git", "SpareDependency.git")
