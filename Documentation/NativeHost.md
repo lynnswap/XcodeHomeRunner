@@ -460,7 +460,8 @@ if you need to archive them while the host is writing.
 
 1. Start with GitHub's job creation and start times, the requested labels, and
    the workflow run ID. Find the run's `offerReceived`, `assignmentReceived`,
-   or `jobStarted` entries by `workflowRunID` when GitHub includes it. Use
+   `jobStarted`, or `admissionQueued` entries by `workflowRunID` when GitHub
+   includes it. Use
    `repositoryID`, `listener.scaleSetID`, and a nonzero `runnerRequestID` to
    follow the request across sessions. If the request ID is zero or missing,
    use `jobID`, when available, to match the offer or assignment to
@@ -498,8 +499,8 @@ timeline may be unable to identify individually. Before an offer, matching
 labels and a successful poll establish what the host exchanged with GitHub,
 while GitHub's scheduling decisions remain unobserved. Missing records can
 also reflect downtime, a log write failure, or rotation. The updated execution
-host starts recording when it starts and reports write failures in its
-standard error log.
+host starts recording when it starts. In Console, look for write failures
+in the `lynnpd.xcodehomerunner` subsystem and `GitHub job timeline` category.
 
 ## Existing GitHub Apps and runners
 

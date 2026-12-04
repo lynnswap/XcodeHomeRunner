@@ -90,7 +90,9 @@ private actor Actions {
                             "messageQueueAccessToken": "queue", "statistics": ["totalAssignedJobs": 0, "totalAvailableJobs": available]]
             case ("GET", "acquirablejobs"):
                 if let folder { try Data().write(to: folder.appending(path: "recovered-offer")) }
-                response = ["value": [["runnerRequestId": id]]]
+                response = ["value": [["runnerRequestId": id, "workflowRunId": 47,
+                                       "jobId": "00000000-0000-0000-0000-000000000047",
+                                       "requestLabels": ["fixture"], "queueTime": "2026-01-01T12:00:00.123Z"]]]
             case ("PATCH", _) where parts.contains("sessions"):
                 response = ["sessionId": parts.last!, "messageQueueUrl": "https://fixture.invalid/\(id)/messages",
                             "messageQueueAccessToken": "renewed-queue", "statistics": ["totalAssignedJobs": 0]]

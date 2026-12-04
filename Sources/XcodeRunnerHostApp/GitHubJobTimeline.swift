@@ -1,6 +1,7 @@
 import Darwin
 import Dispatch
 import Foundation
+import OSLog
 import XcodeRunnerKit
 
 /// A local timeline of what the host could observe before a GitHub job started.
@@ -129,6 +130,7 @@ final class GitHubJobTimeline: Sendable {
         private let previous: URL
         private let maximumBytes: UInt64
         private let encoder = JSONEncoder()
+        private let logger = Logger(subsystem: "lynnpd.xcodehomerunner", category: "GitHub job timeline")
         private var reportedError = false
 
         init(directory: URL, maximumBytes: UInt64) {
@@ -164,9 +166,7 @@ final class GitHubJobTimeline: Sendable {
                 reportedError = false
             } catch {
                 if !reportedError {
-                    let timestamp = entry.timestamp.ISO8601Format(.init(includingFractionalSeconds: true))
-                    let message = "\(timestamp) Could not write the GitHub job timeline. Some events may be missing.\n"
-                    try? FileHandle.standardError.write(contentsOf: Data(message.utf8))
+                    logger.error("Could not write the GitHub job timeline. Some events may be missing.")
                     reportedError = true
                 }
             }

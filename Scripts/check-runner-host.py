@@ -519,6 +519,8 @@ with tempfile.TemporaryDirectory(prefix='RunnerHost admission ') as temporary:
             job_records = [record for record in timeline_records() if record.get('runnerRequestID') == request_id]
             recovered = next(record for record in job_records if record.get('source') == 'availableJobsLookup')
             assert recovered['listener']['sessionID'] != offer['listener']['sessionID']
+            assert recovered['jobID'] == offer['jobID'] and recovered['workflowRunID'] == 47
+            assert recovered['requestedLabels'] == ['fixture'] and recovered['queueTime'] == offer['queueTime']
             milestones = ['admissionQueued', 'slotAcquired', 'githubAcquireStarted', 'githubAcquireFinished', 'runnerLaunched', 'jobStarted']
             events = [record for record in job_records
                       if record['listener'] == recovered['listener'] and record['event'] in milestones]
