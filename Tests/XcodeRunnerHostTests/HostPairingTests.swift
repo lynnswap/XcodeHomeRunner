@@ -1592,8 +1592,9 @@ struct HostPairingTests {
             #expect(result == 3)
         }
         let stages = progress.text.split(separator: "\n").filter { !$0.hasSuffix("s elapsed)") }
-        #expect(stages == ["Connecting to Managed", "Waiting for an eligible slot", "Transferring checkout to Runner",
+        #expect(stages == ["Connecting to Managed", "Looking for an eligible runner", "Waiting for an eligible slot", "Transferring checkout to Runner",
                            "Checkout sent. Waiting for Runner to start", "Running on Runner"])
+        #expect(progress.text.contains("Waiting for an eligible slot ("))
         #expect(!received.text.contains("Running on Runner"))
         #expect(received.text.contains(worker.installation.homeDirectory.path(percentEncoded: false)))
         #expect(received.text.contains("files: ../changed ../committed ../link ../untracked "))
