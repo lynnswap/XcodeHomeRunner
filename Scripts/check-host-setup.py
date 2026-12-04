@@ -181,7 +181,9 @@ let package = Package(name: "Probe", products: [.library(name: "Probe", targets:
             assert output.count("Verify Git reached that repository before changing access.") == host_only, output
 
     authentication = "fatal: could not read Username for 'https://github.com': terminal prompts disabled"
-    check_failure(build_with_dependency({**environment, "FIXTURE_GIT_FAILURE": authentication}), authentication, 1, host_only=1)
+    password_prompt = "fatal: could not read Password for 'https://fixture-user@github.com': terminal prompts disabled"
+    for error in (authentication, password_prompt):
+        check_failure(build_with_dependency({**environment, "FIXTURE_GIT_FAILURE": error}), error, 1, host_only=1)
     for error, expected in [(forbidden, 1),
                             ("fatal: unable to access 'https://github.com/': Could not resolve host: github.com", 0),
                             (f"fatal: repository '{url}/' not found", 0)]:

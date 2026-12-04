@@ -236,7 +236,18 @@ final class PrivatePackageFailure: Sendable {
                 self = isRelayRejection(detail) || isRPCPermissionError(detail) ? .unknownServer : .other
                 return
             }
-            var url = match.1
+            guard var components = URLComponents(string: String(match.1)) else {
+                self = .other
+                return
+            }
+            // Git may include its configured username in a credential prompt. Use only the server and path for attribution.
+            components.user = nil
+            components.password = nil
+            guard let endpoint = components.string else {
+                self = .other
+                return
+            }
+            var url = endpoint[...]
             if let relayOrigin = relayOrigins.first(where: { url.hasPrefix($0) }) {
                 url = Substring("https://github.com/" + url.dropFirst(relayOrigin.count))
             } else if relayOrigins.contains(String(url) + "/") {
