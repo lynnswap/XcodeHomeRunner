@@ -43,6 +43,8 @@ public struct XcodeRunner: Sendable {
     /// If compilation fails because the Metal Toolchain is missing, downloads
     /// it and retries once, preserving both attempts in the job directory.
     /// Download progress is delivered to onOutput using the selected Xcode.
+    /// If Xcode's build service crashes while replaying cached Swift diagnostics,
+    /// retries once with compilation caching disabled for that operation.
     public func run(
         _ action: XcodeBuildAction,
         request: XcodeBuildRequest,
@@ -151,6 +153,15 @@ public struct XcodeRunner: Sendable {
             try Data().write(to: logURL)
             let handle = try FileHandle(forWritingTo: logURL)
             log = handle
+            @Sendable func writeOutput(_ data: Data) throws {
+                try handle.write(contentsOf: data)
+                try onOutput?(data)
+            }
+            func preserveResultBundle(as name: String) throws {
+                if FileManager.default.fileExists(atPath: bundleURL.path(percentEncoded: false)) {
+                    try FileManager.default.moveItem(at: bundleURL, to: directory.appending(path: name))
+                }
+            }
 
             var environment = request.environment
             if let developerDirectory {
@@ -198,12 +209,14 @@ public struct XcodeRunner: Sendable {
             func assignments(_ settings: [String: String]) -> [String] {
                 settings.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }
             }
-            let arguments = [action.rawValue] + commandSource.arguments + [
+            var arguments = [action.rawValue] + commandSource.arguments + [
                 "-scheme", request.scheme,
                 "-destination", destination,
                 "-derivedDataPath", commandDerivedData.path(percentEncoded: false),
                 "-resultBundlePath", bundleURL.path(percentEncoded: false),
             ] + packageArguments + assignments(cacheSettings) + request.arguments + assignments(request.buildSettings)
+            let cacheAssignment = CompilationCache.enableSetting + "="
+            let enablesCaching = arguments.last { $0.hasPrefix(cacheAssignment) } == cacheAssignment + "YES"
 
             var options = PlatformOptions()
             options.createSession = true
@@ -221,7 +234,9 @@ public struct XcodeRunner: Sendable {
                     }
                 }
             }
-            for attempt in 0..<2 {
+            var retriedWithoutCaching = false
+            var downloadedMetalToolchain = false
+            while true {
                 try Task.checkCancellation()
                 let execution = try await Subprocess.run(
                     .path(.init(executableURL.path(percentEncoded: false))),
@@ -233,35 +248,40 @@ public struct XcodeRunner: Sendable {
                     output: .sequence,
                     error: .combinedWithOutput
                 ) { execution in
-                    let diagnostic = Data("cannot execute tool 'metal' due to missing Metal Toolchain".utf8)
-                    var tail = Data()
-                    var needsMetalToolchain = false
+                    var diagnostics = BuildDiagnostics()
                     for try await buffer in execution.standardOutput {
                         let data = buffer.withUnsafeBytes { Data($0) }
-                        try handle.write(contentsOf: data)
-                        try onOutput?(data)
-                        tail.append(data)
-                        if tail.range(of: diagnostic) != nil { needsMetalToolchain = true }
-                        tail = Data(tail.suffix(diagnostic.count))
+                        try writeOutput(data)
+                        diagnostics.consume(data)
                     }
-                    return needsMetalToolchain
+                    return diagnostics
                 }
                 switch execution.terminationStatus {
                 case .exited(let code): status = .exited(code)
                 case .signaled(let signal): status = .terminated(signal)
                 }
                 if Task.isCancelled { status = .cancelled }
-                guard attempt == 0, case .exited(let code) = status, code != 0,
-                      action != .testWithoutBuilding, execution.closureResult else { break }
-                let components = XcodeComponentTool(executableURL: executableURL, environment: environment)
-                try await components.download(arguments: ["-downloadComponent", "MetalToolchain"]) { data in
-                    try handle.write(contentsOf: data)
-                    try onOutput?(data)
+                if retriedWithoutCaching {
+                    let outcome = switch execution.terminationStatus {
+                    case .exited(let code): "exited with status \(code)"
+                    case .signaled(let signal): "terminated with signal \(signal)"
+                    }
+                    try writeOutput(Data("\nXcodeRunner: Uncached xcodebuild \(outcome).\n".utf8))
                 }
-                if FileManager.default.fileExists(atPath: bundleURL.path(percentEncoded: false)) {
-                    try FileManager.default.moveItem(
-                        at: bundleURL, to: directory.appending(path: "Results-before-component-download.xcresult")
-                    )
+                guard case .exited(let code) = status, code != 0, action != .testWithoutBuilding else { break }
+                let diagnostics = execution.closureResult
+                if enablesCaching && !retriedWithoutCaching && diagnostics.cachedDiagnosticsCrash {
+                    try preserveResultBundle(as: "Results-before-cache-retry.xcresult")
+                    try writeOutput(Data("\nXcodeRunner: Retrying with compilation caching disabled after the Swift cached diagnostics crash.\n".utf8))
+                    arguments.append(cacheAssignment + "NO")
+                    retriedWithoutCaching = true
+                } else if diagnostics.needsMetalToolchain && !downloadedMetalToolchain {
+                    let components = XcodeComponentTool(executableURL: executableURL, environment: environment)
+                    try await components.download(arguments: ["-downloadComponent", "MetalToolchain"], onOutput: writeOutput)
+                    try preserveResultBundle(as: "Results-before-component-download.xcresult")
+                    downloadedMetalToolchain = true
+                } else {
+                    break
                 }
             }
         } catch {
@@ -304,6 +324,30 @@ public struct XcodeRunner: Sendable {
         let code = errno
         if ifMissing && code == EEXIST { return }
         throw NSError(domain: NSPOSIXErrorDomain, code: Int(code), userInfo: [NSURLErrorKey: url])
+    }
+}
+
+private struct BuildDiagnostics {
+    private static let missingMetal = Data("cannot execute tool 'metal' due to missing Metal Toolchain".utf8)
+    private static let optionalAbort = Data("bad_optional_access was thrown in -fno-exceptions mode".utf8)
+    private static let serviceCrash = Data("error: unexpected service error: The Xcode build system has crashed.".utf8)
+    private static let overlap = max(missingMetal.count, optionalAbort.count, serviceCrash.count) - 1
+
+    private(set) var needsMetalToolchain = false
+    private var sawOptionalAbort = false
+    private var sawServiceCrash = false
+    private var tail = Data()
+
+    // The abort and service error can be far apart in a parallel build. Neither alone
+    // identifies the Swift cached diagnostics crash reported in swiftlang/swift#92545.
+    var cachedDiagnosticsCrash: Bool { sawOptionalAbort && sawServiceCrash }
+
+    mutating func consume(_ data: Data) {
+        tail.append(data)
+        needsMetalToolchain = needsMetalToolchain || tail.range(of: Self.missingMetal) != nil
+        sawOptionalAbort = sawOptionalAbort || tail.range(of: Self.optionalAbort) != nil
+        sawServiceCrash = sawServiceCrash || tail.range(of: Self.serviceCrash) != nil
+        tail = Data(tail.suffix(Self.overlap))
     }
 }
 

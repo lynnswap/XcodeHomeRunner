@@ -188,6 +188,91 @@ struct XcodeRunnerKitTests {
         #expect(log == expectedService + "\n/existing/legacy-service\n")
     }
 
+    enum CachedBuildOutcome: String, CaseIterable, Sendable {
+        case recovered, retryFailed, cacheDisabledByArgument, cacheDisabledBySetting, testWithoutBuilding
+        case otherServiceCrash, otherCompilerFailure
+
+        var retries: Bool { self == .recovered || self == .retryFailed }
+    }
+
+    @Test(arguments: CachedBuildOutcome.allCases)
+    func recoversOnlyFromCachedDiagnosticsCrashes(_ outcome: CachedBuildOutcome) async throws {
+        let root = URL.temporaryDirectory.appending(path: "Cache recovery " + UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let executable = try script(#"""
+        set -eu
+        action="$1"
+        cache=unset
+        while [ "$#" -gt 0 ]; do
+            case "$1" in
+                -resultBundlePath) shift; bundle="$1" ;;
+                COMPILATION_CACHE_ENABLE_CACHING=*) cache="${1#*=}" ;;
+            esac
+            shift
+        done
+        mkdir "$bundle"
+        echo "$action cache=$cache"
+        if [ "$cache" = NO ] && [ "$OUTCOME" = recovered ]; then
+            echo '** TEST SUCCEEDED **'
+            exit 0
+        fi
+        if [ "$OUTCOME" != otherServiceCrash ]; then
+            printf '%s\n' 'bad_optional_access was thrown in -fno-exceptions mode' >&2
+        fi
+        echo 'SwiftCompile normal arm64'
+        if [ "$OUTCOME" != otherCompilerFailure ]; then
+            echo 'error: unexpected service error: The Xcode build system has crashed. Build again to continue.'
+        fi
+        if [ "$cache" = NO ] && [ "$OUTCOME" = retryFailed ]; then exit 70; fi
+        exit 65
+        """#, at: root)
+        var request = XcodeBuildRequest(source: .package(root), scheme: "Probe", outputDirectory: root.appending(path: "output"))
+        request.compilationCache = CompilationCache(directory: root.appending(path: "CAS"))
+        request.environment["OUTCOME"] = outcome.rawValue
+        if outcome == .cacheDisabledByArgument {
+            request.arguments = ["COMPILATION_CACHE_ENABLE_CACHING=NO"]
+        }
+        if outcome == .cacheDisabledBySetting {
+            request.arguments = ["COMPILATION_CACHE_ENABLE_CACHING=YES"]
+            request.buildSettings["COMPILATION_CACHE_ENABLE_CACHING"] = "NO"
+        }
+        let action: XcodeBuildAction = outcome == .testWithoutBuilding ? .testWithoutBuilding
+            : outcome == .retryFailed ? .build : .test
+        let streamed = root.appending(path: "streamed")
+        try Data().write(to: streamed)
+        let handle = try FileHandle(forWritingTo: streamed)
+        defer { try? handle.close() }
+
+        let result: XcodeBuildResult
+        do {
+            result = try await XcodeRunner(executableURL: executable).run(action, request: request) {
+                try handle.write(contentsOf: $0)
+            }
+        } catch let failure as XcodeBuildFailure {
+            result = try #require(failure.result)
+        }
+        let expectedExit: Int32 = outcome == .recovered ? 0 : outcome == .retryFailed ? 70 : 65
+        #expect(result.status == .exited(expectedExit))
+        let log = try String(contentsOf: result.logURL, encoding: .utf8)
+        #expect(log == (try String(contentsOf: streamed, encoding: .utf8)))
+        let attempts = log.split(separator: "\n").filter { $0.hasPrefix("\(action.rawValue) cache=") }
+        let cacheWasDisabled = outcome == .cacheDisabledByArgument || outcome == .cacheDisabledBySetting
+        let expectedAttempts = ["\(action.rawValue) cache=\(cacheWasDisabled ? "NO" : "YES")"]
+            + (outcome.retries ? ["\(action.rawValue) cache=NO"] : [])
+        #expect(attempts.map(String.init) == expectedAttempts)
+        let firstBundle = result.jobDirectory.appending(path: "Results-before-cache-retry.xcresult")
+        #expect(FileManager.default.fileExists(atPath: firstBundle.path) == outcome.retries)
+        if outcome.retries {
+            let firstCrash = try #require(log.range(of: "The Xcode build system has crashed."))
+            let reason = try #require(log.range(of: "Retrying with compilation caching disabled"))
+            let secondAttempt = try #require(log.range(of: "\(action.rawValue) cache=NO"))
+            #expect(firstCrash.upperBound < reason.lowerBound)
+            #expect(reason.upperBound < secondAttempt.lowerBound)
+            #expect(log.contains("Uncached xcodebuild exited with status \(expectedExit)."))
+        }
+    }
+
     @Test func nonzeroExitRetainsStatusAndDiagnostics() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
