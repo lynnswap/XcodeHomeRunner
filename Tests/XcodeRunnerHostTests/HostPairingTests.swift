@@ -251,13 +251,16 @@ struct HostPairingTests {
         }
         await macs.checkStatus(of: mac.id, at: runner.endpoint)
         let name = "owner/Library"
-        let add = Task { await manager.github.changePackageAccess(.add(name)) }
+        let add = Task { await manager.github.changePackageAccess(.edit([.add(name)])) }
         var arrivals = requested.stream.makeAsyncIterator()
         _ = await arrivals.next()
         let remove = Task { await manager.github.changePackageAccess(.remove(name)) }
         try await waitUntil { try manager.github.packageRepositories().isEmpty }
         release.continuation.finish()
-        _ = await add.value
+        guard case .savedPackageAccess(let saved) = await add.value else {
+            throw HostSettingsError("The earlier save did not return the current grants.")
+        }
+        #expect(saved.access == .available([]))
         guard case .packageRepositories([]) = await remove.value else {
             throw HostSettingsError("The runner did not acknowledge the revocation.")
         }

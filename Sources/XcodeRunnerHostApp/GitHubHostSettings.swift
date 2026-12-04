@@ -146,7 +146,10 @@ final class GitHubHostSettings {
             if !saved.deliveryErrors.isEmpty {
                 return .refused("Package access was saved. " + saved.deliveryErrors.joined(separator: " "))
             }
-            return .packageRepositories(saved.repositories)
+            switch saved.access {
+            case .available(let names): return .packageRepositories(names)
+            case .unreadable(let error): return .refused("Package access was saved. Could not read the current grants: \(error)")
+            }
         } catch { return .refused(error.localizedDescription) }
     }
 
@@ -171,7 +174,9 @@ final class GitHubHostSettings {
         await preparePackageAccess()
         let deliveryErrors = await pairedMacs?.distributePackages() ?? []
         let errors = [packageAccessError].compactMap { $0 } + deliveryErrors
-        return PackageAccessSave(repositories: names, deliveryErrors: errors)
+        // An independent save can commit new grants while this request waits for delivery.
+        reloadPackageAccess()
+        return PackageAccessSave(access: packageAccessReport, deliveryErrors: errors)
     }
 
     func routePackages(_ names: [String], from manager: UUID) async throws {

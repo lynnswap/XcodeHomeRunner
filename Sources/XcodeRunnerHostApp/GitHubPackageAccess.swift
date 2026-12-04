@@ -143,7 +143,7 @@ enum PackageAccessEdit: Codable, Equatable, Sendable {
 }
 
 struct PackageAccessSave: Codable, Sendable {
-    let repositories: [String]
+    let access: GitHubReport.PackageAccess
     let deliveryErrors: [String]
 }
 

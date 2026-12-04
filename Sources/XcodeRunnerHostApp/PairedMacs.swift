@@ -1159,7 +1159,7 @@ final class PairedMacs: MacList {
         switch reply {
         case .savedPackageAccess(let saved):
             if var github = settings.github {
-                github.packageAccess = .available(saved.repositories)
+                github.packageAccess = saved.access
                 settings.show(github)
             }
             return saved
