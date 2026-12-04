@@ -466,6 +466,16 @@ with tempfile.TemporaryDirectory(prefix='RunnerHost admission ') as temporary:
     (job/'stale-demand').touch()
     host_root = home/'Library/Application Support/XcodeRunnerKit'
     pool = host_root/'Pool'
+    timeline = host_root/'logs/github-job-timeline.jsonl'
+    request_id = json.loads((job/'.runner').read_text())['agentId']
+
+    def timeline_records():
+        if not timeline.exists():
+            return []
+        # The host appends complete lines. A concurrent read may end inside the latest line.
+        complete_lines = timeline.read_bytes().split(b'\n')[:-1]
+        return [json.loads(line) for line in complete_lines]
+
     pool.mkdir(parents=True)
     subprocess.run([cli, 'pool', 'configure', '--pool-directory', pool, '--maximum-concurrent-jobs', '1'], check=True, capture_output=True)
     with (pool/'slot-0.lock').open('wb') as slot, (root/'host.log').open('wb') as log:
@@ -477,7 +487,24 @@ with tempfile.TemporaryDirectory(prefix='RunnerHost admission ') as temporary:
             assert (job/'capacity-after-offer').read_text() == '0'
             assert not (job/'provisioned').exists()
             assert (job/'acknowledged').exists()
+            wait_for(lambda:any(record['event'] == 'poolSample' and record['workload'] == 'xcode-runnerkit-simulator'
+                                and record['pool'].get('activeSlots') == 1 and record['pool'].get('freeSlots') == 0
+                                for record in timeline_records()), 'The timeline did not sample the occupied slot')
             stop_host(host, runners)
+            records = timeline_records()
+            offer = next(record for record in records if record['event'] == 'offerReceived')
+            assert offer['repositoryID'] == request_id and offer['runnerRequestID'] == request_id
+            assert offer['listener']['labels'] == ['fixture'] and offer['requestedLabels'] == ['fixture']
+            assert offer['workflowRunID'] == 47 and offer['queueTime'] == '2026-01-01T12:00:00.123Z'
+            assert offer['scaleSetAssignTime'] == '2026-01-01T12:01:00.000Z'
+            response = next(record for record in records if record['event'] == 'pollResponded'
+                            and record['listener'] == offer['listener'] and record.get('messageID') == offer['messageID'])
+            poll = next(record for record in records if record['event'] == 'pollSent' and record['pollID'] == response['pollID'])
+            assert poll['capacity'] == 0 and poll['capacityReason'] == 'notSelected'
+            assert poll['timestamp'] <= response['timestamp'] <= offer['timestamp']
+            assert offer['workload'] == 'xcode-runnerkit-simulator'
+            assert not any(record['event'] == 'slotAcquired' for record in records)
+
             host = subprocess.Popen([executable, '--host', '--home-directory', str(home)], stdout=log, stderr=log)
             wait_for(lambda:(job/'recovered-offer').exists(), 'An acknowledged offer was lost when the host restarted')
             assert not (job/'provisioned').exists()
@@ -486,6 +513,19 @@ with tempfile.TemporaryDirectory(prefix='RunnerHost admission ') as temporary:
             wait_for(lambda:(job/'poll-recovered').exists(), 'The queue did not resume polling during worker startup')
             wait_for(lambda:(job/'acknowledged-stale-demand').exists() and (job/'verified-demand').exists(),
                      'The queue did not acknowledge the stale snapshot and recover current demand')
+            wait_for(lambda:any(record['event'] == 'jobStarted' and record.get('runnerRequestID') == request_id
+                                for record in timeline_records()), 'The timeline did not record the GitHub job start')
+            job_records = [record for record in timeline_records() if record.get('runnerRequestID') == request_id]
+            recovered = next(record for record in job_records if record.get('source') == 'availableJobsLookup')
+            assert recovered['listener']['sessionID'] != offer['listener']['sessionID']
+            milestones = ['admissionQueued', 'slotAcquired', 'githubAcquireStarted', 'githubAcquireFinished', 'runnerLaunched', 'jobStarted']
+            events = [record for record in job_records
+                      if record['listener'] == recovered['listener'] and record['event'] in milestones]
+            assert [record['event'] for record in events] == milestones, events
+            assert [record['timestamp'] for record in events] == sorted(record['timestamp'] for record in events)
+            assert events[3]['acquired'] is True and events[4]['runnerID'] == request_id
+            recorded = timeline.read_text()
+            assert not any(value in recorded for value in ('fixture job details', 'fixture/Project', str(job), 'renewed-queue'))
             pid = json.loads((job/'sent-stale-demand').read_text())['pid']
             assert json.loads((job/'pid.json').read_text())['pid'] == pid and alive(pid) and not (job/'stopping').exists()
             (job/'no-work').touch()

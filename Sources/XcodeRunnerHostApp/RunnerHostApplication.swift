@@ -310,6 +310,7 @@ private final class RunnerService {
 private final class RunnerHost: NSObject, NSApplicationDelegate {
     private let root: URL
     private let logs: URL
+    private let githubTimeline: GitHubJobTimeline
     private let lockDescriptor: Int32
     private let executable: URL
     private let installation: HostInstallation
@@ -352,6 +353,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
         let logs = installation.logsDirectory
         self.root = root.resolvingSymlinksInPath()
         self.logs = logs
+        githubTimeline = GitHubJobTimeline(logsDirectory: logs.deletingLastPathComponent())
         self.installation = installation
         let settings = HostSettingsModel(installation: installation)
         self.settings = settings
@@ -471,6 +473,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
             }
         }
         poolMonitoring = Task {
+            var lastRecorded: [RunnerWorkload: (GitHubJobTimeline.PoolSample, ContinuousClock.Instant)] = [:]
             while !Task.isCancelled {
                 await settings.refreshPoolStatus()
                 for (kind, offers) in githubCapacity {
@@ -484,6 +487,26 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
                         freeSlots = status.configuration.maximumConcurrentJobs - status.activeJobCount
                     } else { freeSlots = 0 }
                     offers.update(listening: listening, freeSlots: freeSlots)
+                    let state: GitHubJobTimeline.PoolSample.State
+                    if settings.isPaused { state = .paused }
+                    else if settings.poolError != nil { state = .unreadable }
+                    else if let status {
+                        if status.configuration.maximumConcurrentJobs == 0 { state = .disabled }
+                        else if status.waitingJobCount > 0 { state = .queuedWork }
+                        else if freeSlots <= 0 { state = .full }
+                        else { state = .available }
+                    } else { state = .unconfigured }
+                    let sample = GitHubJobTimeline.PoolSample(
+                        state: state, maximumSlots: status?.configuration.maximumConcurrentJobs,
+                        activeSlots: status?.activeJobCount, waitingJobs: status?.waitingJobCount,
+                        freeSlots: status.map { max(0, $0.configuration.maximumConcurrentJobs - $0.activeJobCount) },
+                        eligibleSlots: max(0, freeSlots), listeningScaleSets: listening.values.reduce(0) { $0 + $1.count },
+                        selectedScaleSets: offers.offered.count
+                    )
+                    let now = ContinuousClock.now
+                    if let (previous, sampledAt) = lastRecorded[kind], previous == sample, now - sampledAt < .seconds(60) { continue }
+                    lastRecorded[kind] = (sample, now)
+                    githubTimeline.record(.init(event: .poolSample, workload: kind.rawValue, pool: sample))
                 }
                 updatePoolMenuItem()
                 do { try await Task.sleep(for: .seconds(2)) }
@@ -619,6 +642,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
             await simulatorMaintenance?.value
             await githubMonitoring?.value
             for runner in runners.values { await runner.task.value }
+            await githubTimeline.flush()
             stopped = true
             if restartsAfterStopping {
                 print("Runner host stopped to restart.")
@@ -794,7 +818,10 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
     }
 
     private func listen(_ directory: RunnerDirectory, registration: RunnerDirectory.JobRegistration) async {
+        let kind = registration.workloadLabel.flatMap(RunnerWorkload.init(rawValue:)) ?? .simulator
         while !Task.isCancelled && !settings.isPaused {
+            let trace = GitHubJobTimeline.Context(timeline: githubTimeline, repositoryID: registration.repositoryID, workload: kind)
+            trace.record(.listenerConnecting)
             do {
                 struct WorkSettings: Decodable { let workFolder: String }
                 let work = try directory.registration(as: WorkSettings.self).workFolder
@@ -833,8 +860,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
                 runners[directory.url]?.state = .listening
                 runners[directory.url]?.problem = nil
                 do {
-                    let kind = registration.workloadLabel.flatMap(RunnerWorkload.init(rawValue:)) ?? .simulator
-                    try await set.listen(pool: kind.pool(in: settings.pool), hasCapacity: {
+                    try await set.listen(pool: kind.pool(in: settings.pool), trace: trace, hasCapacity: {
                         self.githubCapacity[kind]?.offered.contains(name) == true
                     }, workerIsRunning: {
                         guard let group = self.serviceGroups[directory.name] else { return false }
@@ -853,14 +879,14 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
                     }, finish: {
                         self.settings.github.reservations.finish(directory.url)
                         self.runners[directory.url]?.state = .listening
-                    }, run: { slot, registered in
+                    }, run: { slot, registered, launched in
                         let configuration = try await set.configuration(name: name, workFolder: workFolder)
                         registered(configuration.runner.id)
                         do {
                             let runtime = try await Self.jobRuntime(in: directory.url, pinsXcode: pinnedDeveloperDirectory != nil)
                             if pinnedDeveloperDirectory != nil { try await validateXcode() }
                             try await self.launchJob(runtime, name: directory.name, configuration: configuration.encodedJITConfig,
-                                                     slot: slot, pinnedDeveloperDirectory: pinnedDeveloperDirectory)
+                                                     slot: slot, pinnedDeveloperDirectory: pinnedDeveloperDirectory, launched: launched)
                         }
                         catch {
                             let original = error
@@ -879,9 +905,11 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
                 try await set.close()
             } catch is GitHubXcodeChanged {
                 // Reconnect with the labels that the saved Xcode still supports.
+                trace.record(.listenerUnavailable) { $0.outcome = .labelsChanged }
                 continue
             } catch {
                 if Task.isCancelled || settings.isPaused { break }
+                trace.record(.listenerUnavailable) { $0.outcome = .failed }
                 if runners[directory.url]?.state != .failed {
                     print("Could not take GitHub jobs for \(directory.name): \(error.localizedDescription)")
                 }
@@ -971,7 +999,8 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
         return result
     }
 
-    private func launchJob(_ directory: URL, name: String, configuration: String, slot: Int32, pinnedDeveloperDirectory: String?) async throws {
+    private func launchJob(_ directory: URL, name: String, configuration: String, slot: Int32, pinnedDeveloperDirectory: String?,
+                           launched: @MainActor @Sendable () -> Void) async throws {
         let log = logs.appending(path: name + ".log")
         let descriptor = open(log.path(percentEncoded: false), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0o600)
         guard descriptor >= 0 else {
@@ -1015,6 +1044,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
         ) { execution in
             let group = execution.processIdentifier.value
             self.serviceGroups[name] = group
+            launched()
             try await Self.cleanUpServiceGroupAfterExit(group)
         }
         guard result.terminationStatus == .exited(0) else {

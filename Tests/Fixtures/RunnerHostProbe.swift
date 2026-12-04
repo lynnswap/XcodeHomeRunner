@@ -140,7 +140,8 @@ private actor Actions {
                 delivered.insert(id)
                 let assigned = FileManager.default.fileExists(atPath: folder.appending(path: "assigned").path)
                 let type = assigned ? "JobAssigned" : "JobAvailable"
-                response = ["messageId": 1, "body": "[{\"messageType\":\"\(type)\",\"runnerRequestId\":\(id)}]",
+                let body = #"[{"messageType":"\#(type)","runnerRequestId":\#(id),"workflowRunId":47,"jobId":"00000000-0000-0000-0000-000000000047","requestLabels":["fixture"],"queueTime":"2026-01-01T12:00:00.123Z","scaleSetAssignTime":"2026-01-01T12:01:00Z","jobDisplayName":"fixture job details"}]"#
+                response = ["messageId": 1, "body": body,
                             "statistics": ["totalAssignedJobs": assigned ? 1 : 0]]
             case ("POST", "acquirejobs"):
                 if let folder { try Data().write(to: folder.appending(path: "acquired")) }

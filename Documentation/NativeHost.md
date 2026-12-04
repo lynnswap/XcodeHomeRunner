@@ -449,6 +449,48 @@ the support directory for startup errors. Per-service output is in
 `logs/runners/<runner-name>.log`. GitHub diagnostics live in the runner
 installation’s `_diag` folder.
 
+### Trace a GitHub job that waited to start
+
+The execution Mac records GitHub scale-set activity in
+`logs/github-job-timeline.jsonl`. Each line is a JSON object with a UTC
+timestamp. The host keeps up to 16 MiB in the current file and a second
+16 MiB file, `github-job-timeline.previous.jsonl`, in the same directory.
+Read the previous file first when the wait crosses a rotation.
+
+1. Start with GitHub's job creation and start times, the requested labels, and
+   the workflow run ID. Find the run's `offerReceived`, `assignmentReceived`,
+   or `jobStarted` entries by `workflowRunID` when GitHub includes it. Use
+   `repositoryID`, `listener.scaleSetID`, and `runnerRequestID` to follow the
+   request across sessions. For an assignment reported only as a count, follow
+   `listener.sessionID` to the JIT `runnerID` on `runnerLaunched`. The GitHub
+   job's runner ID can help match it after pickup. Several jobs can share a
+   workflow run ID, and the scale-set request ID is a separate identifier from
+   the job ID in the Actions REST API.
+2. Before the first offer or assignment, compare the requested labels with
+   `listener.labels` and look for `pollSent` records with positive `capacity`.
+   Match `pollResponded` by `pollID` for a successful HTTP response. A cancelled,
+   failed, or outstanding poll leaves delivery uncertain. For zero capacity,
+   `capacityReason` distinguishes a label refresh from a scale set the pool did
+   not select. For the latter, check nearby `poolSample` entries for the same
+   workload. They report slots in use, waiting operations, and the slots eligible
+   for GitHub. If eligible slots are already offered to other sets, the listener
+   can wait for its turn. Positive capacity marked `holdingSlot` belongs to a
+   job already in admission.
+3. Compare `admissionQueued` and `slotAcquired` for local admission wait. For an
+   offer the host also records the acquire request and whether GitHub granted
+   it. `runnerLaunched` marks the start of the local runner supervisor.
+   `workerObserved` or `jobStarted`, when present, records when the host first
+   observed the worker or received GitHub's start message.
+
+The pool is sampled, so short changes can fall between samples. Its counts
+include direct builds and other operations using the same pool, which the
+timeline may be unable to identify individually. Before an offer, matching
+labels and a successful poll establish what the host exchanged with GitHub,
+while GitHub's scheduling decisions remain unobserved. Missing records can
+also reflect downtime, a log write failure, or rotation. The updated execution
+host starts recording when it starts and reports write failures in its
+standard error log.
+
 ## Existing GitHub Apps and runners
 
 When migrating from XcodeRunnerHost or a per-host GitHub App, install the

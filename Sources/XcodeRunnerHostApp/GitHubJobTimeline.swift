@@ -1,0 +1,175 @@
+import Darwin
+import Dispatch
+import Foundation
+import XcodeRunnerKit
+
+/// A local timeline of what the host could observe before a GitHub job started.
+final class GitHubJobTimeline: Sendable {
+    enum Event: String, Encodable, Sendable {
+        case poolSample
+        case listenerConnecting, listenerUnavailable, sessionOpened, sessionStopped
+        case pollSent, pollResponded, pollInterrupted
+        case offerReceived, assignmentReceived, jobStarted, jobCompleted
+        case admissionQueued, slotAcquired, githubAcquireStarted, githubAcquireFinished
+        case runnerLaunched, workerObserved, admissionEnded
+    }
+
+    enum Capacity: String, Encodable, Sendable {
+        case selected, holdingSlot, notSelected, refreshingLabels
+
+        var slots: Int {
+            switch self {
+            case .selected, .holdingSlot: 1
+            case .notSelected, .refreshingLabels: 0
+            }
+        }
+    }
+
+    struct PoolSample: Encodable, Equatable, Sendable {
+        enum State: String, Encodable, Sendable {
+            case paused, unreadable, unconfigured, disabled, full, queuedWork, available
+        }
+
+        let state: State
+        let maximumSlots: Int?
+        let activeSlots: Int?
+        let waitingJobs: Int?
+        let freeSlots: Int?
+        let eligibleSlots: Int
+        let listeningScaleSets: Int
+        let selectedScaleSets: Int
+    }
+
+    struct Listener: Encodable, Sendable {
+        let scaleSetID: Int
+        let sessionID: UUID
+        let labels: [String]
+    }
+
+    enum AdmissionSource: String, Encodable, Sendable {
+        case offer, assignment, assignmentCount, availableJobsLookup
+    }
+
+    enum Outcome: String, Encodable, Sendable { case finished, failed, cancelled, labelsChanged }
+
+    struct Entry: Encodable, Sendable {
+        let event: Event
+        let workload: String
+        var timestamp = Date()
+        var repositoryID: Int?
+        var connectionID: UUID?
+        var listener: Listener?
+        var pool: PoolSample?
+        var pollID: UUID?
+        var capacity: Int?
+        var capacityReason: Capacity?
+        var httpStatus: Int?
+        var messageID: Int?
+        var availableJobs: Int?
+        var assignedJobs: Int?
+        var runnerRequestID: Int64?
+        var runnerID: Int?
+        var workflowRunID: Int64?
+        var jobID: UUID?
+        var requestedLabels: [String]?
+        var queueTime: Date?
+        var scaleSetAssignTime: Date?
+        var source: AdmissionSource?
+        var acquired: Bool?
+        var outcome: Outcome?
+    }
+
+    struct Context: Sendable {
+        let timeline: GitHubJobTimeline
+        let repositoryID: Int
+        let workload: RunnerWorkload
+        let connectionID = UUID()
+        var listener: Listener?
+
+        func record(_ event: Event, _ update: (inout Entry) -> Void = { _ in }) {
+            var entry = Entry(event: event, workload: workload.rawValue, repositoryID: repositoryID,
+                              connectionID: connectionID, listener: listener)
+            update(&entry)
+            timeline.record(entry)
+        }
+    }
+
+    private let queue = DispatchQueue(label: "GitHub job timeline", qos: .utility)
+    private let writer: Writer
+
+    init(logsDirectory: URL, maximumBytes: UInt64 = 16 * 1024 * 1024) {
+        writer = Writer(directory: logsDirectory, maximumBytes: maximumBytes)
+    }
+
+    func record(_ entry: Entry) {
+        queue.async { self.writer.append(entry) }
+    }
+
+    /// Drain after the last listener and pool monitor stop.
+    func flush() async {
+        await withCheckedContinuation { continuation in
+            queue.async { continuation.resume() }
+        }
+    }
+
+    /// Its file handle, encoder, and rotation state are used only on the timeline queue.
+    private final class Writer: @unchecked Sendable {
+        private let current: URL
+        private let previous: URL
+        private let maximumBytes: UInt64
+        private let encoder = JSONEncoder()
+        private var file: FileHandle?
+        private var bytes: UInt64 = 0
+        private var reportedError = false
+
+        init(directory: URL, maximumBytes: UInt64) {
+            current = directory.appending(path: "github-job-timeline.jsonl")
+            previous = directory.appending(path: "github-job-timeline.previous.jsonl")
+            self.maximumBytes = maximumBytes
+            encoder.dateEncodingStrategy = .custom { date, encoder in
+                var value = encoder.singleValueContainer()
+                try value.encode(date.ISO8601Format(.init(includingFractionalSeconds: true)))
+            }
+        }
+
+        func append(_ entry: Entry) {
+            do {
+                var line = try encoder.encode(entry)
+                line.append(0x0a)
+                let size = UInt64(line.count)
+                guard size <= maximumBytes else { throw CocoaError(.fileWriteOutOfSpace) }
+                var destination = try file ?? openFile()
+                if bytes > maximumBytes - size {
+                    guard rename(current.path(percentEncoded: false), previous.path(percentEncoded: false)) == 0 else {
+                        throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                    }
+                    destination = try openFile()
+                }
+                do { try destination.write(contentsOf: line) }
+                catch {
+                    try? destination.truncate(atOffset: bytes)
+                    throw error
+                }
+                bytes += size
+                reportedError = false
+            } catch {
+                file = nil
+                if !reportedError {
+                    let timestamp = entry.timestamp.ISO8601Format(.init(includingFractionalSeconds: true))
+                    let message = "\(timestamp) Could not write the GitHub job timeline. Some events may be missing.\n"
+                    try? FileHandle.standardError.write(contentsOf: Data(message.utf8))
+                    reportedError = true
+                }
+            }
+        }
+
+        private func openFile() throws -> FileHandle {
+            let descriptor = open(current.path(percentEncoded: false), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0o600)
+            guard descriptor >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+            let opened = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+            bytes = try opened.seekToEnd()
+            file = opened
+            return opened
+        }
+    }
+}

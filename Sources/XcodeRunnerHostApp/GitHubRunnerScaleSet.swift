@@ -33,9 +33,40 @@ package struct GitHubRunnerScaleSet: Sendable {
     }
 
     struct Offer: Decodable, Sendable {
+        struct Details: Decodable, Sendable {
+            let workflowRunId: Int64?
+            let jobId: UUID?
+            let requestLabels: [String]?
+            let queueTime: String?
+            let scaleSetAssignTime: String?
+
+            init(from decoder: any Decoder) throws {
+                let values = try decoder.container(keyedBy: CodingKeys.self)
+                workflowRunId = try? values.decode(Int64.self, forKey: .workflowRunId)
+                jobId = try? values.decode(UUID.self, forKey: .jobId)
+                requestLabels = try? values.decode([String].self, forKey: .requestLabels)
+                queueTime = try? values.decode(String.self, forKey: .queueTime)
+                scaleSetAssignTime = try? values.decode(String.self, forKey: .scaleSetAssignTime)
+            }
+
+            private enum CodingKeys: String, CodingKey { case workflowRunId, jobId, requestLabels, queueTime, scaleSetAssignTime }
+        }
+
         let messageType: String
         let runnerRequestId: Int64?
         let runnerId: Int?
+        let details: Details?
+
+        init(from decoder: any Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            messageType = try values.decode(String.self, forKey: .messageType)
+            runnerRequestId = try values.decodeIfPresent(Int64.self, forKey: .runnerRequestId)
+            runnerId = try values.decodeIfPresent(Int.self, forKey: .runnerId)
+            // Additional diagnostic fields must not change how the listener handles a job.
+            details = try? Details(from: decoder)
+        }
+
+        private enum CodingKeys: String, CodingKey { case messageType, runnerRequestId, runnerId }
     }
 
     struct Message: Decodable, Sendable {
@@ -78,6 +109,7 @@ package struct GitHubRunnerScaleSet: Sendable {
         struct Reference: Decodable { let id: Int }
     }
     private let id: Int
+    private let labels: [String]
     private let needsLabelRefresh: Bool
     private let hasStaleXcodeLabels: Bool
     private let sessionFile: URL
@@ -137,6 +169,7 @@ package struct GitHubRunnerScaleSet: Sendable {
         var needsLabelRefresh = false
         var hasStaleXcodeLabels = false
         var existing = try await find(name, at: sets, authorization: auth, transport: transport)
+        var updatedLabels: [Label]?
         if let found = existing, found.routingLabels != desiredLabels {
             let url = versioned(sets.appending(path: String(found.id)))
             let removesXcodeLabels = found.routingLabels.subtracting(desiredLabels).contains(where: RunnerEnvironment.requiresSelectedXcode)
@@ -147,6 +180,7 @@ package struct GitHubRunnerScaleSet: Sendable {
             } else {
                 let updated: ScaleSet = try await json(url, method: "PATCH", authorization: auth,
                     body: JSONEncoder().encode(definition), transport: transport)
+                updatedLabels = updated.labels
                 needsReplacement = updated.routingLabels != desiredLabels
             }
             if needsReplacement {
@@ -169,13 +203,13 @@ package struct GitHubRunnerScaleSet: Sendable {
                 }
             }
         }
-        let id: Int
-        if let existing { id = existing.id }
+        let scaleSet: ScaleSet
+        if let existing { scaleSet = existing }
         else {
-            let created: ScaleSet = try await json(versioned(sets), method: "POST", authorization: auth,
+            scaleSet = try await json(versioned(sets), method: "POST", authorization: auth,
                 body: JSONEncoder().encode(definition), transport: transport)
-            id = created.id
         }
+        let id = scaleSet.id
         let endpoint = sets.appending(path: String(id))
         let sessions = endpoint.appending(path: "sessions")
         let body = try JSONEncoder().encode(["ownerName": owner])
@@ -211,7 +245,8 @@ package struct GitHubRunnerScaleSet: Sendable {
                     method: "PATCH", authorization: "Bearer " + credentials.token, transport: transport)
             }
         }
-        return Self(id: id, needsLabelRefresh: needsLabelRefresh, hasStaleXcodeLabels: hasStaleXcodeLabels,
+        let observedLabels = existing == nil ? scaleSet.labels : updatedLabels ?? scaleSet.labels
+        return Self(id: id, labels: observedLabels.map(\.name).sorted(), needsLabelRefresh: needsLabelRefresh, hasStaleXcodeLabels: hasStaleXcodeLabels,
                     sessionFile: sessionFile, session: session, endpoint: endpoint,
                     runnersURL: runners,
                     admin: admin, queue: queue, transport: transport)
@@ -242,13 +277,22 @@ package struct GitHubRunnerScaleSet: Sendable {
     /// Poll throughout the job, including while the Mac is full. GitHub can withdraw an offer before a runner starts.
     @MainActor func listen(
         pool: HostExecutionPool,
+        trace context: GitHubJobTimeline.Context,
         hasCapacity: @escaping @MainActor @Sendable () -> Bool,
         workerIsRunning: @escaping @MainActor @Sendable () throws -> Bool,
         whileAuthorized: @escaping @MainActor @Sendable (GitHubRunnerAccess) async throws -> Void,
         begin: @escaping @MainActor @Sendable () throws -> Void, finish: @escaping @MainActor @Sendable () -> Void,
-        run: @escaping @MainActor @Sendable (Int32, @MainActor @Sendable (Int) -> Void) async throws -> Void
+        run: @escaping @MainActor @Sendable (Int32, @MainActor @Sendable (Int) -> Void, @MainActor @Sendable () -> Void) async throws -> Void
     ) async throws {
-        let jobs = Jobs(pool: pool, set: self, workerIsRunning: workerIsRunning, authorize: { try await whileAuthorized(.acceptJob) }, begin: begin, finish: finish, run: run)
+        var trace = context
+        trace.listener = .init(scaleSetID: id, sessionID: session.sessionId, labels: labels)
+        trace.record(.sessionOpened) {
+            $0.assignedJobs = session.statistics?.totalAssignedJobs
+            $0.availableJobs = session.statistics?.totalAvailableJobs
+        }
+        defer { trace.record(.sessionStopped) }
+        let jobs = Jobs(pool: pool, set: self, trace: trace, workerIsRunning: workerIsRunning,
+                        authorize: { try await whileAuthorized(.acceptJob) }, begin: begin, finish: finish, run: run)
         try await withTaskCancellationHandler {
             do {
                 if !hasStaleXcodeLabels { try await jobs.receive([], statistics: session.statistics, recovering: true) }
@@ -257,8 +301,12 @@ package struct GitHubRunnerScaleSet: Sendable {
                 while !jobs.ended {
                     try Task.checkCancellation()
                     do {
-                        let capacity = { @MainActor @Sendable in jobs.holdsSlot || (!needsLabelRefresh && hasCapacity()) ? 1 : 0 }
-                        guard let message = try await next(after: last, capacity: capacity, ended: { jobs.ended }) else {
+                        let capacity = { @MainActor @Sendable () -> GitHubJobTimeline.Capacity in
+                            if jobs.holdsSlot { return .holdingSlot }
+                            if needsLabelRefresh { return .refreshingLabels }
+                            return hasCapacity() ? .selected : .notSelected
+                        }
+                        guard let message = try await next(after: last, capacity: capacity, trace: trace, ended: { jobs.ended }) else {
                             if !jobs.ended {
                                 if jobs.holdsSlot {
                                     if !jobs.started, try workerIsRunning() { jobs.workerStarted() }
@@ -273,6 +321,7 @@ package struct GitHubRunnerScaleSet: Sendable {
                         }
                         let body = message.body ?? ""
                         let events = body.isEmpty ? [] : try JSONDecoder().decode([Offer].self, from: Data(body.utf8))
+                        for event in events { Self.record(event, messageID: message.messageId, trace: trace) }
                         if jobs.holdsSlot, !jobs.started, try workerIsRunning() { jobs.workerStarted() }
                         if let assigned = message.statistics?.totalAssignedJobs { jobs.observeDemand(assigned) }
                         // A recovered assignment may be described only by an aggregate count. Launching any
@@ -311,11 +360,12 @@ package struct GitHubRunnerScaleSet: Sendable {
     @MainActor @Observable fileprivate final class Jobs {
         let pool: HostExecutionPool
         let set: GitHubRunnerScaleSet
+        let trace: GitHubJobTimeline.Context
         let workerIsRunning: @MainActor @Sendable () throws -> Bool
         let authorize: @MainActor @Sendable () async throws -> Void
         let begin: @MainActor @Sendable () throws -> Void
         let finish: @MainActor @Sendable () -> Void
-        let run: @MainActor @Sendable (Int32, @MainActor @Sendable (Int) -> Void) async throws -> Void
+        let run: @MainActor @Sendable (Int32, @MainActor @Sendable (Int) -> Void, @MainActor @Sendable () -> Void) async throws -> Void
         var current: Task<Void, Never>?
         var failure: (any Error)?
         var holdsSlot = false
@@ -360,10 +410,10 @@ package struct GitHubRunnerScaleSet: Sendable {
                             continue
                         }
                         if demand?.totalAssignedJobs == 0 {
-                            if try workerIsRunning() { started = true }
+                            if try workerIsRunning() { workerStarted() }
                             else { current?.cancel(); return }
                         } else if (try? workerIsRunning()) == true {
-                            started = true
+                            workerStarted()
                         }
                         deadline = .now.advanced(by: .seconds(60))
                     } catch {
@@ -372,7 +422,7 @@ package struct GitHubRunnerScaleSet: Sendable {
                             deadline = .now.advanced(by: .seconds(60))
                             continue
                         }
-                        if (try? workerIsRunning()) == true { started = true; return }
+                        if (try? workerIsRunning()) == true { workerStarted(); return }
                         if ContinuousClock.now >= deadline { current?.cancel(); return }
                         needsPickupRead = true
                         do { try await Task.sleep(for: .seconds(2)) } catch { return }
@@ -382,13 +432,19 @@ package struct GitHubRunnerScaleSet: Sendable {
             }
         }
 
-        func workerStarted() { started = true }
+        func workerStarted() {
+            started = true
+            trace.record(.workerObserved) { identify(&$0) }
+        }
 
-        init(pool: HostExecutionPool, set: GitHubRunnerScaleSet, workerIsRunning: @escaping @MainActor @Sendable () throws -> Bool,
+        init(pool: HostExecutionPool, set: GitHubRunnerScaleSet, trace: GitHubJobTimeline.Context,
+             workerIsRunning: @escaping @MainActor @Sendable () throws -> Bool,
              authorize: @escaping @MainActor @Sendable () async throws -> Void,
-             begin: @escaping @MainActor @Sendable () throws -> Void, finish: @escaping @MainActor @Sendable () -> Void, run: @escaping @MainActor @Sendable (Int32, @MainActor @Sendable (Int) -> Void) async throws -> Void) {
+             begin: @escaping @MainActor @Sendable () throws -> Void, finish: @escaping @MainActor @Sendable () -> Void,
+             run: @escaping @MainActor @Sendable (Int32, @MainActor @Sendable (Int) -> Void, @MainActor @Sendable () -> Void) async throws -> Void) {
             self.pool = pool
             self.set = set
+            self.trace = trace
             self.workerIsRunning = workerIsRunning
             self.authorize = authorize
             self.begin = begin
@@ -416,15 +472,15 @@ package struct GitHubRunnerScaleSet: Sendable {
                 return
             }
             if statistics.map({ $0.totalAssignedJobs > 0 }) ?? (assigned != nil) {
-                start(assigned?.runnerRequestId, assigned: true)
+                start(assigned?.runnerRequestId, source: assigned == nil ? .assignmentCount : .assignment)
             } else if let offer = events.first(where: {
                 $0.messageType == "JobAvailable" && $0.runnerRequestId.map { !completed.contains($0) } == true
             })?.runnerRequestId {
-                start(offer, assigned: false)
+                start(offer, source: .offer)
             } else if (statistics?.totalAvailableJobs ?? 0) > 0 || (recovering && statistics == nil) {
                 // Acknowledging an availability notification does not acquire its job. GitHub keeps the
                 // outstanding offers here, including offers this host saw before a pause or restart.
-                if let offer = try await set.availableJob() { start(offer, assigned: false) }
+                if let offer = try await set.availableJob() { start(offer, source: .availableJobsLookup) }
             }
         }
 
@@ -433,14 +489,26 @@ package struct GitHubRunnerScaleSet: Sendable {
             await current?.value
         }
 
-        private func start(_ id: Int64?, assigned: Bool) {
+        private func start(_ id: Int64?, source: GitHubJobTimeline.AdmissionSource) {
+            let assigned = source == .assignment || source == .assignmentCount
             request = id
             wasAssigned = assigned
+            trace.record(.admissionQueued) {
+                identify(&$0)
+                $0.source = source
+            }
             current = Task {
+                let outcome: GitHubJobTimeline.Outcome
                 do {
                     try await pool.withSlotDescriptor { slot in try await self.accept(id, assigned: assigned, slot: slot) }
+                    outcome = Task.isCancelled ? .cancelled : .finished
                 } catch {
                     if !Task.isCancelled { failure = error }
+                    outcome = Task.isCancelled || error is CancellationError ? .cancelled : .failed
+                }
+                trace.record(.admissionEnded) {
+                    identify(&$0)
+                    $0.outcome = outcome
                 }
                 ended = true
                 pickupRead?.cancel()
@@ -449,30 +517,45 @@ package struct GitHubRunnerScaleSet: Sendable {
         }
 
         private func accept(_ id: Int64?, assigned: Bool, slot: Int32) async throws {
+            trace.record(.slotAcquired) { identify(&$0) }
             try await authorize()
             try Task.checkCancellation()
             try begin()
             holdsSlot = true
             defer { holdsSlot = false; finish() }
             if !assigned, let id {
-                guard try await set.acquire(id) else { return }
+                trace.record(.githubAcquireStarted) { identify(&$0) }
+                let acquired = try await set.acquire(id)
+                trace.record(.githubAcquireFinished) {
+                    identify(&$0)
+                    $0.acquired = acquired
+                }
+                guard acquired else { return }
                 wasAssigned = true
             }
             startPickupReadIfNeeded()
-            try await run(slot) { self.runnerID = $0 }
+            try await run(slot, { self.runnerID = $0 }, {
+                self.trace.record(.runnerLaunched) { self.identify(&$0) }
+            })
             if !started, !Task.isCancelled, let demand = try await set.currentStatistics(), demand.totalAssignedJobs > 0 {
                 throw HostSettingsError("The GitHub runner exited while a job was still awaiting pickup. See the runner log.")
             }
         }
+
+        private func identify(_ entry: inout GitHubJobTimeline.Entry) {
+            entry.runnerRequestID = request
+            entry.runnerID = runnerID
+        }
     }
 
-    @MainActor private func next(after last: Int?, capacity: @escaping @MainActor @Sendable () -> Int,
+    @MainActor private func next(after last: Int?, capacity: @escaping @MainActor @Sendable () -> GitHubJobTimeline.Capacity,
+                                 trace: GitHubJobTimeline.Context,
                                  ended: @escaping @MainActor @Sendable () -> Bool) async throws -> Message? {
         let advertised = capacity()
         return try await withThrowingTaskGroup(of: Message?.self) { group in
-            group.addTask { try await poll(after: last, capacity: advertised) }
+            group.addTask { try await poll(after: last, capacity: advertised, trace: trace) }
             group.addTask {
-                await Self.waitForPollChange { capacity() != advertised || ended() }
+                await Self.waitForPollChange { capacity().slots != advertised.slots || ended() }
                 return nil
             }
             defer { group.cancelAll() }
@@ -485,20 +568,73 @@ package struct GitHubRunnerScaleSet: Sendable {
         for await value in Observations(changed) where value { return }
     }
 
-    private func poll(after last: Int?, capacity: Int) async throws -> Message? {
-        try await queue.perform { session in try await poll(session, after: last, capacity: capacity) }
+    private func poll(after last: Int?, capacity: GitHubJobTimeline.Capacity, trace: GitHubJobTimeline.Context) async throws -> Message? {
+        try await queue.perform { session in try await poll(session, after: last, capacity: capacity, trace: trace) }
     }
 
-    private func poll(_ session: Session, after last: Int?, capacity: Int) async throws -> Message? {
+    private func poll(_ session: Session, after last: Int?, capacity: GitHubJobTimeline.Capacity,
+                      trace: GitHubJobTimeline.Context) async throws -> Message? {
         var url = session.messageQueueUrl
         if let last { url = url.appending(queryItems: [.init(name: "lastMessageId", value: String(last))]) }
         var request = URLRequest(url: url, timeoutInterval: 120)
-        request.setValue(String(capacity), forHTTPHeaderField: "X-ScaleSetMaxCapacity")
+        request.setValue(String(capacity.slots), forHTTPHeaderField: "X-ScaleSetMaxCapacity")
         request.setValue("Bearer " + session.messageQueueAccessToken, forHTTPHeaderField: "Authorization")
         request.setValue("application/json; api-version=6.0-preview", forHTTPHeaderField: "Accept")
-        let (data, response) = try await Self.send(request, transport: transport)
-        if response.statusCode == 202 { return nil }
-        return try JSONDecoder().decode(Message.self, from: data)
+        let pollID = UUID()
+        trace.record(.pollSent) {
+            $0.pollID = pollID
+            $0.capacity = capacity.slots
+            $0.capacityReason = capacity
+        }
+        var status: Int?
+        do {
+            let (data, response) = try await Self.send(request, transport: transport)
+            status = response.statusCode
+            let message = response.statusCode == 202 ? nil : try JSONDecoder().decode(Message.self, from: data)
+            trace.record(.pollResponded) {
+                $0.pollID = pollID
+                $0.httpStatus = status
+                $0.messageID = message?.messageId
+                $0.assignedJobs = message?.statistics?.totalAssignedJobs
+                $0.availableJobs = message?.statistics?.totalAvailableJobs
+            }
+            return message
+        } catch {
+            if case GitHubError.response(let code, _) = error { status = code }
+            trace.record(.pollInterrupted) {
+                $0.pollID = pollID
+                $0.httpStatus = status
+                $0.outcome = Task.isCancelled ? .cancelled : .failed
+            }
+            throw error
+        }
+    }
+
+    private static func record(_ offer: Offer, messageID: Int, trace: GitHubJobTimeline.Context) {
+        let event: GitHubJobTimeline.Event
+        switch offer.messageType {
+        case "JobAvailable": event = .offerReceived
+        case "JobAssigned": event = .assignmentReceived
+        case "JobStarted": event = .jobStarted
+        case "JobCompleted": event = .jobCompleted
+        default: return
+        }
+        trace.record(event) {
+            $0.messageID = messageID
+            $0.runnerRequestID = offer.runnerRequestId
+            $0.runnerID = offer.runnerId
+            $0.workflowRunID = offer.details?.workflowRunId
+            $0.jobID = offer.details?.jobId
+            $0.requestedLabels = offer.details?.requestLabels
+            $0.queueTime = serverTime(offer.details?.queueTime)
+            $0.scaleSetAssignTime = serverTime(offer.details?.scaleSetAssignTime)
+        }
+    }
+
+    private static func serverTime(_ value: String?) -> Date? {
+        guard let value, !value.hasPrefix("0001-01-01") else { return nil }
+        return (try? Date(value, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true)))
+            ?? (try? Date(value, strategy: .iso8601))
     }
 
     private func currentStatistics() async throws -> Statistics? {

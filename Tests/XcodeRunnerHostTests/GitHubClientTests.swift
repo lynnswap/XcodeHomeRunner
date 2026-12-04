@@ -71,22 +71,63 @@ struct GitHubClientTests {
         if hasActiveRunner { replies.append(.init(path: "/queue", body: "", status: 202)) }
         let transport = GitHubTestTransport(replies)
         let grant = GitHubRunnerScaleSet.Grant(repository: "example/project", registrationToken: "test")
-        let session = URL.temporaryDirectory.appending(path: UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: session) }
+        let directory = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let session = directory.appending(path: "session.json")
         let set = try await GitHubRunnerScaleSet.connect(grant: grant, name: "runner", labels: ["new"], owner: "runner",
             sessionFile: session, renewGrant: { grant }, transport: { try await transport.send($0) })
         if hasActiveRunner {
-            try await set.listen(pool: HostExecutionPool(directory: session.deletingLastPathComponent()),
+            let timeline = GitHubJobTimeline(logsDirectory: directory)
+            try await set.listen(pool: HostExecutionPool(directory: directory),
+                trace: .init(timeline: timeline, repositoryID: 1, workload: .simulator),
                 hasCapacity: { true }, workerIsRunning: { false },
                 whileAuthorized: { #expect($0 == .checkConnection) },
                 begin: { Issue.record("Unexpected reservation during label migration") }, finish: {},
-                run: { _, _ in Issue.record("Unexpected job during label migration") })
+                run: { _, _, _ in Issue.record("Unexpected job during label migration") })
             #expect(await transport.requests.last?.value(forHTTPHeaderField: "X-ScaleSetMaxCapacity") == "0")
+            await timeline.flush()
+            let entries = try timelineEntries(at: directory.appending(path: "github-job-timeline.jsonl"))
+            let poll = try #require(entries.first { $0["event"] as? String == "pollSent" })
+            let listener = try #require(poll["listener"] as? [String: Any])
+            #expect(listener["labels"] as? [String] == [oldLabel])
+            #expect(poll["capacity"] as? Int == 0)
+            #expect(poll["capacityReason"] as? String == "refreshingLabels")
         }
         let requests = await transport.requests
         #expect(requests.contains { $0.httpMethod == "DELETE" && $0.url?.path == sets + "/1" } == !hasActiveRunner)
         #expect(requests.contains { $0.httpMethod == "DELETE" && $0.url?.path == runners + "/9" } == hasOrphan)
         #expect(requests.contains { $0.httpMethod == "PATCH" } == !lostXcode)
+    }
+
+    @Test func jobTimelineRotatesAndAppendsAcrossHostRestarts() async throws {
+        let directory = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        let files = FileManager.default
+        try files.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? files.removeItem(at: directory) }
+        let current = directory.appending(path: "github-job-timeline.jsonl")
+        let previous = directory.appending(path: "github-job-timeline.previous.jsonl")
+        // Use the actual encoded record size to force rotation after each complete record.
+        let timeline = GitHubJobTimeline(logsDirectory: directory)
+        let entry = GitHubJobTimeline.Entry(event: .admissionQueued, workload: RunnerWorkload.checks.rawValue, runnerRequestID: 1)
+        timeline.record(entry)
+        await timeline.flush()
+        let size = UInt64(try Data(contentsOf: current).count)
+        let restarted = GitHubJobTimeline(logsDirectory: directory, maximumBytes: size)
+        for request in [Int64(2), 3] {
+            var next = entry
+            next.runnerRequestID = request
+            restarted.record(next)
+        }
+        await restarted.flush()
+        #expect(try timelineEntries(at: previous).map { $0["runnerRequestID"] as? Int } == [2])
+        #expect(try timelineEntries(at: current).map { $0["runnerRequestID"] as? Int } == [3])
+    }
+
+    private func timelineEntries(at url: URL) throws -> [[String: Any]] {
+        try Data(contentsOf: url).split(separator: 0x0a).map {
+            try #require(JSONSerialization.jsonObject(with: Data($0)) as? [String: Any])
+        }
     }
 
     @Test func repositoryLookupUsesTheRegistrationNameAndReturnsTheStableIdentifier() async throws {
