@@ -218,7 +218,8 @@ struct XcodeRunnerKitTests {
         mkdir "$bundle"
         echo "$action cache=$cache"
         if [ "$cache" = NO ] && [ "$OUTCOME" = externalConfiguration ]; then
-            grep -Fx "#include? \"$BUILD_CONFIGURATION\"" "$XCODE_XCCONFIG_FILE" >/dev/null
+            original=$(sed -n 's/^#include? "\(.*\)"$/\1/p' "$XCODE_XCCONFIG_FILE")
+            [ "$original" -ef "$BUILD_CONFIGURATION" ]
             grep -Fx 'SWIFT_ENABLE_COMPILE_CACHE=NO' "$XCODE_XCCONFIG_FILE" >/dev/null
         fi
         if [ "$cache" = NO ] && { [ "$OUTCOME" = recovered ] || [ "$OUTCOME" = externalConfiguration ]; }; then
@@ -233,19 +234,22 @@ struct XcodeRunnerKitTests {
         if [ "$OUTCOME" != otherCompilerFailure ]; then
             echo 'error: unexpected service error: The Xcode build system has crashed. Build again to continue.'
         fi
-        if [ "$cache" = NO ] && [ "$OUTCOME" = retryFailed ]; then exit 70; fi
+        if [ "$swift_cache" = NO ] && [ "$OUTCOME" = retryFailed ]; then exit 70; fi
         exit 65
         """#, at: root)
         var request = XcodeBuildRequest(source: .package(root), scheme: "Probe", outputDirectory: root.appending(path: "output"))
-        if outcome != .retryFailed {
+        if outcome != .externalConfiguration {
             request.compilationCache = CompilationCache(directory: root.appending(path: "CAS"))
         }
         request.environment["OUTCOME"] = outcome.rawValue
         if outcome == .cacheDisabledByArgument {
-            request.arguments = ["COMPILATION_CACHE_ENABLE_CACHING=NO"]
+            request.arguments = ["SWIFT_ENABLE_COMPILE_CACHE=NO"]
         }
         if outcome == .cacheDisabledBySetting {
-            request.arguments = ["COMPILATION_CACHE_ENABLE_CACHING=YES"]
+            request.arguments = ["SWIFT_ENABLE_COMPILE_CACHE=YES"]
+            request.buildSettings["SWIFT_ENABLE_COMPILE_CACHE"] = "NO"
+        }
+        if outcome == .retryFailed {
             request.buildSettings["COMPILATION_CACHE_ENABLE_CACHING"] = "NO"
         }
         if outcome == .recovered {
@@ -256,7 +260,7 @@ struct XcodeRunnerKitTests {
             let configuration = root.appending(path: "Local settings.xcconfig")
             try "SWIFT_ENABLE_COMPILE_CACHE = YES\n".write(to: configuration, atomically: true, encoding: .utf8)
             request.environment["XCODE_XCCONFIG_FILE"] = configuration.lastPathComponent
-            request.environment["BUILD_CONFIGURATION"] = try configuration.compilerCanonicalURL().path(percentEncoded: false)
+            request.environment["BUILD_CONFIGURATION"] = configuration.path(percentEncoded: false)
         }
         let action: XcodeBuildAction = switch outcome {
         case .testWithoutBuilding: .testWithoutBuilding
@@ -286,8 +290,8 @@ struct XcodeRunnerKitTests {
         #expect(log == (try String(contentsOf: streamed, encoding: .utf8)))
         let attempts = log.split(separator: "\n").filter { $0.hasPrefix("\(action.rawValue) cache=") }
         let firstCache: String = switch outcome {
-        case .cacheDisabledByArgument, .cacheDisabledBySetting: "NO"
-        case .retryFailed: "project"
+        case .retryFailed: "NO"
+        case .externalConfiguration: "project"
         default: "YES"
         }
         let expectedAttempts = ["\(action.rawValue) cache=\(firstCache)"]
@@ -298,9 +302,8 @@ struct XcodeRunnerKitTests {
         if outcome.retries {
             let firstCrash = try #require(log.range(of: "The Xcode build system has crashed."))
             let reason = try #require(log.range(of: "Retrying with compilation caching disabled"))
-            let secondAttempt = try #require(log.range(of: "\(action.rawValue) cache=NO"))
+            _ = try #require(log.range(of: "\(action.rawValue) cache=NO", range: reason.upperBound..<log.endIndex))
             #expect(firstCrash.upperBound < reason.lowerBound)
-            #expect(reason.upperBound < secondAttempt.lowerBound)
             #expect(log.contains("Uncached xcodebuild exited with status \(expectedExit)."))
         }
     }
