@@ -274,6 +274,8 @@ extension HostSettingsDisplay {
 
 /// What a Mac sends the Macs paired with it about its status and settings.
 struct HostSettingsReport: Codable, Equatable, Sendable {
+    /// Missing on older hosts and builds without embedded provenance.
+    let buildProvenance: BuildProvenance?
     /// Missing on hosts from before working-tree capacity reporting.
     let runnerSlots: RunnerSlots?
     let resourceSample: RunnerMetricSample?
@@ -314,6 +316,7 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
     let canRestart: Bool
 
     @MainActor init(_ settings: HostSettingsModel) {
+        buildProvenance = BuildProvenance.current
         runnerSlots = settings.runnerSlots
         resourceSample = settings.resourceHistory.samples.last
         additionalPoolStatus = settings.additionalPoolStatus

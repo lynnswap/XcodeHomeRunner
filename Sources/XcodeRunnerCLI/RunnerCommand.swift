@@ -1,5 +1,6 @@
 import ArgumentParser
 import Foundation
+import XcodeRunnerHostSupport
 import XcodeRunnerSkill
 
 /// The CLI's entry point. Each `xcode-runner` executable calls `main()` from its `main.swift`.
@@ -11,8 +12,16 @@ struct RunnerCommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "xcode-runner",
         abstract: "Run native Xcode builds and tests with preserved logs and result bundles.",
+        version: version,
         subcommands: [InstallSkill.self, Build.self, BuildForTesting.self, Test.self, TestWithoutBuilding.self, Workflow.self, Pool.self, Host.self, SettingsMCP.self]
     )
+
+    private static var version: String {
+        guard let build = BuildProvenance.current else { return "xcode-runner (build provenance unknown)" }
+        let commit = build.sourceCommit ?? "unknown"
+        let dirty = build.hasUncommittedChanges == true ? " (uncommitted changes)" : ""
+        return "xcode-runner \(commit)\(dirty), built \(build.builtAt)"
+    }
 }
 
 struct Workflow: AsyncParsableCommand {

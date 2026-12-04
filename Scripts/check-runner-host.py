@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Check the actual host process against service fixtures and a launchd job."""
+from datetime import datetime
 import json
 import fcntl
 import os
@@ -22,6 +23,21 @@ executable = str(app/'Contents/MacOS/XcodeHomeRunner')
 cli = Path(sys.argv[2]).resolve()
 scripts = Path(__file__).resolve().parent
 assert subprocess.check_output([cli, 'init', '--print']) == (scripts.parent / 'skills/xcode-runner/SKILL.md').read_bytes()
+
+# Both executables carry the same build data, including when the CLI is run by itself.
+def read_provenance(binary):
+    return json.loads(subprocess.check_output(['xcrun', 'segedit', binary, '-extract', '__TEXT', '__xhr_build', '-']))
+
+
+provenance = read_provenance(executable)
+assert read_provenance(cli) == provenance
+if (scripts.parent / '.git').exists():
+    commit = subprocess.check_output(['git', '-C', scripts.parent, 'rev-parse', 'HEAD'], text=True).strip()
+    assert provenance['sourceCommit'] == commit
+datetime.strptime(provenance['builtAt'], '%Y-%m-%dT%H:%M:%SZ')
+commit = provenance.get('sourceCommit', 'unknown')
+dirty = ' (uncommitted changes)' if provenance.get('hasUncommittedChanges') else ''
+assert subprocess.check_output([cli, '--version'], text=True).strip() == f"xcode-runner {commit}{dirty}, built {provenance['builtAt']}"
 
 
 # Steps wait for the state they need. This limit only reports a process that hangs.

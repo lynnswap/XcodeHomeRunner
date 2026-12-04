@@ -41,6 +41,32 @@ and links `~/Library/Application Support/XcodeRunnerKit/bin/xcode-runner` to
 the embedded CLI. The host stays awake while the runner account is logged in.
 Complete Xcode’s license acceptance and first-launch setup on each runner.
 
+## Verify a rollout
+
+On the dashboard, use the CLI from the updated app. Compare its build with the
+managing host and each runner. Get the runner IDs from `host runners`.
+
+```sh
+runner=/Applications/XcodeHomeRunner.app/Contents/Helpers/xcode-runner
+"$runner" --version
+"$runner" host status | jq .buildProvenance
+"$runner" host status --mac RUNNER_ID | jq .buildProvenance
+```
+
+`build-runner-host.sh` records the same source commit and UTC build start time in
+the signed app and the CLI. `sourceCommit` is the full Git SHA and `builtAt` is an
+ISO 8601 timestamp. If `hasUncommittedChanges` is true, the build started with
+changes in the checkout, so the SHA alone does not identify its source. When
+building from a source archive, the script records the time and leaves the Git
+fields absent.
+
+`--version` identifies the local CLI. `host status` identifies the running app on
+the selected Mac. A `null` value for `buildProvenance` means the build is unknown.
+This includes older apps and apps built directly in Xcode. For a managed runner,
+check that `status` is online and that `readAt` is current before using the result
+to confirm an update. Update the dashboard and managing host to versions with
+this feature so the dashboard can show each runner's provenance.
+
 ## Show a host on another Mac
 
 Copy the signed app to the dashboard Mac’s Applications folder and open it.

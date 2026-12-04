@@ -504,12 +504,46 @@ struct HostControl: AsyncParsableCommand {
 
     struct Status: AsyncParsableCommand {
         static let configuration = CommandConfiguration(
-            abstract: "Print the host's state, jobs, runners, and settings as JSON."
+            abstract: "Print the host's build provenance, state, jobs, runners, and settings as JSON."
         )
 
         @OptionGroup var mac: MacOption
 
-        func run() async throws { try await HostControl.perform(.read, host: mac.destination(), mac: mac.mac) }
+        @MainActor func run() async throws {
+            let host = try mac.destination()
+            if let name = mac.mac {
+                let report = try await HostControl.managed(name, on: host) { .read(refreshing: $0) }
+                try HostControl.write(Output(report))
+            } else {
+                guard case .settings(let report) = try await HostControl.reply(to: .settings(.read), on: host) else {
+                    throw HostControl.unexpectedAnswer
+                }
+                try HostControl.write(Output(report))
+            }
+        }
+
+        struct Output<Report: Encodable>: Encodable {
+            private let report: Report
+            private let buildProvenance: BuildProvenance?
+
+            init(_ report: HostSettingsReport) where Report == HostSettingsReport {
+                self.report = report
+                buildProvenance = report.buildProvenance
+            }
+
+            init(_ report: ManagedMacsReport.Mac) where Report == ManagedMacsReport.Mac {
+                self.report = report
+                buildProvenance = report.status == .online ? report.settings?.buildProvenance : nil
+            }
+
+            private enum CodingKeys: String, CodingKey { case buildProvenance }
+
+            func encode(to encoder: any Encoder) throws {
+                try report.encode(to: encoder)
+                var container = encoder.container(keyedBy: CodingKeys.self)
+                try container.encode(buildProvenance, forKey: .buildProvenance)
+            }
+        }
     }
 
     struct Runners: AsyncParsableCommand {
