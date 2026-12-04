@@ -331,21 +331,34 @@ private final class RemoteOperationTerminalOutput: Sendable {
     private let queue = DispatchQueue(label: "xcode-runner.progress")
     private let writes = DispatchGroup()
     private let available = DispatchSemaphore(value: 8)
+    private let stopped = Atomic(false)
     // This process serves one CLI invocation. With a handler, a closed progress pipe returns a
     // write error. Executing a subprocess resets the caught signal to its default disposition.
     private let previousPipeHandler = signal(SIGPIPE) { _ in }
 
-    func writeStderr(_ message: String, isError: Bool = false) {
-        guard isError || available.wait(timeout: .now()) == .success else { return }
+    func writeProgress(_ message: String) {
+        guard available.wait(timeout: .now()) == .success else { return }
         queue.async(group: writes) {
-            defer { if !isError { self.available.signal() } }
+            defer { self.available.signal() }
+            guard !self.stopped.load(ordering: .relaxed) else { return }
             try? FileHandle.standardError.write(contentsOf: Data("\(message)\n".utf8))
         }
     }
 
+    func writeError(_ message: String) {
+        // The diagnostic is the result of a failed text command. Give it the pipe directly
+        // and discard progress that has yet to be written.
+        stopped.store(true, ordering: .relaxed)
+        try? write(Data("Error: \(message)\n".utf8), to: .standardError)
+    }
+
     func writeStdout(_ data: Data) throws {
+        try write(data, to: .standardOutput)
+    }
+
+    private func write(_ data: Data, to handle: FileHandle) throws {
         do {
-            try FileHandle.standardOutput.write(contentsOf: data)
+            try handle.write(contentsOf: data)
         } catch {
             // Use the original SIGPIPE disposition when the result reader closes its pipe.
             if let underlying = (error as NSError).userInfo[NSUnderlyingErrorKey] as? NSError,
@@ -547,7 +560,7 @@ enum RemoteOperationClient {
             let checkout = try await Checkout.containing(.currentDirectory())
             return try await run(
                 command, in: checkout, host: host, outputDirectory: outputDirectory, endpoint: find,
-                progress: { terminal.writeStderr($0) }, output: terminal.writeStdout
+                progress: terminal.writeProgress, output: terminal.writeStdout
             )
         } catch {
             // The shell's status for a command that an interrupt ended.
@@ -558,7 +571,7 @@ enum RemoteOperationClient {
                     try? terminal.writeStdout(data + Data([10]))
                 }
             } else {
-                terminal.writeStderr("Error: \(error.localizedDescription)", isError: true)
+                terminal.writeError(error.localizedDescription)
             }
             return EXIT_FAILURE
         }
