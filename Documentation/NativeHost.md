@@ -67,6 +67,9 @@ check that `status` is online and that `readAt` is current before using the resu
 to confirm an update. Update the dashboard and managing host to versions with
 this feature so the dashboard can show each runner's provenance.
 
+See [Host status JSON](#host-status-json) for the fields scripts can read from
+either command.
+
 ## Show a host on another Mac
 
 Copy the signed app to the dashboard Mac’s Applications folder and open it.
@@ -391,6 +394,49 @@ sign-in and repository commands, `host pairing --help` for dashboard pairing,
 and `host macs --help` to manage other runner Macs. For CLI pairing, exchange
 the six-digit codes between the two trusted Macs and confirm the code shown
 by the other Mac on each side.
+
+### Host status JSON
+
+`host status` and `host status --mac RUNNER_ID` return the selected Mac's
+report as one JSON object. Use the same top-level paths for either target,
+including `.hostState`, `.isPaused`, `.runners`, `.runnerSlots`, storage and
+Xcode settings, `.packageRouting`, and `.buildProvenance`.
+
+`--mac` also returns `.id`, `.name`, and `.status` for the pairing. An online
+Mac has `"status": {"online": {}}`. When the host has read a report, `.readAt`
+is its last read time in ISO 8601. The host can return its last report when the
+Mac is offline. Check `.status` and `.readAt` before treating those fields as
+current. If the host has no report, the command returns the pairing fields
+and `"buildProvenance": null`. Report fields such as `.hostState` and `.runners`
+are absent, as is `.readAt`. A missing `.runners` means the count is unknown.
+An empty array means the Mac reported no runner services. An unknown Mac ID
+or failure to reach the managing host still exits with an error.
+
+`.packageRouting.applied.repositories` is the list of repositories in the
+Mac's applied package route. `.packageRouting.failed.message` contains the
+routing error when applying it failed. Older peers may omit `.packageRouting`
+if they do not report it.
+
+For scripts that read an older `--mac` result, drop the `.settings` prefix
+from report fields. For either target, replace
+`.packageRouting.applied._0` with `.packageRouting.applied.repositories` and
+`.packageRouting.failed._0` with `.packageRouting.failed.message`. A script
+that runs against both CLI versions can normalize the report and read the
+new routing fields with the old keys as fallbacks.
+
+```sh
+xcode-runner host status --mac RUNNER_ID | jq '
+  (.settings // .) |
+  {runners,
+   repositories: (.packageRouting.applied.repositories // .packageRouting.applied._0),
+   routingError: (.packageRouting.failed.message // .packageRouting.failed._0)}'
+```
+
+The app that runs the CLI determines the JSON layout. With compatible
+versions, an updated dashboard prints this layout for older hosts and
+runners, and an older dashboard keeps printing its older layout when it
+talks to updated peers. This change needs no settings migration or specific
+order for updating the host and runner.
 
 ## Settings from CLI and MCP
 

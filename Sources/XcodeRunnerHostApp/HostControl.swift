@@ -6,8 +6,8 @@ import XcodeRunnerKit
 /// The commands of `xcode-runner host` that read and change a host as its window does.
 ///
 /// `xcode-runner` starts the app with them after `--control --`: they send a host the requests that a dashboard
-/// sends it, whose types are the app's, and the host answers them as it answers a dashboard. Each command prints the
-/// host's answer as JSON, and fails with the host's reason when the host refuses.
+/// sends it, whose types are the app's, and the host answers them as it answers a dashboard. The commands print JSON
+/// and fail with the host's reason when the host refuses.
 struct HostControl: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "xcode-runner host",
@@ -504,44 +504,113 @@ struct HostControl: AsyncParsableCommand {
 
     struct Status: AsyncParsableCommand {
         static let configuration = CommandConfiguration(
-            abstract: "Print the host's build provenance, state, jobs, runners, and settings as JSON."
+            abstract: "Print the selected Mac's build provenance, state, jobs, runners, and settings as JSON."
         )
 
         @OptionGroup var mac: MacOption
 
         @MainActor func run() async throws {
-            let host = try mac.destination()
-            if let name = mac.mac {
-                let report = try await HostControl.managed(name, on: host) { .read(refreshing: $0) }
-                try HostControl.write(Output(report))
-            } else {
-                guard case .settings(let report) = try await HostControl.reply(to: .settings(.read), on: host) else {
-                    throw HostControl.unexpectedAnswer
-                }
-                try HostControl.write(Output(report))
-            }
+            try await HostControl.write(Self.output(host: mac.destination(), mac: mac.mac))
         }
 
-        struct Output<Report: Encodable>: Encodable {
-            private let report: Report
-            private let buildProvenance: BuildProvenance?
+        @MainActor static func output(
+            host: PairedMac?, mac: String?,
+            over bridge: (HostSettingsBridgeRequest) async throws -> HostSettingsBridgeResponse = HostSettingsBridge.request
+        ) async throws -> Output {
+            if let mac {
+                return Output(try await HostControl.managed(mac, on: host, over: bridge) { .read(refreshing: $0) })
+            }
+            guard case .settings(let report) = try await HostControl.reply(to: .settings(.read), on: host, over: bridge) else {
+                throw HostControl.unexpectedAnswer
+            }
+            return Output(report)
+        }
 
-            init(_ report: HostSettingsReport) where Report == HostSettingsReport {
+        /// The CLI's JSON contract, independent of the reports exchanged by paired Macs.
+        struct Output: Encodable {
+            private let report: HostSettingsReport?
+            private let mac: ManagedMacsReport.Mac?
+
+            init(_ report: HostSettingsReport) {
                 self.report = report
-                buildProvenance = report.buildProvenance
+                mac = nil
             }
 
-            init(_ report: ManagedMacsReport.Mac) where Report == ManagedMacsReport.Mac {
-                self.report = report
-                buildProvenance = report.status == .online ? report.settings?.buildProvenance : nil
+            init(_ mac: ManagedMacsReport.Mac) {
+                report = mac.settings
+                self.mac = mac
             }
 
-            private enum CodingKeys: String, CodingKey { case buildProvenance }
+            private enum Routing: Encodable {
+                case applied(repositories: [String])
+                case failed(message: String)
+
+                init(_ routing: PackageRouting) {
+                    switch routing {
+                    case .applied(let repositories): self = .applied(repositories: repositories)
+                    case .failed(let message): self = .failed(message: message)
+                    }
+                }
+            }
+
+            private enum CodingKeys: String, CodingKey {
+                case id, name, status, readAt, buildProvenance
+                case runnerSlots, resourceSample, supportsActivityHistory, additionalPoolStatus, hostState, isPaused
+                case runnerLabels, environmentLabels, runners, runnerScanError, poolStatus, hasLoadedPoolStatus
+                case poolError, simulatorPoolError, configurationCleanupError
+                case savedStorageDirectory, activeStorageDirectory, externalVolumes, storageError
+                case savedDeveloperDirectory, installedXcodes, savedXcodeIsMissing, xcodeError
+                case savedBuildService, buildServiceIsMissing, buildServiceError
+                case packageRouting, jobOptions, jobOptionsReadError, canApplyPoolConfiguration, canEditStorage, canRestart
+            }
 
             func encode(to encoder: any Encoder) throws {
-                try report.encode(to: encoder)
                 var container = encoder.container(keyedBy: CodingKeys.self)
-                try container.encode(buildProvenance, forKey: .buildProvenance)
+                if let mac {
+                    try container.encode(mac.id, forKey: .id)
+                    try container.encode(mac.name, forKey: .name)
+                    try container.encode(mac.status, forKey: .status)
+                    try container.encodeIfPresent(mac.readAt, forKey: .readAt)
+                }
+                // Cached settings from an offline Mac cannot verify which build is running now.
+                let provenance = mac == nil || mac?.status == .online ? report?.buildProvenance : nil
+                try container.encode(provenance, forKey: .buildProvenance)
+                guard let report else { return }
+
+                try container.encodeIfPresent(report.runnerSlots, forKey: .runnerSlots)
+                try container.encodeIfPresent(report.resourceSample, forKey: .resourceSample)
+                try container.encodeIfPresent(report.supportsActivityHistory, forKey: .supportsActivityHistory)
+                try container.encodeIfPresent(report.additionalPoolStatus, forKey: .additionalPoolStatus)
+                try container.encode(report.hostState, forKey: .hostState)
+                try container.encode(report.isPaused, forKey: .isPaused)
+                try container.encode(report.runnerLabels, forKey: .runnerLabels)
+                try container.encodeIfPresent(report.environmentLabels, forKey: .environmentLabels)
+                try container.encode(report.runners, forKey: .runners)
+                try container.encodeIfPresent(report.runnerScanError, forKey: .runnerScanError)
+                try container.encodeIfPresent(report.poolStatus, forKey: .poolStatus)
+                try container.encode(report.hasLoadedPoolStatus, forKey: .hasLoadedPoolStatus)
+                try container.encodeIfPresent(report.poolError, forKey: .poolError)
+                try container.encodeIfPresent(report.simulatorPoolError, forKey: .simulatorPoolError)
+                try container.encodeIfPresent(report.configurationCleanupError, forKey: .configurationCleanupError)
+                try container.encodeIfPresent(report.savedStorageDirectory, forKey: .savedStorageDirectory)
+                try container.encodeIfPresent(report.activeStorageDirectory, forKey: .activeStorageDirectory)
+                try container.encodeIfPresent(report.externalVolumes, forKey: .externalVolumes)
+                try container.encodeIfPresent(report.storageError, forKey: .storageError)
+                try container.encodeIfPresent(report.savedDeveloperDirectory, forKey: .savedDeveloperDirectory)
+                try container.encode(report.installedXcodes, forKey: .installedXcodes)
+                try container.encode(report.savedXcodeIsMissing, forKey: .savedXcodeIsMissing)
+                try container.encodeIfPresent(report.xcodeError, forKey: .xcodeError)
+                try container.encodeIfPresent(report.savedBuildService, forKey: .savedBuildService)
+                if report.reportsBuildService {
+                    try container.encode(report.savedBuildServiceIsMissing, forKey: .buildServiceIsMissing)
+                }
+                try container.encodeIfPresent(report.buildServiceError, forKey: .buildServiceError)
+                try container.encodeIfPresent(report.packageRouting.map(Routing.init), forKey: .packageRouting)
+                try container.encodeIfPresent(report.jobOptions, forKey: .jobOptions)
+                try container.encodeIfPresent(report.jobOptionsReadError, forKey: .jobOptionsReadError)
+                try container.encode(report.canApplyPoolConfiguration, forKey: .canApplyPoolConfiguration)
+                try container.encode(report.canEditStorage, forKey: .canEditStorage)
+                try container.encode(report.canRestart, forKey: .canRestart)
             }
         }
     }
