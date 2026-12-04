@@ -3,6 +3,7 @@ import Foundation
 import XcodeRunnerHostSupport
 import Network
 import Observation
+import Synchronization
 
 /// A Mac that this Mac paired with: one that this host manages, or a host that this dashboard shows.
 struct PairedMac: Codable, Equatable, Identifiable, Sendable {
@@ -1162,9 +1163,17 @@ final class PairedMacs: MacList {
             settings.endChange()
         }
         let request = HostLinkRequest.packageAccess(.edit(edits))
+        let connected = Mutex(false)
         let reply: HostLinkReply
-        do { reply = try await send(request, to: mac, at: endpoint, timeout: request.replyTimeout) }
-        catch { throw UnconfirmedPackageAccessSave(reason: error.localizedDescription) }
+        do {
+            reply = try await send(request, to: mac, at: endpoint, timeout: request.replyTimeout) {
+                connected.withLock { $0 = true }
+            }
+        } catch {
+            // A failed handshake cannot have sent edits. After TLS is ready, loss of the reply is ambiguous.
+            if connected.withLock({ $0 }) { throw UnconfirmedPackageAccessSave(reason: error.localizedDescription) }
+            throw error
+        }
         switch reply {
         case .savedPackageAccess(let saved):
             if var github = settings.github {
@@ -1224,11 +1233,13 @@ final class PairedMacs: MacList {
     /// Sends a request to a paired Mac. A Mac that advertises no version does not answer a message that carries one,
     /// so it is not asked.
     private func send(
-        _ request: HostLinkRequest, to mac: PairedMac, at endpoint: NWEndpoint, timeout: Duration = HostLink.requestTimeout
+        _ request: HostLinkRequest, to mac: PairedMac, at endpoint: NWEndpoint, timeout: Duration = HostLink.requestTimeout,
+        onReady: @escaping @Sendable () -> Void = {}
     ) async throws -> HostLinkReply {
         guard !unversioned.contains(mac.id) else { throw HostLinkError.incompatible(.older) }
         return try await HostLink.send(
-            request, to: endpoint, key: mac.pairing.symmetricKey, identity: mac.id.uuidString, version: version, timeout: timeout
+            request, to: endpoint, key: mac.pairing.symmetricKey, identity: mac.id.uuidString, version: version,
+            timeout: timeout, onReady: onReady
         )
     }
 

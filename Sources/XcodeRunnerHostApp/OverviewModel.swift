@@ -152,8 +152,10 @@ final class OverviewModel: PaneSaving {
 
     var packageAccessSaveError: String? { draft?.packageAccessError }
     var packageAccessDeliveryError: String? {
-        guard case .available = github?.packageAccess, let errors = github?.packageDeliveryErrors, !errors.isEmpty else { return nil }
-        return "Package access is saved on \(mac.object). Could not update package routes. \(errors.joined(separator: " "))"
+        guard let github, let errors = github.packageDeliveryErrors, !errors.isEmpty else { return nil }
+        let deliveryError = "Could not update package routes. \(errors.joined(separator: " "))"
+        if case .available = github.packageAccess { return "Package access is saved on \(mac.object). " + deliveryError }
+        return deliveryError
     }
     var hasPackageAccessEdits: Bool { draft?.packageAccessEdits.isEmpty == false }
     var isSavingPackageAccess: Bool { draft?.save.pending.contains(.packageAccess) == true }

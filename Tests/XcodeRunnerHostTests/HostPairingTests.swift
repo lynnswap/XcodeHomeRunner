@@ -282,7 +282,7 @@ struct HostPairingTests {
         await macs.shutDown()
     }
 
-    @Test func dashboardDoesNotReplayAPackageSaveThatLostItsReply() async throws {
+    @Test func dashboardKeepsUnsentEditsAndDoesNotReplayUnconfirmedPackageSaves() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let host = managedMac(named: "Host", at: root)
@@ -323,6 +323,17 @@ struct HostPairingTests {
         overview.save()
         try await waitUntil { !overview.isSaving }
         #expect(host.jobOptions?.environment == [option])
+        #expect(try host.github.packageRepositories().isEmpty)
+
+        // Discovery still shows the endpoint after it stops accepting connections.
+        await dashboard.checkStatus(of: shown.id, at: connection.endpoint)
+        connection.task.cancel()
+        _ = await connection.task.result
+        overview.editPackageAccess(.add(name))
+        overview.save()
+        try await waitUntil { !overview.isSaving }
+        #expect(overview.hasPackageAccessEdits)
+        #expect(overview.packageAccessSaveError != nil)
         #expect(try host.github.packageRepositories().isEmpty)
         await host.management.shutDown()
         await dashboard.shutDown()
@@ -639,6 +650,18 @@ struct HostPairingTests {
         await dashboard.checkStatus(of: shown.id, at: hostEndpoint)
         #expect(localSettings.notices.isEmpty)
         #expect(remote.notices.isEmpty)
+
+        let grantFile = host.installation.packageRepositories
+        try Data("invalid".utf8).write(to: grantFile, options: .atomic)
+        await localSettings.reloadPackageAccess()
+        await dashboard.checkStatus(of: shown.id, at: hostEndpoint)
+        #expect(localSettings.packageRepositories == nil)
+        #expect(remote.packageRepositories == nil)
+        #expect(localSettings.packageAccessDeliveryError?.contains("Managed:") == true)
+        #expect(remote.packageAccessDeliveryError?.contains("Managed:") == true)
+        try JSONEncoder().encode([name, other]).write(to: grantFile, options: .atomic)
+        await localSettings.reloadPackageAccess()
+
         try FileManager.default.removeItem(at: routes)
         await host.managedMacs.checkStatus(of: mac.id, at: runnerEndpoint)
         await dashboard.checkStatus(of: shown.id, at: hostEndpoint)
