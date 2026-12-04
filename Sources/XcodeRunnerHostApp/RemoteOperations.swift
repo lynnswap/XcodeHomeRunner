@@ -41,7 +41,7 @@ final class RemoteOperations {
     private enum Step: Sendable {
         /// The dashboard has every event, or it left.
         case acknowledged(Result<Void, any Error>)
-        case ran(Result<Bool, any Error>)
+        case ran(Result<Void, any Error>)
     }
 
     /// Receives a checkout, runs the operation in it, and sends its output, exit status, log, and result bundle. A
@@ -143,12 +143,11 @@ final class RemoteOperations {
             }
             group.addTask {
                 do {
-                    let completed = try await Self.execute(
+                    try await Self.execute(
                         operation, in: checkout, output: output, tool: executable, arguments: arguments, environment: environment,
-                        slot: operation.workflow == nil ? slot : nil, lease: descriptor, runner: runner,
-                        workflowCompletion: folders.record.appending(path: "workflow-complete"), reply: reply
+                        slot: operation.workflow == nil ? slot : nil, lease: descriptor, runner: runner, reply: reply
                     )
-                    return .ran(.success(completed))
+                    return .ran(.success(()))
                 } catch {
                     return .ran(.failure(error))
                 }
@@ -158,12 +157,11 @@ final class RemoteOperations {
                 group.cancelAll()
                 // The command ends before its files are removed.
                 _ = try await group.next()
-                for message in await operationStorage.finish(folders, workflowCompleted: false) { print(message) }
+                for message in await operationStorage.finish(folders, workflowMayHaveStarted: true) { print(message) }
                 try result.get()
                 throw HostLinkError.unexpectedReply
             case .ran(let result):
-                let workflowCompleted = (try? result.get()) == true
-                let leftovers = await operationStorage.finish(folders, workflowCompleted: workflowCompleted)
+                let leftovers = await operationStorage.finish(folders, workflowMayHaveStarted: true)
                 switch result {
                 case .success:
                     for message in leftovers { print(message) }
@@ -294,8 +292,8 @@ final class RemoteOperations {
     /// Runs the command in the checkout and sends its output, its exit status, and its log and result bundles.
     @concurrent private nonisolated static func execute(
         _ operation: RemoteOperation, in checkout: URL, output: URL, tool: URL, arguments: [String], environment: [String: String], slot: Int32?,
-        lease: Int32, runner: String?, workflowCompletion: URL, reply: @Sendable (HostLinkReply) async throws -> Void
-    ) async throws -> Bool {
+        lease: Int32, runner: String?, reply: @Sendable (HostLinkReply) async throws -> Void
+    ) async throws {
         var options = PlatformOptions()
         // Asked to end, the tool stops its build, returns its Simulator, and frees its place in the job limit.
         options.teardownSequence = [.gracefulShutDown(allowedDurationToNextStep: .seconds(30))]
@@ -347,9 +345,7 @@ final class RemoteOperations {
                 results.append("./" + job + "/" + name)
             }
         }
-        // A workflow engine that exits abnormally can leave native step groups running.
-        let workflowCompleted = operation.workflow == nil || FileManager.default.fileExists(atPath: workflowCompletion.path)
-        guard !results.isEmpty else { return workflowCompleted }
+        guard !results.isEmpty else { return }
         let archive = try await Subprocess.run(
             .path("/usr/bin/tar"), arguments: .init(["-cf", "-", "--no-mac-metadata", "--no-xattrs", "-C", output.path(percentEncoded: false)] + results),
             platformOptions: options, input: .none, output: .sequence, error: .discarded
@@ -361,7 +357,6 @@ final class RemoteOperations {
         guard archive.terminationStatus.isSuccess else {
             throw RemoteOperationFailure("\(HostPane.macName) could not send the log and result bundle.")
         }
-        return workflowCompleted
     }
 
 }
@@ -481,10 +476,14 @@ private actor RemoteOperationStorage {
         throw Self.posixError()
     }
 
-    func finish(_ allocation: Allocation, workflowCompleted: Bool = true) async -> [String] {
+    private func workflowCompleted(in record: URL) -> Bool {
+        files.fileExists(atPath: record.appending(path: "workflow-complete").path)
+    }
+
+    func finish(_ allocation: Allocation, workflowMayHaveStarted: Bool = false) async -> [String] {
         do {
             let folders = [allocation.checkout, allocation.output]
-            if !workflowCompleted, allocation.workflowBoot != nil {
+            if workflowMayHaveStarted, allocation.workflowBoot != nil, !workflowCompleted(in: allocation.record) {
                 try allocation.lease.close()
                 return ["\(HostPane.macName) deferred workflow cleanup until the Mac restarts because native steps may still be running."]
             }
@@ -549,7 +548,8 @@ private actor RemoteOperationStorage {
                         try save(receipt, in: record)
                     }
                     if let boot = receipt.unfinishedWorkflowBoot,
-                       boot.isEmpty || Self.bootSession == nil || Self.bootSession == boot { continue }
+                       boot.isEmpty || Self.bootSession == nil || Self.bootSession == boot,
+                       !workflowCompleted(in: record) { continue }
                     guard let lease = try lock(record) else { continue }
                     defer { withExtendedLifetime(lease) {} }
                     for message in await clean(receipt.folders, record: record, migratedLocations: locations) { print(message) }

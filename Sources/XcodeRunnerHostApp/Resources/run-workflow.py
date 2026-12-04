@@ -118,7 +118,7 @@ def run(engine, checkout, output, file, event, repository, sha, ref, base, prese
             # act reports jobResult after its complete-job teardown, even for unsuccessful jobs.
             workflow_finished = (status >= 0 and not teardown_failed
                                  and (status == 0 or jobs)
-                                 and all(j['status'] in ('success', 'failure') for j in jobs.values()))
+                                 and all(j['status'] in ('success', 'failure', 'skipped') for j in jobs.values()))
             if plan and status and not failure:
                 print(f'The workflow planner exited with status {status}.', file=sys.stderr)
             if not plan and not status and not jobs:
