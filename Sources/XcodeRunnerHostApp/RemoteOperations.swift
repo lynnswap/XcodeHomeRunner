@@ -24,13 +24,13 @@ final class RemoteOperations {
     private let runnerName: String
     /// The storage that jobs use, once the host prepared it.
     var storage: HostInstallation.Storage?
-    /// The folders of the checkouts that operations use now.
-    private var foldersInUse: Set<URL> = []
+    private let operationStorage: RemoteOperationStorage
 
     init(installation: HostInstallation, tool: URL, runnerName: String) {
         self.installation = installation
         self.tool = tool
         self.runnerName = runnerName
+        self.operationStorage = RemoteOperationStorage(records: installation.hostRoot.appending(path: "RemoteOperationCleanup"))
     }
 
     /// The dashboard's connection ended while it sent the checkout.
@@ -63,36 +63,36 @@ final class RemoteOperations {
         // Dashboards choose what they call a repository, so each dashboard's repositories get folders of their own.
         let key = SHA256.hash(data: Data("\(dashboard.uuidString)/\(operation.repository)".utf8)).prefix(8)
             .map { String(format: "%02x", $0) }.joined()
-        let repository = storage.workDirectory.appending(path: "Remote/\(key)")
-        // A repository's folder stays only while a checkout uses it.
-        defer { rmdir(repository.path(percentEncoded: false)) }
-        // Operations on one repository that overlap each need a folder. The first of them gets the folder that
-        // earlier operations used, and with it their compiler cache entries.
-        var index = 0
-        var folder = repository.appending(path: "0")
-        while foldersInUse.contains(folder) {
-            index += 1
-            folder = repository.appending(path: String(index))
+        var hostEnvironment = installation.environment(for: storage, hostExecutable: Bundle.main.executableURL)
+        let workflowScript: URL?
+        let folders: RemoteOperationStorage.Allocation
+        // The dashboard sends the whole checkout once this Mac accepts, so what can refuse the operation comes first.
+        do {
+            try await Self.requireStorage(storage)
+            if operation.workflow != nil {
+                guard slot != nil, let script = Bundle.module.url(forResource: "run-workflow", withExtension: "py") else {
+                    throw RemoteOperationFailure("This host could not start the workflow.")
+                }
+                workflowScript = script
+                if let developer = try workflowXcode ?? installation.developerDirectory()?.path {
+                    hostEnvironment["DEVELOPER_DIR"] = developer
+                }
+            } else {
+                workflowScript = nil
+            }
+            folders = try await operationStorage.prepare(in: storage, repository: key, workflow: operation.workflow != nil)
+        } catch {
+            throw HostAvailability.unavailable(error.localizedDescription)
         }
-        foldersInUse.insert(folder)
-        // Another operation can take the folder once this one frees it, so this one frees it once.
-        var holdsFolder = true
-        defer {
-            if holdsFolder { foldersInUse.remove(folder) }
-        }
+        let folder = folders.checkout.url
         let checkout = folder.appending(path: operation.name)
-        let output = storage.buildDirectory.appending(path: "Remote/\(UUID().uuidString)")
+        let output = folders.output.url
         let executable: URL
         let arguments: [String]
-        var hostEnvironment = installation.environment(for: storage, hostExecutable: Bundle.main.executableURL)
-        if let workflow = operation.workflow {
-            guard slot != nil, let script = Bundle.module.url(forResource: "run-workflow", withExtension: "py") else {
-                throw HostAvailability.unavailable("This host could not start the workflow.")
-            }
+        if let workflow = operation.workflow, let script = workflowScript {
             executable = URL(filePath: "/usr/bin/python3")
             arguments = [script.path, workflowEngine.path, checkout.path, output.path, workflow.file,
                          workflow.event, workflow.repository, workflow.sha, workflow.ref, workflow.base, workflow.output.rawValue, runnerName] + labels
-            if let developer = try workflowXcode ?? installation.developerDirectory()?.path { hostEnvironment["DEVELOPER_DIR"] = developer }
         } else {
             executable = tool
             // Git working copies may borrow objects by absolute path. A storage move needs a new workspace.
@@ -108,26 +108,27 @@ final class RemoteOperations {
                          "--compilation-cache=\(cache.path(percentEncoded: false))"]
                 + (slot.map { ["--reserved-slot=\($0)"] } ?? []) + operation.arguments
         }
+        let descriptor = folders.lease.fileDescriptor
+        hostEnvironment["XCODE_RUNNER_REMOTE_OPERATION_LEASE"] = folders.record.appending(path: "lease").path
+        if workflowScript != nil { hostEnvironment["XCODE_RUNNER_REMOTE_OPERATION_FD"] = String(descriptor) }
         let environment = hostEnvironment
-        // The dashboard sends the whole checkout once this Mac accepts, so what can refuse the operation comes first.
-        do {
-            try await Self.requireStorage(storage)
-            // An operation that the host did not finish, as when it quit, left its checkout.
-            try await Self.remove(folder)
-        } catch {
-            throw HostAvailability.unavailable(error.localizedDescription)
-        }
         let runner = slot.map { _ in runnerName }
-        try await reply(.operation(.accepted(
-            checkoutDirectory: checkout.path(percentEncoded: false), outputDirectory: output.path(percentEncoded: false), runner: runner
-        )))
         do {
-            try await Self.receiveCheckout(into: checkout, archive: folder.appending(path: "files.tar"), next: next)
+            try await reply(.operation(.accepted(
+                checkoutDirectory: checkout.path(percentEncoded: false), outputDirectory: output.path(percentEncoded: false), runner: runner
+            )))
+        } catch {
+            for message in await operationStorage.finish(folders) { print(message) }
+            throw error
+        }
+        do {
+            try await Self.receiveCheckout(into: checkout, archive: folder.appending(path: "files.tar"), lease: descriptor, next: next)
+            try await operationStorage.recordWorkflowStart(folders)
         } catch let left as DashboardLeft {
-            for message in await Self.removeAll([folder]) { print(message) }
+            for message in await operationStorage.finish(folders) { print(message) }
             throw left.reason
         } catch {
-            let leftovers = await Self.removeAll([folder])
+            let leftovers = await operationStorage.finish(folders)
             try await reply(.refused(([error.localizedDescription] + leftovers).joined(separator: " ")))
             return
         }
@@ -145,7 +146,7 @@ final class RemoteOperations {
                 do {
                     try await Self.execute(
                         operation, in: checkout, output: output, tool: executable, arguments: arguments, environment: environment,
-                        slot: operation.workflow == nil ? slot : nil, runner: runner, reply: reply
+                        slot: operation.workflow == nil ? slot : nil, lease: descriptor, runner: runner, reply: reply
                     )
                     return .ran(.success(()))
                 } catch {
@@ -157,24 +158,29 @@ final class RemoteOperations {
                 group.cancelAll()
                 // The command ends before its files are removed.
                 _ = try await group.next()
-                for message in await Self.removeAll([folder, output]) { print(message) }
+                for message in await operationStorage.finish(folders, workflowMayHaveStarted: true) { print(message) }
                 try result.get()
                 throw HostLinkError.unexpectedReply
             case .ran(let result):
-                var failures = await Self.removeAll([folder, output])
-                if case .failure(let error) = result { failures.insert(error.localizedDescription, at: 0) }
-                // The dashboard's next operation can arrive before it acknowledges this one.
-                if failures.isEmpty {
-                    foldersInUse.remove(folder)
-                    holdsFolder = false
+                let leftovers = await operationStorage.finish(folders, workflowMayHaveStarted: true)
+                switch result {
+                case .success:
+                    for message in leftovers { print(message) }
+                    let warning = leftovers.isEmpty ? nil : leftovers.joined(separator: " ")
+                    try await reply(.operation(.finished(cleanupWarning: warning)))
+                case .failure(let error):
+                    try await reply(.refused(([error.localizedDescription] + leftovers).joined(separator: " ")))
                 }
-                // The dashboard has the exit status, so it learns what this Mac kept as well.
-                try await reply(failures.isEmpty ? .operation(.finished) : .refused(failures.joined(separator: " ")))
                 _ = try await group.next()
             case nil:
                 break
             }
         }
+    }
+
+    func recoverLeftovers() async {
+        guard let storage else { return }
+        await operationStorage.recover(in: storage)
     }
 
     @concurrent nonisolated static func requireStorage(_ storage: HostInstallation.Storage) async throws {
@@ -194,7 +200,7 @@ final class RemoteOperations {
     ///
     /// Throws `DashboardLeft` when the connection ends first, and otherwise why this Mac could not keep the files.
     @concurrent private nonisolated static func receiveCheckout(
-        into checkout: URL, archive: URL, next: @Sendable () async throws -> HostLinkRequest
+        into checkout: URL, archive: URL, lease: Int32, next: @Sendable () async throws -> HostLinkRequest
     ) async throws {
         var saving: Result<FileHandle, any Error>
         do {
@@ -225,10 +231,12 @@ final class RemoteOperations {
         } catch {
             throw RemoteOperationFailure("\(HostPane.macName) could not save the checkout: \(error.localizedDescription)")
         }
+        var options = PlatformOptions()
+        options.inheritRemoteOperation(lease)
         let unpacking = try await Subprocess.run(
             .path("/usr/bin/tar"),
             arguments: ["-xf", archive.path(percentEncoded: false), "-C", checkout.path(percentEncoded: false)],
-            output: .discarded, error: .string(limit: 4096)
+            platformOptions: options, output: .discarded, error: .string(limit: 4096)
         )
         guard unpacking.terminationStatus.isSuccess else {
             throw RemoteOperationFailure("\(HostPane.macName) could not unpack the checkout: \(unpacking.standardError)")
@@ -285,23 +293,17 @@ final class RemoteOperations {
     /// Runs the command in the checkout and sends its output, its exit status, and its log and result bundles.
     @concurrent private nonisolated static func execute(
         _ operation: RemoteOperation, in checkout: URL, output: URL, tool: URL, arguments: [String], environment: [String: String], slot: Int32?,
-        runner: String?, reply: @Sendable (HostLinkReply) async throws -> Void
+        lease: Int32, runner: String?, reply: @Sendable (HostLinkReply) async throws -> Void
     ) async throws {
         var options = PlatformOptions()
         // Asked to end, the tool stops its build, returns its Simulator, and frees its place in the job limit.
         options.teardownSequence = [.gracefulShutDown(allowedDurationToNextStep: .seconds(30))]
         // The host's folders come first, so that they are options even when the operation passes arguments to
         // xcodebuild after "--".
-        if let slot {
-            options.preSpawnProcessConfigurator = { _, actions in
-                let code = posix_spawn_file_actions_addinherit_np(&actions, slot)
-                guard code == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(code)) }
-            }
-        }
+        options.inheritRemoteOperation(lease, slot: slot)
         let directory = operation.directory.isEmpty ? checkout : checkout.appending(path: operation.directory)
         // The archive has no folders without files, and the dashboard's current directory can be one.
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
         let command: ExecutionResult<Void, SequenceOutput, CombinedErrorOutput>
         do {
             command = try await Subprocess.run(
@@ -347,7 +349,7 @@ final class RemoteOperations {
         guard !results.isEmpty else { return }
         let archive = try await Subprocess.run(
             .path("/usr/bin/tar"), arguments: .init(["-cf", "-", "--no-mac-metadata", "--no-xattrs", "-C", output.path(percentEncoded: false)] + results),
-            input: .none, output: .sequence, error: .discarded
+            platformOptions: options, input: .none, output: .sequence, error: .discarded
         ) { execution in
             for try await buffer in execution.standardOutput {
                 try await reply(.operation(.results(buffer.withUnsafeBytes { Data($0) })))
@@ -358,27 +360,407 @@ final class RemoteOperations {
         }
     }
 
-    /// Removes a folder that may not exist.
-    @concurrent private nonisolated static func remove(_ folder: URL) async throws {
-        do {
-            try FileManager.default.removeItem(at: folder)
-        } catch let error as CocoaError where error.code == .fileNoSuchFile {
-        } catch {
-            throw RemoteOperationFailure(
-                "\(HostPane.macName) could not remove \(folder.path(percentEncoded: false)): \(error.localizedDescription)"
-            )
+}
+
+private extension PlatformOptions {
+    mutating func inheritRemoteOperation(_ lease: Int32, slot: Int32? = nil) {
+        preSpawnProcessConfigurator = { _, actions in
+            for descriptor in [lease, slot].compactMap({ $0 }) {
+                let code = posix_spawn_file_actions_addinherit_np(&actions, descriptor)
+                guard code == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(code)) }
+            }
+        }
+    }
+}
+
+/// Records directory identities before checkout transfer. A kernel lease outlives this process if
+/// a command survives it, so both normal cleanup and startup recovery wait until the folders are free.
+private actor RemoteOperationStorage {
+    struct Allocation: Sendable {
+        let checkout: Folder
+        let output: Folder
+        let record: URL
+        let lease: FileHandle
+        let isWorkflow: Bool
+    }
+
+    struct Folder: Codable, Sendable {
+        let storage: URL
+        let components: [String]
+        let baseIdentity: Identity
+        let identity: Identity?
+        let stagingName: String?
+        let migrationToken: String?
+
+        var url: URL { storage.appending(path: components.joined(separator: "/")) }
+    }
+
+    private struct Receipt: Codable {
+        var folders: [Folder] = []
+        var unfinishedWorkflowBoot: String?
+        var migratedLocations: [URL]?
+    }
+
+    private static let operationAttribute = "com.xcodehomerunner.remote-operation"
+
+    struct Identity: Codable, Equatable, Sendable {
+        let inode: UInt64
+        let createdSeconds: Int
+        let createdNanoseconds: Int
+
+        init(_ info: stat) {
+            inode = info.st_ino
+            createdSeconds = info.st_birthtimespec.tv_sec
+            createdNanoseconds = info.st_birthtimespec.tv_nsec
         }
     }
 
-    /// Removes what an operation leaves.
-    ///
-    /// - Returns: What could not be removed, and why.
-    private nonisolated static func removeAll(_ folders: [URL]) async -> [String] {
+    private let records: URL
+    private let files = FileManager.default
+
+    init(records: URL) { self.records = records }
+
+    func prepare(in storage: HostInstallation.Storage, repository: String, workflow: Bool) async throws -> Allocation {
+        let record = records.appending(path: UUID().uuidString)
+        try files.createDirectory(at: record, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        var receipt = Receipt()
+        do {
+            guard let lease = try lock(record, exclusive: false) else { throw POSIXError(.EBUSY) }
+            defer { withExtendedLifetime(lease) {} }
+            do {
+                try save(receipt, in: record)
+                // Reuse a free checkout path so the compiler can still use older cache entries.
+                func recordFolder(_ folder: Folder) throws {
+                    if let index = receipt.folders.firstIndex(where: { $0.components == folder.components }) {
+                        receipt.folders[index] = folder
+                    } else {
+                        receipt.folders.append(folder)
+                    }
+                    try save(receipt, in: record)
+                }
+                var index = 0
+                let checkout: Folder
+                while true {
+                    do {
+                        checkout = try create(in: storage.directory, components: ["Work", "Remote", repository, String(index)],
+                                              beforePublishing: recordFolder)
+                        break
+                    } catch POSIXError.EEXIST {
+                        index += 1
+                    }
+                }
+                let output = try create(in: storage.directory, components: ["Build", "Remote", UUID().uuidString],
+                                        beforePublishing: recordFolder)
+                return Allocation(checkout: checkout, output: output, record: record, lease: lease,
+                                  isWorkflow: workflow)
+            } catch {
+                // Keep the lock while rolling back the directories this attempt made.
+                let failures = await clean(receipt.folders, record: record)
+                throw RemoteOperationFailure(([error.localizedDescription] + failures).joined(separator: " "))
+            }
+        } catch {
+            if receipt.folders.isEmpty { try? files.removeItem(at: record) }
+            throw error
+        }
+    }
+
+    private func save(_ receipt: Receipt, in record: URL) throws {
+        try JSONEncoder().encode(receipt).write(to: record.appending(path: "folders.json"), options: .atomic)
+    }
+
+    func recordWorkflowStart(_ allocation: Allocation) throws {
+        guard allocation.isWorkflow else { return }
+        let receipt = Receipt(folders: [allocation.checkout, allocation.output], unfinishedWorkflowBoot: Self.bootSession ?? "")
+        try save(receipt, in: allocation.record)
+    }
+
+    private func lock(_ record: URL, exclusive: Bool = true) throws -> FileHandle? {
+        let path = record.appending(path: "lease").path
+        let lock = exclusive ? O_EXLOCK : O_SHLOCK
+        let fd = open(path, O_RDWR | O_CREAT | lock | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        if fd >= 0 { return FileHandle(fileDescriptor: fd, closeOnDealloc: true) }
+        if errno == EWOULDBLOCK { return nil }
+        throw Self.posixError()
+    }
+
+    private func workflowCompleted(in record: URL) -> Bool {
+        files.fileExists(atPath: record.appending(path: "workflow-complete").path)
+    }
+
+    func finish(_ allocation: Allocation, workflowMayHaveStarted: Bool = false) async -> [String] {
+        do {
+            let folders = [allocation.checkout, allocation.output]
+            if workflowMayHaveStarted, allocation.isWorkflow, !workflowCompleted(in: allocation.record) {
+                try allocation.lease.close()
+                return ["\(HostPane.macName) deferred workflow cleanup until the Mac restarts because native steps may still be running."]
+            }
+            // An engine and host killed during a workflow can leave native step groups behind.
+            // Only a completed operation can release this boot's recovery hold.
+            try save(Receipt(folders: folders), in: allocation.record)
+            // A child that still has a copy of the lock can use the directories after the host has stopped waiting.
+            try allocation.lease.close()
+            var lease = try lock(allocation.record)
+            if lease == nil {
+                // An exiting child can briefly retain the lease after its termination status is available.
+                try? await Task.sleep(for: .milliseconds(100))
+                lease = try lock(allocation.record)
+            }
+            guard let lease else {
+                return ["\(HostPane.macName) deferred cleanup while the operation's files are still in use."]
+            }
+            defer { withExtendedLifetime(lease) {} }
+            return await clean(folders, record: allocation.record)
+        } catch {
+            try? allocation.lease.close()
+            return ["Could not finish remote operation cleanup: \(error.localizedDescription)"]
+        }
+    }
+
+    private func clean(_ folders: [Folder], record: URL, migratedLocations: [URL] = []) async -> [String] {
         var failures: [String] = []
         for folder in folders {
-            do { try await remove(folder) } catch { failures.append(error.localizedDescription) }
+            for storage in migratedLocations where folder.storage.path != storage.path && folder.migrationToken != nil {
+                do { try await Self.remove(folder, migratedTo: storage) }
+                catch {
+                    failures.append("\(HostPane.macName) could not remove the migrated copy of \(folder.url.path): \(error.localizedDescription)")
+                }
+            }
+            do {
+                try await Self.remove(folder)
+                if folder.components.first == "Work" { try pruneRepository(for: folder) }
+            } catch {
+                failures.append("\(HostPane.macName) could not remove \(folder.url.path): \(error.localizedDescription)")
+            }
+        }
+        if failures.isEmpty {
+            do { try files.removeItem(at: record) }
+            catch { failures.append("Could not clear the remote operation cleanup record: \(error.localizedDescription)") }
         }
         return failures
+    }
+
+    func recover(in storage: HostInstallation.Storage) async {
+        do {
+            let entries = try files.contentsOfDirectory(at: records, includingPropertiesForKeys: nil)
+            for record in entries where UUID(uuidString: record.lastPathComponent) != nil {
+                if Task.isCancelled { return }
+                do {
+                    let data = try Data(contentsOf: record.appending(path: "folders.json"))
+                    var receipt = try JSONDecoder().decode(Receipt.self, from: data)
+                    var locations = receipt.migratedLocations ?? []
+                    if receipt.folders.contains(where: { $0.migrationToken != nil && $0.storage.path != storage.directory.path }),
+                       !locations.contains(where: { $0.path == storage.directory.path }) {
+                        locations.append(storage.directory)
+                        receipt.migratedLocations = locations
+                        try save(receipt, in: record)
+                    }
+                    if let boot = receipt.unfinishedWorkflowBoot,
+                       boot.isEmpty || Self.bootSession == nil || Self.bootSession == boot,
+                       !workflowCompleted(in: record) { continue }
+                    guard let lease = try lock(record) else { continue }
+                    defer { withExtendedLifetime(lease) {} }
+                    for message in await clean(receipt.folders, record: record, migratedLocations: locations) { print(message) }
+                } catch CocoaError.fileReadNoSuchFile {
+                    // Allocation had not yet published a folder when the record was interrupted.
+                    guard let lease = try? lock(record) else { continue }
+                    defer { withExtendedLifetime(lease) {} }
+                    try? files.removeItem(at: record)
+                } catch {
+                    print("Could not retry remote operation cleanup for \(record.lastPathComponent): \(error.localizedDescription)")
+                }
+            }
+        } catch CocoaError.fileReadNoSuchFile {
+            // No operation has needed cleanup yet.
+        } catch {
+            print("Could not read the remote operation cleanup records: \(error.localizedDescription)")
+        }
+    }
+
+    private func create(in storage: URL, components: [String], beforePublishing: (Folder) throws -> Void) throws -> Folder {
+        guard let baseName = components.first, let name = components.last else { throw POSIXError(.EINVAL) }
+        let base = try Self.openBase(in: storage, named: baseName)
+        defer { close(base) }
+        let baseInfo = try Self.info(base)
+        let parent = try Self.openPath(components.dropFirst().dropLast(), in: base, creating: true)
+        defer { close(parent) }
+        var existing = stat()
+        if fstatat(parent, name, &existing, AT_SYMLINK_NOFOLLOW) == 0 { throw POSIXError(.EEXIST) }
+        guard errno == ENOENT else { throw Self.posixError() }
+
+        // Publish a checkout at its reusable name only after its exact identity is on disk.
+        let token = UUID().uuidString
+        let staging = ".preparing-\(token)"
+        let baseIdentity = Identity(baseInfo)
+        try beforePublishing(Folder(storage: storage, components: components, baseIdentity: baseIdentity, identity: nil,
+                                    stagingName: staging, migrationToken: nil))
+        guard mkdirat(parent, staging, 0o700) == 0 else { throw Self.posixError() }
+        do {
+            let staged = try Self.openDirectory(staging, in: parent)
+            defer { close(staged) }
+            let identity = Identity(try Self.info(staged))
+            let tagged = token.withCString {
+                fsetxattr(staged, Self.operationAttribute, $0, strlen($0), 0, 0) == 0
+            }
+            let folder = Folder(storage: storage, components: components, baseIdentity: baseIdentity, identity: identity,
+                                stagingName: staging, migrationToken: tagged ? token : nil)
+            try beforePublishing(folder)
+            guard renameatx_np(parent, staging, parent, name, UInt32(RENAME_EXCL)) == 0 else {
+                throw RemoteOperationFailure("Could not publish \(folder.url.path): \(Self.posixError().localizedDescription)")
+            }
+            return folder
+        } catch {
+            _ = unlinkat(parent, staging, AT_REMOVEDIR)
+            throw error
+        }
+    }
+
+    @concurrent private nonisolated static func remove(_ folder: Folder, migratedTo storage: URL? = nil) async throws {
+        let components = folder.components
+        let isCheckout = components.starts(with: ["Work", "Remote"]) && components.count == 4
+        let isOutput = components.starts(with: ["Build", "Remote"]) && components.count == 3
+        guard isCheckout || isOutput, let baseName = components.first, let name = components.last,
+              components.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." && !$0.contains("/") && !$0.contains("\0") }) else {
+            throw POSIXError(.EINVAL)
+        }
+        let base: Int32
+        do { base = try openBase(in: storage ?? folder.storage, named: baseName) }
+        catch POSIXError.ENOENT where storage != nil { return }
+        defer { close(base) }
+        let baseInfo = try info(base)
+        if storage == nil, Identity(baseInfo) != folder.baseIdentity { throw POSIXError(.ESTALE) }
+        let parent: Int32
+        do { parent = try openPath(components.dropFirst().dropLast(), in: base) }
+        catch POSIXError.ENOENT { return }
+        defer { close(parent) }
+        if let staging = folder.stagingName {
+            guard staging.hasPrefix(".preparing-"), UUID(uuidString: String(staging.dropFirst(".preparing-".count))) != nil else {
+                throw POSIXError(.EINVAL)
+            }
+        }
+        guard let expected = folder.identity else {
+            // A directory with only an allocation intent was never published or used. Remove it only if empty.
+            if storage == nil, let staging = folder.stagingName,
+               unlinkat(parent, staging, AT_REMOVEDIR) != 0, errno != ENOENT { throw posixError() }
+            return
+        }
+        let token = storage == nil ? nil : folder.migrationToken
+        let identity = storage == nil ? expected : nil
+        for name in [name, folder.stagingName].compactMap({ $0 }) {
+            try name.withCString { try remove($0, in: parent, device: baseInfo.st_dev, verifying: identity, token: token) }
+        }
+    }
+
+    private func pruneRepository(for folder: Folder) throws {
+        // The actor serializes this empty-directory removal with the next checkout's creation.
+        let base = try Self.openBase(in: folder.storage, named: "Work")
+        defer { close(base) }
+        guard Identity(try Self.info(base)) == folder.baseIdentity else { return }
+        let remote: Int32
+        do { remote = try Self.openPath(folder.components[1..<2], in: base) }
+        catch POSIXError.ENOENT { return }
+        defer { close(remote) }
+        _ = unlinkat(remote, folder.components[2], AT_REMOVEDIR)
+    }
+
+    private static func openBase(in storage: URL, named name: String) throws -> Int32 {
+        // Work and Build may be links supplied by the storage setup. Resolve these configured
+        // roots, then open every component below them without following any links.
+        let path = storage.appending(path: name).path
+        guard let resolved = realpath(path, nil) else { throw posixError() }
+        defer { free(resolved) }
+        let descriptor = open(resolved, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+        guard descriptor >= 0 else { throw posixError() }
+        return descriptor
+    }
+
+    private static var bootSession: String? {
+        var bytes = [UInt8](repeating: 0, count: 37)
+        var length = bytes.count
+        guard sysctlbyname("kern.bootsessionuuid", &bytes, &length, nil, 0) == 0, length == bytes.count else { return nil }
+        return String(decoding: bytes.dropLast(), as: UTF8.self)
+    }
+
+    private static func info(_ descriptor: Int32) throws -> stat {
+        var info = stat()
+        guard fstat(descriptor, &info) == 0 else { throw posixError() }
+        return info
+    }
+
+    private static func openDirectory(_ path: String, in parent: Int32) throws -> Int32 {
+        let descriptor = openat(parent, path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard descriptor >= 0 else { throw posixError() }
+        return descriptor
+    }
+
+    private static func openPath(_ components: ArraySlice<String>, in root: Int32, creating: Bool = false) throws -> Int32 {
+        var parent = fcntl(root, F_DUPFD_CLOEXEC, 0)
+        guard parent >= 0 else { throw posixError() }
+        do {
+            for component in components {
+                if creating, mkdirat(parent, component, 0o700) != 0, errno != EEXIST { throw posixError() }
+                let directory = try openDirectory(component, in: parent)
+                close(parent)
+                parent = directory
+            }
+            return parent
+        } catch {
+            close(parent)
+            throw error
+        }
+    }
+
+    /// Walk by directory descriptors so a link or separate mount cannot redirect recursive removal.
+    private static func remove(_ name: UnsafePointer<CChar>, in parent: Int32, device: dev_t,
+                               verifying expected: Identity? = nil, token: String? = nil) throws {
+        var item = stat()
+        guard fstatat(parent, name, &item, AT_SYMLINK_NOFOLLOW) == 0 else {
+            if errno == ENOENT { return }
+            throw posixError()
+        }
+        let identity = Identity(item)
+        if let expected, expected != identity || item.st_mode & S_IFMT != S_IFDIR { return }
+        if token != nil, item.st_mode & S_IFMT != S_IFDIR { return }
+        guard item.st_dev == device else { throw POSIXError(.EXDEV) }
+        let directory = item.st_mode & S_IFMT == S_IFDIR
+        if directory {
+            let child = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            guard child >= 0 else { throw posixError() }
+            guard let entries = fdopendir(child) else {
+                let error = posixError()
+                close(child)
+                throw error
+            }
+            defer { closedir(entries) }
+            let opened = try info(child)
+            guard opened.st_dev == device, Identity(opened) == identity else { throw POSIXError(.ESTALE) }
+            if let token {
+                var bytes = [UInt8](repeating: 0, count: token.utf8.count)
+                let length = fgetxattr(child, operationAttribute, &bytes, bytes.count, 0, 0)
+                guard length == bytes.count, bytes.elementsEqual(token.utf8) else { return }
+            }
+            while true {
+                errno = 0
+                guard let entry = readdir(entries) else {
+                    if errno != 0 { throw posixError() }
+                    break
+                }
+                try withUnsafeBytes(of: entry.pointee.d_name) { bytes in
+                    guard let name = bytes.bindMemory(to: CChar.self).baseAddress,
+                          strcmp(name, ".") != 0, strcmp(name, "..") != 0 else { return }
+                    try remove(name, in: child, device: device)
+                }
+            }
+            guard fstatat(parent, name, &item, AT_SYMLINK_NOFOLLOW) == 0 else {
+                if errno == ENOENT { return }
+                throw posixError()
+            }
+            guard Identity(item) == identity else { throw POSIXError(.ESTALE) }
+        }
+        if unlinkat(parent, name, directory ? AT_REMOVEDIR : 0) != 0, errno != ENOENT { throw posixError() }
+    }
+
+    private static func posixError() -> POSIXError {
+        POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
     }
 }
 

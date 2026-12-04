@@ -162,6 +162,16 @@ struct BuildOptions: ParsableArguments {
             developerDirectory: developerDirectory.map(Self.url) ?? (inheritsXcode ? nil : host?.developerDirectory)
         )
         runner.removesImplicitDerivedData = action == .test || action == .testWithoutBuilding
+        let operationLease: FileHandle?
+        if host != nil, let path = ProcessInfo.processInfo.environment["XCODE_RUNNER_REMOTE_OPERATION_LEASE"] {
+            let descriptor = open(path, O_RDONLY | O_SHLOCK | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW)
+            guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            operationLease = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+            runner.remoteOperationLease = descriptor
+        } else {
+            operationLease = nil
+        }
+        defer { withExtendedLifetime(operationLease) {} }
         if host != nil, let path = ProcessInfo.processInfo.environment["XCODE_RUNNER_PACKAGE_WORKSPACES"] {
             runner.packageWorkspacesDirectory = URL(filePath: path)
         }

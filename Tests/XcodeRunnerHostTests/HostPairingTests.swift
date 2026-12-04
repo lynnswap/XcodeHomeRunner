@@ -1498,6 +1498,10 @@ struct HostPairingTests {
         if [ -f "bundle-with-alias" ]; then
             ln -s Info.plist "$output/Job/Results.xcresult/InfoAlias"
         fi
+        if [ -f "block-cleanup" ]; then
+            touch "$output/Job/CleanupBlocked"
+            chflags uchg "$output/Job/CleanupBlocked" || exit 1
+        fi
         echo "arguments: $*"
         echo "directory: $PWD"
         echo "folder: $(basename "$(dirname "$PWD")")"
@@ -1707,7 +1711,7 @@ struct HostPairingTests {
             try await reply(.operation(.output(Data("Workflow log line\n".utf8))))
             try await reply(.operation(.exited(0)))
             try await reply(.operation(.results(results)))
-            try await reply(.operation(.finished))
+            try await reply(.operation(.finished()))
             _ = try await next()
         }
         defer { server.cancel() }
@@ -1802,6 +1806,63 @@ struct HostPairingTests {
         try await waitUntil { remoteFolders(in: storage).isEmpty }
 
         await host.management.shutDown()
+    }
+
+    @Test func aDashboardKeepsResultsWhenHostCleanupFails() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        let (host, storage, shown, endpoint, directory) = try await hostAndCheckout(at: root)
+        let build = storage.buildDirectory.appending(path: "Remote")
+        let files = FileManager.default
+        defer {
+            for name in (try? files.contentsOfDirectory(atPath: build.path)) ?? [] {
+                chflags(build.appending(path: "\(name)/Job/CleanupBlocked").path, 0)
+            }
+            try? files.removeItem(at: root)
+        }
+        let externalWork = root.appending(path: "External Work")
+        try files.moveItem(at: storage.workDirectory, to: externalWork)
+        try files.createSymbolicLink(at: storage.workDirectory, withDestinationURL: externalWork)
+        try Data().write(to: directory.appending(path: "block-cleanup"))
+        let checkout = try await Checkout.containing(directory)
+        let output = root.appending(path: "Output")
+        let warnings = Output()
+
+        let status = try await RemoteOperationClient.run(
+            "build", arguments: [], in: checkout, on: shown, at: endpoint, outputDirectory: output,
+            warning: { warnings.append(Data($0.utf8)) }
+        ) { _ in }
+        #expect(status == 3)
+        #expect(warnings.text.contains("could not remove"))
+        #expect(try String(contentsOf: output.appending(path: "Job/xcodebuild.log"), encoding: .utf8).hasPrefix("the log of "))
+        #expect(try String(contentsOf: output.appending(path: "Job/Results.xcresult/Info.plist"), encoding: .utf8) == "the results\n")
+        let names = try files.contentsOfDirectory(atPath: build.path)
+        let leftover = build.appending(path: try #require(names.first))
+        let blocker = leftover.appending(path: "Job/CleanupBlocked")
+        try #require(files.fileExists(atPath: blocker.path))
+        await host.management.shutDown()
+
+        let restarted = managedMac(at: root)
+        restarted.storageDidBecomeAvailable(storage)
+        await restarted.operations.recoverLeftovers()
+        #expect(files.fileExists(atPath: blocker.path))
+        try #require(chflags(blocker.path, 0) == 0)
+
+        let moved = root.appending(path: "MovedRemote")
+        try files.moveItem(at: build, to: moved)
+        try files.createSymbolicLink(at: build, withDestinationURL: moved)
+        await restarted.operations.recoverLeftovers()
+        #expect(files.fileExists(atPath: moved.appending(path: "\(leftover.lastPathComponent)/Job/CleanupBlocked").path))
+        try files.removeItem(at: build)
+        try files.moveItem(at: moved, to: build)
+
+        // A local build can also create a UUID directory at this output destination.
+        let unrelated = build.appending(path: UUID().uuidString)
+        try files.createDirectory(at: unrelated, withIntermediateDirectories: false)
+        try Data().write(to: unrelated.appending(path: "xcodebuild.log"))
+        await restarted.operations.recoverLeftovers()
+        #expect(!files.fileExists(atPath: leftover.path))
+        #expect(files.fileExists(atPath: unrelated.appending(path: "xcodebuild.log").path))
+        #expect(files.fileExists(atPath: output.appending(path: "Job/Results.xcresult/Info.plist").path))
     }
 
     @Test func aHostDispatchesAnUncommittedCheckoutToItsNextAvailableRunner() async throws {
@@ -1978,6 +2039,11 @@ struct HostPairingTests {
         }
         try await waitUntil { received.text.contains("started\n") }
         #expect(received.text.contains("folder: 0\n"))
+        let runningFolders = remoteFolders(in: storage)
+        let recovering = managedMac(at: root)
+        recovering.storageDidBecomeAvailable(storage)
+        await recovering.operations.recoverLeftovers()
+        #expect(remoteFolders(in: storage) == runningFolders)
 
         // A second operation on the repository gets a folder of its own while the first one runs.
         let overlapping = Output()

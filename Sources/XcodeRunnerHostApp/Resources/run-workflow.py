@@ -57,13 +57,19 @@ def run(engine, checkout, output, file, event, repository, sha, ref, base, prese
             args.extend(['--env', key + '=' + value])
         for label in dict.fromkeys(custom_labels):
             args.extend(['--platform', label + '=-self-hosted'])
+        if not plan and 'XCODE_RUNNER_REMOTE_OPERATION_LEASE' in os.environ:
+            # Workflow steps reopen the lease because the engine only passes standard I/O descriptors to them.
+            args.extend(['--env', 'XCODE_RUNNER_REMOTE_OPERATION_LEASE=' + os.environ['XCODE_RUNNER_REMOTE_OPERATION_LEASE']])
         # act searches for its user settings in HOME and its project settings in its launch directory.
+        lease = os.environ.get('XCODE_RUNNER_REMOTE_OPERATION_FD') if not plan else None
         child = subprocess.Popen(args, cwd=scratch, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                 stderr=subprocess.STDOUT, text=True, errors='replace', start_new_session=True)
+                                 stderr=subprocess.STDOUT, text=True, errors='replace', start_new_session=True,
+                                 pass_fds=(int(lease),) if lease is not None else ())
         try:
             jobs = {}
             recent = {}
             failure = None
+            teardown_failed = False
             log_line = 1
             for line in child.stdout:
                 message = line.rstrip()
@@ -74,6 +80,8 @@ def run(engine, checkout, output, file, event, repository, sha, ref, base, prese
                 else:
                     name = record.get('job', '').strip()
                     body = str(record.get('msg', '')).rstrip()
+                    if not record.get('raw_output') and body.startswith('Error while stop job container:'):
+                        teardown_failed = True
                     message = ('[' + name + '] ' if name else '') + body
                     if name:
                         job_id = record.get('jobID') or name
@@ -106,6 +114,15 @@ def run(engine, checkout, output, file, event, repository, sha, ref, base, prese
                 print(message, file=log, flush=True)
                 log_line += message.count("\n") + 1
             status = child.wait()
+            # act reports jobResult after its complete-job teardown, even for unsuccessful jobs.
+            workflow_finished = (status >= 0 and not teardown_failed
+                                 and (status == 0 or jobs)
+                                 and all(j['status'] in ('success', 'failure', 'skipped') for j in jobs.values()))
+            if not plan and workflow_finished and (lease_path := os.environ.get('XCODE_RUNNER_REMOTE_OPERATION_LEASE')):
+                try:
+                    Path(lease_path).with_name('workflow-complete').touch()
+                except OSError as error:
+                    print(f'Could not record workflow teardown: {error}', file=sys.stderr)
             if plan and status and not failure:
                 print(f'The workflow planner exited with status {status}.', file=sys.stderr)
             if not plan and not status and not jobs:
