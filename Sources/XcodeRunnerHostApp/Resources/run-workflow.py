@@ -118,6 +118,11 @@ def run(engine, checkout, output, file, event, repository, sha, ref, base, prese
             workflow_finished = (status >= 0 and not teardown_failed
                                  and (status == 0 or jobs)
                                  and all(j['status'] in ('success', 'failure', 'skipped') for j in jobs.values()))
+            if not plan and workflow_finished and (lease_path := os.environ.get('XCODE_RUNNER_REMOTE_OPERATION_LEASE')):
+                try:
+                    Path(lease_path).with_name('workflow-complete').touch()
+                except OSError as error:
+                    print(f'Could not record workflow teardown: {error}', file=sys.stderr)
             if plan and status and not failure:
                 print(f'The workflow planner exited with status {status}.', file=sys.stderr)
             if not plan and not status and not jobs:
@@ -140,11 +145,6 @@ def run(engine, checkout, output, file, event, repository, sha, ref, base, prese
         if failure and not any(j['status'] == 'failure' for j in jobs.values()):
             summary['message'] = failure
         (job / 'summary.json').write_text(json.dumps(summary, ensure_ascii=False) + '\n')
-        if workflow_finished and (lease_path := os.environ.get('XCODE_RUNNER_REMOTE_OPERATION_LEASE')):
-            try:
-                Path(lease_path).with_name('workflow-complete').touch()
-            except OSError as error:
-                print(f'Could not record workflow teardown: {error}', file=sys.stderr)
     return status
 
 
