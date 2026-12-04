@@ -570,8 +570,9 @@ struct HostPairingTests {
         try FileManager.default.createDirectory(at: routes, withIntermediateDirectories: false)
         remote.save()
         try await waitUntil { !remote.isSaving }
-        #expect(remote.packageAccessSaveError?.contains("saved on Host") == true)
-        #expect(remote.packageAccessSaveError?.contains("Managed:") == true)
+        #expect(remote.packageAccessSaveError == nil)
+        #expect(remote.packageAccessDeliveryError?.contains("saved on Host") == true)
+        #expect(remote.packageAccessDeliveryError?.contains("Managed:") == true)
         #expect(!remote.hasEdits)
         #expect(remote.packageRepositories == [name, other])
         #expect(localSettings.packageRepositories == [name, other])
@@ -579,7 +580,10 @@ struct HostPairingTests {
         #expect(host.github.savedRepositoryIDs.isEmpty)
         try FileManager.default.removeItem(at: routes)
         await host.managedMacs.checkStatus(of: mac.id, at: runnerEndpoint)
+        await dashboard.checkStatus(of: shown.id, at: hostEndpoint)
         #expect(runner.github.packageRouting == .applied([name, other]))
+        #expect(localSettings.packageAccessDeliveryError == nil)
+        #expect(remote.packageAccessDeliveryError == nil)
         #expect(try runner.github.packageRepositories().isEmpty)
 
         // Hold the last bytes until the runner has received the start of the Git response.

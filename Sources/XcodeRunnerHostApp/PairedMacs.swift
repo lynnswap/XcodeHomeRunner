@@ -1000,6 +1000,12 @@ final class PairedMacs: MacList {
         }.filter { seen.insert($0).inserted }
     }
 
+    var packageSyncErrors: [String] {
+        macs.compactMap { mac in
+            settings[mac.id]?.packageSyncError.map { "\(mac.name): \($0)" }
+        }
+    }
+
     /// A save targets a paired Mac. Once discovery moves it, verify at the replacement address once.
     /// An acknowledgment survives a disconnect. Later discoveries retry any outstanding changes.
     private func deliver(_ group: SettingGroup, to mac: PairedMac, at first: NWEndpoint) async throws {
@@ -1143,7 +1149,7 @@ final class PairedMacs: MacList {
         }
     }
 
-    func savePackageAccess(_ edits: [PackageAccessEdit], of id: HostPairing.ID) async throws -> PackageAccessSave {
+    func savePackageAccess(_ edits: [PackageAccessEdit], of id: HostPairing.ID) async throws {
         guard let mac = mac(id), let settings = settings[id], let endpoint = endpoints[id] else {
             throw HostLinkError.unreachable("The host was not found on the local network.")
         }
@@ -1160,9 +1166,9 @@ final class PairedMacs: MacList {
         case .savedPackageAccess(let saved):
             if var github = settings.github {
                 github.packageAccess = saved.access
+                github.packageDeliveryErrors = saved.deliveryErrors
                 settings.show(github)
             }
-            return saved
         case .refused(let message): throw HostLinkError.refused(message)
         default: throw HostLinkError.unexpectedReply
         }

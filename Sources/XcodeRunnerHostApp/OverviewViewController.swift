@@ -256,6 +256,7 @@ private struct PackageAccessSection: View {
                     .foregroundStyle(.secondary)
             }
             if let error = model.packageAccessSaveError { ErrorText(error) }
+            if let error = model.packageAccessDeliveryError { ErrorText(error) }
         } header: {
             Text("Private Package Access")
         } footer: {

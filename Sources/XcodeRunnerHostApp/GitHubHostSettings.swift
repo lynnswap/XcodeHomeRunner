@@ -125,6 +125,10 @@ final class GitHubHostSettings {
         try GitHubPackageAccess.repositories(in: installation.packageRepositories)
     }
 
+    private var packageDeliveryErrors: [String] {
+        [packageAccessError].compactMap { $0 } + (pairedMacs?.packageSyncErrors ?? [])
+    }
+
     func reloadPackageAccess() {
         let report: GitHubReport.PackageAccess
         do { report = .available(try packageRepositories()) }
@@ -319,6 +323,7 @@ final class GitHubHostSettings {
             supportsRegistrationRetry: true,
             selectableRepositories: selectableRepositories, hasListedRepositories: !repositories.isEmpty,
             savedRepositoryIDs: savedRepositoryIDs, packageAccess: management?.manager == nil ? packageAccessReport : nil,
+            packageDeliveryErrors: management?.manager == nil ? packageDeliveryErrors : nil,
             runnerStatuses: runnerStatuses.map(RepositoryRunnerReport.init),
             errorMessage: errorMessage, installationURL: installationURL, addOrganizationURL: app.installationURL,
             managerName: management?.manager?.name, managesMacs: pairedMacs?.macs.isEmpty == false

@@ -150,6 +150,10 @@ final class OverviewModel: PaneSaving {
     }
 
     var packageAccessSaveError: String? { draft?.packageAccessError }
+    var packageAccessDeliveryError: String? {
+        guard case .available = github?.packageAccess, let errors = github?.packageDeliveryErrors, !errors.isEmpty else { return nil }
+        return "Package access is saved on \(mac.object). Could not update package routes. \(errors.joined(separator: " "))"
+    }
     var hasPackageAccessEdits: Bool { draft?.packageAccessEdits.isEmpty == false }
     var isSavingPackageAccess: Bool { draft?.save.pending.contains(.packageAccess) == true }
 
@@ -224,7 +228,7 @@ final class OverviewModel: PaneSaving {
         if canSaveSelection { fields.append(.repositories) }
         if canSavePackageAccess { fields.append(.packageAccess) }
         let editedSelection = selection == github?.savedRepositoryIDs ? nil : selection
-        draft.save.start(fields) { [source, mac] field in
+        draft.save.start(fields) { [source] field in
             switch (source, field) {
             case (.thisMac(let settings), .jobOptions):
                 await draft.saveJobOptions { edits in
@@ -239,9 +243,9 @@ final class OverviewModel: PaneSaving {
             case (.host(let hosts, let host), .repositories):
                 await hosts.applyRepositorySelection(editedSelection, of: host.id)
             case (.thisMac(let settings), .packageAccess):
-                await draft.savePackageAccess(on: mac) { try await settings.github.savePackageAccess($0) }
+                await draft.savePackageAccess { _ = try await settings.github.savePackageAccess($0) }
             case (.host(let hosts, let host), .packageAccess):
-                await draft.savePackageAccess(on: mac) { try await hosts.savePackageAccess($0, of: host.id) }
+                await draft.savePackageAccess { try await hosts.savePackageAccess($0, of: host.id) }
             }
         }
     }

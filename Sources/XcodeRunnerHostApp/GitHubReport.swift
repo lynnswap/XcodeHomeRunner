@@ -59,6 +59,7 @@ struct GitHubReport: Codable, Equatable, Sendable {
     let savedRepositoryIDs: Set<Int>
     /// Hosts that predate the package access pane omit this field.
     var packageAccess: PackageAccess?
+    var packageDeliveryErrors: [String]?
     let runnerStatuses: [RepositoryRunnerReport]
     let errorMessage: String?
     /// The page where the person chooses the GitHub App's repositories: the settings of the app's installation for

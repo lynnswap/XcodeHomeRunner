@@ -401,13 +401,12 @@ final class HostSettingsDraft {
         } catch { jobOptionsError = error.localizedDescription }
     }
 
-    func savePackageAccess(on mac: MacReference, using write: ([PackageAccessEdit]) async throws -> PackageAccessSave) async {
+    func savePackageAccess(using write: ([PackageAccessEdit]) async throws -> Void) async {
         let edits = packageAccessEdits
         do {
-            let saved = try await write(edits)
+            try await write(edits)
             if packageAccessEdits == edits { packageAccessEdits = [] }
-            packageAccessError = saved.deliveryErrors.isEmpty ? nil
-                : "Package access was saved on \(mac.object). Could not update package routes. \(saved.deliveryErrors.joined(separator: " "))"
+            packageAccessError = nil
         } catch { packageAccessError = error.localizedDescription }
     }
 }
