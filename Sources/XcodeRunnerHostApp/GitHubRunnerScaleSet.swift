@@ -573,10 +573,20 @@ package struct GitHubRunnerScaleSet: Sendable {
             defer { holdsSlot = false; finish() }
             if !assigned, let id {
                 trace.record(.githubAcquireStarted) { identify(&$0) }
-                let acquired = try await set.acquire(id)
+                let acquired: Bool
+                do { acquired = try await set.acquire(id) }
+                catch {
+                    trace.record(.githubAcquireFinished) {
+                        identify(&$0)
+                        if case GitHubError.response(let status, _) = error { $0.httpStatus = status }
+                        $0.outcome = Task.isCancelled || error is CancellationError ? .cancelled : .failed
+                    }
+                    throw error
+                }
                 trace.record(.githubAcquireFinished) {
                     identify(&$0)
                     $0.acquired = acquired
+                    $0.outcome = .finished
                 }
                 guard acquired else { return }
                 wasAssigned = true
@@ -636,25 +646,9 @@ package struct GitHubRunnerScaleSet: Sendable {
             $0.capacity = capacity.slots
             $0.capacityReason = capacity
         }
+        let (data, response): (Data, HTTPURLResponse)
         do {
-            let (data, response) = try await Self.send(request, transport: transport)
-            let receivedAt = Date()
-            let message: Message?
-            do { message = response.statusCode == 202 ? nil : try JSONDecoder().decode(Message.self, from: data) }
-            catch {
-                trace.record(.messageUndecodable) {
-                    $0.pollID = pollID
-                    $0.httpStatus = response.statusCode
-                    $0.timestamp = receivedAt
-                }
-                throw error
-            }
-            // Trace even a discarded response without decoding its body in the capacity race.
-            let status = response.statusCode
-            trace.timeline.record {
-                Self.pollEntries(message: message, pollID: pollID, status: status, receivedAt: receivedAt, trace: trace)
-            }
-            return message.map { PolledMessage(message: $0, pollID: pollID) }
+            (data, response) = try await Self.send(request, transport: transport)
         } catch {
             trace.record(.pollInterrupted) {
                 $0.pollID = pollID
@@ -663,6 +657,28 @@ package struct GitHubRunnerScaleSet: Sendable {
             }
             throw error
         }
+
+        let receivedAt = Date()
+        let status = response.statusCode
+        let message: Message?
+        do { message = status == 202 ? nil : try JSONDecoder().decode(Message.self, from: data) }
+        catch {
+            trace.record(.pollResponded) {
+                $0.pollID = pollID
+                $0.httpStatus = status
+                $0.timestamp = receivedAt
+            }
+            trace.record(.messageUndecodable) {
+                $0.pollID = pollID
+                $0.timestamp = receivedAt
+            }
+            throw error
+        }
+        // Trace even a discarded response without decoding its body in the capacity race.
+        trace.timeline.record {
+            Self.pollEntries(message: message, pollID: pollID, status: status, receivedAt: receivedAt, trace: trace)
+        }
+        return message.map { PolledMessage(message: $0, pollID: pollID) }
     }
 
     private static func pollEntries(message: Message?, pollID: UUID, status: Int, receivedAt: Date,
