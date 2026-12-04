@@ -74,18 +74,41 @@ struct Checkout: Equatable, Sendable {
 
     private func newArchiveEntries(_ additional: Set<String>, alongside files: [String]) -> [String] {
         guard !additional.isEmpty else { return [] }
-        // Git can still list the old spelling after a case-only rename on a case-insensitive volume.
-        let additionalSpellings = Set(additional.map { $0.lowercased() })
-        let possibleAliases = files.lazy.filter { additionalSpellings.contains($0.lowercased()) }
+        let prefixes = Set(additional.flatMap(Self.pathPrefixes))
+        let foldedPrefixes = Set(prefixes.map { $0.lowercased() })
+        let gitPrefixes = Set(files.lazy.flatMap(Self.pathPrefixes).filter { foldedPrefixes.contains($0.lowercased()) })
+
+        // Git can still list the old spelling after a case-only rename. Attach new files to the same
+        // archive directories as the Git files so a case-sensitive runner sees them together.
         func canonicalPath(_ path: String) -> String? {
             try? root.appending(path: path).resourceValues(forKeys: [.canonicalPathKey]).canonicalPath
         }
-        let canonicalExistingPaths = Set(possibleAliases.compactMap(canonicalPath))
-        guard !canonicalExistingPaths.isEmpty else { return additional.sorted() }
-        return additional.sorted().filter { path in
-            guard let canonical = canonicalPath(path) else { return true }
-            return !canonicalExistingPaths.contains(canonical)
+        var aliases: [String: String] = [:]
+        for prefix in gitPrefixes.subtracting(prefixes).sorted() {
+            if let canonical = canonicalPath(prefix), aliases[canonical] == nil {
+                aliases[canonical] = prefix
+            }
         }
+        guard !aliases.isEmpty else { return additional.sorted() }
+        return additional.sorted().compactMap { path in
+            for prefix in Self.pathPrefixes(path) {
+                guard !gitPrefixes.contains(prefix), let canonical = canonicalPath(prefix),
+                      let existing = aliases[canonical] else { continue }
+                if prefix == path { return nil }
+                return existing + path.dropFirst(prefix.count)
+            }
+            return path
+        }
+    }
+
+    private static func pathPrefixes(_ path: String) -> [String] {
+        var prefix = path[...]
+        var prefixes = [path]
+        while let slash = prefix.lastIndex(of: "/") {
+            prefix = prefix[..<slash]
+            prefixes.append(String(prefix))
+        }
+        return prefixes
     }
 
     /// Check the requested paths without listing their descendants. A retry can wait for a runner, so the
@@ -118,7 +141,7 @@ struct Checkout: Equatable, Sendable {
                     entry = resolved
                 }
                 if let output, output.starts(with: baseComponents),
-                   [entry, resolved].contains(where: { $0.starts(with: output) || output.starts(with: $0) }) {
+                   entry.starts(with: output) || output.starts(with: entry) {
                     throw RemoteOperationFailure("--include-path overlaps --output-directory: \(path). Choose a separate directory for results.")
                 }
                 return (item, entry.dropFirst(baseComponents.count).joined(separator: "/"), type)

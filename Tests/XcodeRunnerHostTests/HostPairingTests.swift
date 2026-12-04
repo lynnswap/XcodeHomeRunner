@@ -1604,19 +1604,35 @@ struct HostPairingTests {
         let trackedEntry = FileManager.default.fileExists(atPath: root.appending(path: tracked).path) ? tracked : renamed
 
         let generated = package.deletingLastPathComponent()
+        let originalDirectory = "Generated/PackageFolder"
+        let renamedDirectory = "Generated/packageFolder"
+        try FileManager.default.createDirectory(at: root.appending(path: originalDirectory), withIntermediateDirectories: false)
+        try Data().write(to: root.appending(path: originalDirectory + "/Manifest"))
+        try git("add", "-f", originalDirectory + "/Manifest", in: root)
+        try FileManager.default.moveItem(at: root.appending(path: originalDirectory), to: intermediate)
+        try FileManager.default.moveItem(at: intermediate, to: root.appending(path: renamedDirectory))
+        try Data().write(to: root.appending(path: renamedDirectory + "/Input"))
+        let trackedDirectory = FileManager.default.fileExists(atPath: root.appending(path: originalDirectory).path)
+            ? originalDirectory : renamedDirectory
+
         try FileManager.default.createSymbolicLink(
             atPath: generated.appending(path: "Package Alias").path, withDestinationPath: "Local Package"
+        )
+        try FileManager.default.createSymbolicLink(
+            atPath: generated.appending(path: "Checkout Alias").path, withDestinationPath: ".."
         )
         let alias = FileManager.default.fileExists(atPath: generated.appending(path: "package alias").path)
             ? "package alias/" : "Package Alias/"
         let checkout = try await Checkout.containing(generated)
         let output = root.appending(path: "XcodeRunnerOutput")
         let files = try await checkout.files(
-            including: ["Local Package", "Local Package/Package.swift", alias, "../Version.txt"], excludingResultsIn: output
+            including: ["Local Package", "Local Package/Package.swift", "packageFolder", alias, "Checkout Alias", "../Version.txt"],
+            excludingResultsIn: output
         )
         #expect(files.sorted() == ([
-            ".gitignore", "Generated/Local Package/Empty", "Generated/Local Package/Package.swift", "Generated/Package Alias", "Version.txt",
-        ] + [trackedEntry]).sorted())
+            ".gitignore", "Generated/Checkout Alias", "Generated/Local Package/Empty", "Generated/Local Package/Package.swift",
+            "Generated/Package Alias", "Version.txt", trackedEntry, trackedDirectory + "/Manifest", trackedDirectory + "/Input",
+        ]).sorted())
     }
 
     @Test func checkoutRejectsInvalidPathsBeforeTransfer() async throws {
