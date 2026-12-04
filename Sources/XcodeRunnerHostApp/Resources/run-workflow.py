@@ -57,9 +57,14 @@ def run(engine, checkout, output, file, event, repository, sha, ref, base, prese
             args.extend(['--env', key + '=' + value])
         for label in dict.fromkeys(custom_labels):
             args.extend(['--platform', label + '=-self-hosted'])
+        if not plan and 'XCODE_RUNNER_REMOTE_OPERATION_LEASE' in os.environ:
+            # Workflow steps reopen the lease because the engine only passes standard I/O descriptors to them.
+            args.extend(['--env', 'XCODE_RUNNER_REMOTE_OPERATION_LEASE=' + os.environ['XCODE_RUNNER_REMOTE_OPERATION_LEASE']])
         # act searches for its user settings in HOME and its project settings in its launch directory.
+        lease = os.environ.get('XCODE_RUNNER_REMOTE_OPERATION_FD') if not plan else None
         child = subprocess.Popen(args, cwd=scratch, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                 stderr=subprocess.STDOUT, text=True, errors='replace', start_new_session=True)
+                                 stderr=subprocess.STDOUT, text=True, errors='replace', start_new_session=True,
+                                 pass_fds=(int(lease),) if lease is not None else ())
         try:
             jobs = {}
             recent = {}

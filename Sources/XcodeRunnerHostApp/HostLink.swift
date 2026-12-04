@@ -177,7 +177,8 @@ enum RemoteOperationEvent: Codable, Sendable {
     case exited(Int32)
     /// A piece of a tar archive of the log and result bundle.
     case results(Data)
-    case finished
+    /// A complete result can have a separate host cleanup warning. Older peers ignore the optional field.
+    case finished(cleanupWarning: String? = nil)
 }
 
 enum HostLinkReply: Codable, Sendable {

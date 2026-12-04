@@ -340,6 +340,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
     private var resourceMonitoring: Task<Void, Never>?
     private var volumeMonitoring: Task<Void, Never>?
     private var githubMonitoring: Task<Void, Never>?
+    private var remoteOperationMaintenance: Task<Void, Never>?
     private var storagePreparation: Task<Void, Never>?
     private var signals: [any DispatchSourceSignal] = []
     private var stopping = false
@@ -433,6 +434,12 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
                 settings.storageDidBecomeAvailable(storage)
                 settings.hostState = .running
                 startRunnerMonitoring()
+                remoteOperationMaintenance = Task {
+                    while !Task.isCancelled {
+                        await settings.operations.recoverLeftovers()
+                        do { try await Task.sleep(for: .seconds(300)) } catch { break }
+                    }
+                }
                 await settings.github.restore()
                 try Task.checkCancellation()
                 githubMonitoring = Task {
@@ -603,6 +610,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
         resourceMonitoring?.cancel()
         volumeMonitoring?.cancel()
         githubMonitoring?.cancel()
+        remoteOperationMaintenance?.cancel()
         storagePreparation?.cancel()
         Task {
             for runner in runners.values { runner.task.cancel() }
@@ -618,6 +626,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
             await poolMonitoring?.value
             await simulatorMaintenance?.value
             await githubMonitoring?.value
+            await remoteOperationMaintenance?.value
             for runner in runners.values { await runner.task.value }
             stopped = true
             if restartsAfterStopping {

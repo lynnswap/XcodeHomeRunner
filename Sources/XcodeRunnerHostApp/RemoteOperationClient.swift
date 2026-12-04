@@ -472,7 +472,8 @@ enum RemoteOperationClient {
     static func run(
         _ action: String, arguments: [String], workflow: WorkflowInvocation? = nil, in checkout: Checkout, on host: PairedMac, at endpoint: NWEndpoint,
         outputDirectory: URL, automatic: Bool = false, allowRuntimeDownload: Bool = false, version: Int = HostLink.version,
-        progress: RemoteOperationProgress? = nil, output: @escaping @Sendable (Data) throws -> Void
+        progress: RemoteOperationProgress? = nil, warning: @escaping @Sendable (String) -> Void = { _ in },
+        output: @escaping @Sendable (Data) throws -> Void
     ) async throws -> Int32 {
         let operation = RemoteOperation(
             repository: checkout.repository, name: checkout.name, directory: checkout.directory, action: action, arguments: arguments, workflow: workflow
@@ -521,9 +522,10 @@ enum RemoteOperationClient {
                             results?.handle = try FileHandle(forWritingTo: archive)
                         }
                         try results?.handle?.write(contentsOf: data)
-                    case .operation(.finished):
+                    case .operation(.finished(let cleanupWarning)):
                         guard status != nil else { throw HostLinkError.unexpectedReply }
                         try results?.handle?.close()
+                        if let cleanupWarning { warning(cleanupWarning) }
                         break events
                     case let reply:
                         throw unexpected(reply)
@@ -539,7 +541,7 @@ enum RemoteOperationClient {
             if let results {
                 folders = try await unpackResults(in: results.folder, into: outputDirectory, rewriter: rewriter, workflow: workflow != nil)
             }
-            // The host has nothing more to send, and removed what the operation left.
+            // The host has nothing more to send.
             try? await exchange.send(.operation(.received))
             if let workflow {
                 guard let folder = folders.first, folders.count == 1 else {
@@ -632,7 +634,8 @@ enum RemoteOperationClient {
             do {
                 return try await run(command[0], arguments: workflow == nil ? Array(command.dropFirst()) : [], workflow: workflow,
                                      in: checkout, on: host, at: address, outputDirectory: outputDirectory, automatic: true,
-                                     allowRuntimeDownload: allowRuntimeDownload, progress: reporter, output: output)
+                                     allowRuntimeDownload: allowRuntimeDownload, progress: reporter,
+                                     warning: { reporter.finish("Warning: \($0)") }, output: output)
             } catch HostAvailability.needsRuntimeDownload where !allowRuntimeDownload {
                 allowRuntimeDownload = true
             } catch HostAvailability.busy {

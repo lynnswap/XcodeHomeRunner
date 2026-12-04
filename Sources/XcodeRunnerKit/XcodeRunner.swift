@@ -12,6 +12,7 @@ public struct XcodeRunner: Sendable {
     /// require a launchd environment setting or restarting the calling process.
     public var buildServiceExecutableURL: URL?
     package var packageWorkspacesDirectory: URL?
+    package var remoteOperationLease: Int32?
     package var removesImplicitDerivedData = false
     public var executionPool: HostExecutionPool?
     /// A shared Simulator pool. When nil, runs use executionPool.simulatorPool,
@@ -233,9 +234,10 @@ public struct XcodeRunner: Sendable {
             options.teardownSequence = [
                 .send(signal: .kill, toProcessGroup: true, allowedDurationToNextStep: .zero),
             ]
-            let leases = [inheritedLeaseDescriptor, packageWorkspace?.lock.fileDescriptor, packageWorkspace?.generation.fileDescriptor].compactMap { $0 }
+            let leases = [remoteOperationLease, inheritedLeaseDescriptor,
+                          packageWorkspace?.lock.fileDescriptor, packageWorkspace?.generation.fileDescriptor].compactMap { $0 }
             if !leases.isEmpty {
-                // An xcodebuild that outlives its parent still owns its Simulator and package working copies.
+                // An xcodebuild that outlives its parent still owns its job, Simulator, and package folder leases.
                 options.preSpawnProcessConfigurator = { _, fileActions in
                     for descriptor in leases {
                         let error = posix_spawn_file_actions_addinherit_np(&fileActions, descriptor)
