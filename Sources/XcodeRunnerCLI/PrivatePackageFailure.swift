@@ -1,9 +1,29 @@
+import Darwin
 import Foundation
+import Synchronization
 import XcodeRunnerHostSupport
 
-enum PrivatePackageFailure {
-    static func report(in log: URL, hostRoot: URL) async {
-        guard !Task.isCancelled, let failures = try? await failedRepositories(in: log), !failures.isEmpty else { return }
+final class PrivatePackageFailure: Sendable {
+    private static let resolutionError = "xcodebuild: error: Could not resolve package dependencies:"
+    private static let marker = Data(resolutionError.utf8)
+    private struct Output {
+        var tail = Data()
+        var failedResolution = false
+    }
+    private let output = Mutex(Output())
+
+    func observe(_ data: Data) {
+        output.withLock { output in
+            guard !output.failedResolution else { return }
+            output.tail.append(data)
+            output.failedResolution = output.tail.range(of: Self.marker) != nil
+            output.tail = Data(output.tail.suffix(Self.marker.count - 1))
+        }
+    }
+
+    func report(in log: URL, hostRoot: URL) async {
+        guard !Task.isCancelled, output.withLock({ $0.failedResolution }),
+              let failures = try? await Self.failedRepositories(in: log), !failures.isEmpty else { return }
         let response = try? await HostSettingsBridge.request(
             .packageGrants(hostRoot: hostRoot.path(percentEncoded: false), repositories: failures.map(\.repository)), timeout: 6
         )
@@ -12,13 +32,15 @@ enum PrivatePackageFailure {
             let granted = response?.packageGrants?[failure.repository]
             // GitHub also hides inaccessible repositories behind "not found". A saved grant makes its app access worth checking.
             guard failure.authenticationFailed || granted == true else { return nil }
-            return diagnostic(for: failure.repository, granted: granted)
+            return Self.diagnostic(for: failure.repository, granted: granted)
         }
         guard !messages.isEmpty else { return }
         let data = Data(("\n" + messages.joined(separator: "\n") + "\n").utf8)
         // Diagnostics are best effort. A settings or file error must not replace the build failure.
+        try? Self.append(data, to: log)
+        // Xcode has exited. If a log consumer leaves during the lookup, still return Xcode's exit status.
+        signal(SIGPIPE, SIG_IGN)
         try? FileHandle.standardOutput.write(contentsOf: data)
-        try? append(data, to: log)
     }
 
     private static func diagnostic(for repository: String, granted: Bool?) -> String {
@@ -40,7 +62,7 @@ enum PrivatePackageFailure {
         var repositories: [String] = []
         var authenticationFailures: [String: Bool] = [:]
         for try await line in file.bytes.lines {
-            if line.hasPrefix("xcodebuild: error: Could not resolve package dependencies:") || line == "Command line invocation:" {
+            if line.hasPrefix(resolutionError) || line == "Command line invocation:" {
                 resolving = line.hasPrefix("xcodebuild:")
                 candidate = nil
                 repositories.removeAll()
