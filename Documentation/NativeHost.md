@@ -50,7 +50,7 @@ managing host and each runner. Get the runner IDs from `host runners`.
 runner=/Applications/XcodeHomeRunner.app/Contents/Helpers/xcode-runner
 "$runner" --version
 "$runner" host status | jq .buildProvenance
-"$runner" host status --mac RUNNER_ID | jq .buildProvenance
+"$runner" host status --mac RUNNER_ID | jq '{status, readAt, buildProvenance}'
 ```
 
 `build-runner-host.sh` records the same source commit and UTC build start time in
