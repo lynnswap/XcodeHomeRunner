@@ -24,9 +24,9 @@ enum PrivatePackageFailure {
     private static func diagnostic(for repository: String, granted: Bool?) -> String {
         switch granted {
         case false?:
-            "XcodeRunner: The managing host has no private package grant for \(repository). If this is an intended private dependency, add it under Private Package Access in Settings on the host or its paired dashboard, or run `xcode-runner host settings package-access add \(repository)` there, then retry."
+            "XcodeRunner: The managing host has no private package grant for \(repository). If this is an intended private dependency, add it under Private Package Access in Settings on the host or its paired dashboard, then retry. Run `xcode-runner host settings package-access add \(repository) --local` on the managing host or `xcode-runner host settings package-access add \(repository)` on its paired dashboard."
         case true?:
-            "XcodeRunner: The managing host grants private package access to \(repository). Verify the repository URL, the GitHub App installation and its Contents: read permission, and the managing host's GitHub sign-in."
+            "XcodeRunner: The managing host grants private package access to \(repository). Check the GitHub App installation and its Contents: read permission, and verify the managing host is signed in to GitHub. If the dependency URL uses different capitalization, use the spelling from Private Package Access so Git can route it through the host."
         case nil:
             "XcodeRunner: Could not verify the private package grant for \(repository). Check Private Package Access in Settings on the managing host or its paired dashboard."
         }
@@ -82,7 +82,7 @@ enum PrivatePackageFailure {
             || line.hasPrefix("remote: Write access to repository not granted.")
             || line.hasSuffix(": The host has not allowed this package repository.")
             || line.hasSuffix(": Sign in to GitHub on the managing host to fetch private packages.")
-            || (line.hasPrefix("fatal: unable to access ") && line.hasSuffix(": The requested URL returned error: 401"))
+            || line.wholeMatch(of: #/fatal: unable to access .+: The requested URL returned error: 40[13]/#) != nil
     }
 
     private static func isRepositoryNotFound(_ line: Substring) -> Bool {

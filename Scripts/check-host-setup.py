@@ -155,6 +155,7 @@ let package = Package(name: "Probe", dependencies: [.package(url: "{url}", from:
                    "GIT_CONFIG_VALUE_0": url, "GIT_CONFIG_KEY_1": "protocol.ext.allow", "GIT_CONFIG_VALUE_1": "always"}
     guide = f"Could not verify the private package grant for {repository}."
     for error, expected in [("fatal: could not read Username for 'https://github.com': terminal prompts disabled", 1),
+                            (f"fatal: unable to access '{url}/': The requested URL returned error: 403", 1),
                             ("fatal: unable to access 'https://github.com/': Could not resolve host: github.com", 0),
                             ("remote: Repository not found.", 0)]:
         result = subprocess.run(
