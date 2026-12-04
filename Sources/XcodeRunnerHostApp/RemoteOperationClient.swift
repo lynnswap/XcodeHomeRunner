@@ -68,7 +68,24 @@ struct Checkout: Equatable, Sendable {
         for selection in selections {
             try Self.addIncludedFiles(at: selection.url, path: selection.path, type: selection.type, to: &additionalFiles)
         }
-        return files + additionalFiles.subtracting(files).sorted()
+        let additional = additionalFiles.subtracting(files)
+        return files + newArchiveEntries(additional, alongside: files)
+    }
+
+    private func newArchiveEntries(_ additional: Set<String>, alongside files: [String]) -> [String] {
+        guard !additional.isEmpty else { return [] }
+        // Git can still list the old spelling after a case-only rename on a case-insensitive volume.
+        let additionalSpellings = Set(additional.map { $0.lowercased() })
+        let possibleAliases = files.lazy.filter { additionalSpellings.contains($0.lowercased()) }
+        func canonicalPath(_ path: String) -> String? {
+            try? root.appending(path: path).resourceValues(forKeys: [.canonicalPathKey]).canonicalPath
+        }
+        let canonicalExistingPaths = Set(possibleAliases.compactMap(canonicalPath))
+        guard !canonicalExistingPaths.isEmpty else { return additional.sorted() }
+        return additional.sorted().filter { path in
+            guard let canonical = canonicalPath(path) else { return true }
+            return !canonicalExistingPaths.contains(canonical)
+        }
     }
 
     /// Check the requested paths without listing their descendants. A retry can wait for a runner, so the

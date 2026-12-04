@@ -1594,6 +1594,15 @@ struct HostPairingTests {
         for path in ["Generated/Unselected", "Generated/Local Package/Package.swift", "Generated/Local Package/.git", "Version.txt"] {
             try Data().write(to: root.appending(path: path))
         }
+        let tracked = "Generated/Local Package/tracked.swift"
+        let renamed = "Generated/Local Package/Tracked.swift"
+        try Data().write(to: root.appending(path: tracked))
+        try git("add", "-f", tracked, in: root)
+        let intermediate = root.appending(path: "rename-in-progress")
+        try FileManager.default.moveItem(at: root.appending(path: tracked), to: intermediate)
+        try FileManager.default.moveItem(at: intermediate, to: root.appending(path: renamed))
+        let trackedEntry = FileManager.default.fileExists(atPath: root.appending(path: tracked).path) ? tracked : renamed
+
         let generated = package.deletingLastPathComponent()
         try FileManager.default.createSymbolicLink(
             atPath: generated.appending(path: "Package Alias").path, withDestinationPath: "Local Package"
@@ -1605,9 +1614,9 @@ struct HostPairingTests {
         let files = try await checkout.files(
             including: ["Local Package", "Local Package/Package.swift", alias, "../Version.txt"], excludingResultsIn: output
         )
-        #expect(files.sorted() == [
+        #expect(files.sorted() == ([
             ".gitignore", "Generated/Local Package/Empty", "Generated/Local Package/Package.swift", "Generated/Package Alias", "Version.txt",
-        ])
+        ] + [trackedEntry]).sorted())
     }
 
     @Test func checkoutRejectsInvalidPathsBeforeTransfer() async throws {
