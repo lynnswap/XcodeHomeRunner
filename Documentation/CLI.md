@@ -118,8 +118,12 @@ saved directory as `value` and the active directory as `activeValue`.
 With the bundled CLI on a paired dashboard, read `activeStorageDirectory`
 from `xcode-runner host status` for the paired host. For a Mac managed by that
 host, run `xcode-runner host status --mac <id>` with an ID from `host runners`
-and read `settings.activeStorageDirectory`. On a Mac that runs its own service,
-use `host status --local` to query that service.
+and read `settings.activeStorageDirectory`. Check `status` and `readAt` before
+using the path as current. If the Mac is offline, the result can show the last
+directory the host read.
+
+On a Mac that runs its own service, use `host status --local` to query that
+service.
 
 ## Manage private package access
 
