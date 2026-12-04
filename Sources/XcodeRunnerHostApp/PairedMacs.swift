@@ -1143,6 +1143,31 @@ final class PairedMacs: MacList {
         }
     }
 
+    func savePackageAccess(_ edits: [PackageAccessEdit], of id: HostPairing.ID) async throws -> PackageAccessSave {
+        guard let mac = mac(id), let settings = settings[id], let endpoint = endpoints[id] else {
+            throw HostLinkError.unreachable("The host was not found on the local network.")
+        }
+        guard !settings.isChangingGitHub else { throw HostSettingsError("Wait for the host’s GitHub settings to finish updating.") }
+        settings.isChangingGitHub = true
+        settings.beginChange()
+        defer {
+            settings.isChangingGitHub = false
+            settings.endChange()
+        }
+        let request = HostLinkRequest.packageAccess(.edit(edits))
+        let reply = try await send(request, to: mac, at: endpoint, timeout: request.replyTimeout)
+        switch reply {
+        case .savedPackageAccess(let saved):
+            if var github = settings.github {
+                github.packageAccess = .available(saved.repositories)
+                settings.show(github)
+            }
+            return saved
+        case .refused(let message): throw HostLinkError.refused(message)
+        default: throw HostLinkError.unexpectedReply
+        }
+    }
+
     func saveBuildService(of id: HostPairing.ID) async {
         guard let mac = mac(id), let settings = settings[id] else { return }
         await settings.saveBuildService(on: mac.name) { path in

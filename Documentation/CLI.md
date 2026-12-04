@@ -93,6 +93,14 @@ Toolchain is missing, the runner downloads it and retries once. The log
 contains both attempts. For paired runs, use `--output-directory` to choose
 where the dashboard saves the artifacts.
 
+## Manage private package access
+
+Use `host settings package-access list`, `add OWNER/REPO`, and
+`remove OWNER/REPO` to edit the managing host’s grants. The host and its
+paired dashboard show the same grants under **Private Package Access** in
+Settings. See [Private SwiftPM dependencies](NativeHost.md#private-swiftpm-dependencies)
+for GitHub App permissions and examples.
+
 ## Install the agent skill
 
 Choose the command for your client. These commands install the

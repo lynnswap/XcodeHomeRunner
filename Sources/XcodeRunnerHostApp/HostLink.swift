@@ -185,6 +185,7 @@ enum HostLinkReply: Codable, Sendable {
     case finishingGitHubJob
     case activity([RunnerMetricSample])
     case packageRepositories([String])
+    case savedPackageAccess(PackageAccessSave)
     case packageResponse(PackageFetch.Response)
     case packageData(Data)
     case packageEnd

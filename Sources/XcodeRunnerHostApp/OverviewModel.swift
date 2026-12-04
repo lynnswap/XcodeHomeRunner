@@ -142,6 +142,36 @@ final class OverviewModel: PaneSaving {
         }
     }
 
+    var packageRepositories: [String]? {
+        guard case .available(let names) = github?.packageAccess else { return nil }
+        var displayed = names
+        for edit in draft?.packageAccessEdits ?? [] { edit.applying(to: &displayed) }
+        return Set(displayed).sorted()
+    }
+
+    var packageAccessSaveError: String? { draft?.packageAccessError }
+    var hasPackageAccessEdits: Bool { draft?.packageAccessEdits.isEmpty == false }
+    var isSavingPackageAccess: Bool { draft?.save.pending.contains(.packageAccess) == true }
+
+    func editPackageAccess(_ edit: PackageAccessEdit) {
+        guard !isSavingPackageAccess, let draft, case .available(let saved) = github?.packageAccess else { return }
+        let name = edit.repository
+        draft.packageAccessEdits.removeAll { $0.repository.caseInsensitiveCompare(name) == .orderedSame }
+        switch edit {
+        case .add where !saved.contains(name), .remove where saved.contains(where: { $0.caseInsensitiveCompare(name) == .orderedSame }):
+            draft.packageAccessEdits.append(edit)
+        default: break
+        }
+        draft.packageAccessError = nil
+    }
+
+    func reloadPackageAccess() async {
+        switch source {
+        case .thisMac(let settings): settings.github.reloadPackageAccess()
+        case .host(let hosts, let host): await hosts.refresh(host.id)
+        }
+    }
+
     subscript(jobOptions kind: HostJobOptions.Kind) -> [HostJobOptions.Entry] {
         get { draft?.jobOptions[kind] ?? jobOptions?[kind] ?? [] }
         set {
@@ -164,14 +194,17 @@ final class OverviewModel: PaneSaving {
     }
 
     private var canSaveOptions: Bool { jobOptions != nil && draft?.jobOptions.isEmpty == false }
-    var canSave: Bool { !isSaving && (canSaveOptions || canSaveSelection) }
+    private var canSavePackageAccess: Bool {
+        hasPackageAccessEdits && packageRepositories != nil && !isWaitingForGitHub
+    }
+    var canSave: Bool { !isSaving && (canSaveOptions || canSaveSelection || canSavePackageAccess) }
 
     var isSavingJobOptions: Bool { draft?.save.pending.contains(.jobOptions) == true }
     var isSavingRepositories: Bool { draft?.save.pending.contains(.repositories) == true }
     var saveProgress: (completed: Int, total: Int)? { draft?.save.progress }
 
     var hasEdits: Bool {
-        if canSaveOptions { return true }
+        if canSaveOptions || hasPackageAccessEdits { return true }
         guard let github, github.accountLogin != nil, github.managerName == nil else { return false }
         return selection != github.savedRepositoryIDs
     }
@@ -180,6 +213,8 @@ final class OverviewModel: PaneSaving {
         if let github { selection = github.savedRepositoryIDs }
         draft?.jobOptions = [:]
         draft?.jobOptionsError = nil
+        draft?.packageAccessEdits = []
+        draft?.packageAccessError = nil
     }
 
     func save() {
@@ -187,8 +222,9 @@ final class OverviewModel: PaneSaving {
         var fields: [HostSettingsDraft.Field] = []
         if canSaveOptions { fields.append(.jobOptions) }
         if canSaveSelection { fields.append(.repositories) }
+        if canSavePackageAccess { fields.append(.packageAccess) }
         let editedSelection = selection == github?.savedRepositoryIDs ? nil : selection
-        draft.save.start(fields) { [source] field in
+        draft.save.start(fields) { [source, mac] field in
             switch (source, field) {
             case (.thisMac(let settings), .jobOptions):
                 await draft.saveJobOptions { edits in
@@ -202,6 +238,10 @@ final class OverviewModel: PaneSaving {
                 settings.github.applyRepositorySelection(editedSelection)
             case (.host(let hosts, let host), .repositories):
                 await hosts.applyRepositorySelection(editedSelection, of: host.id)
+            case (.thisMac(let settings), .packageAccess):
+                await draft.savePackageAccess(on: mac) { try await settings.github.savePackageAccess($0) }
+            case (.host(let hosts, let host), .packageAccess):
+                await draft.savePackageAccess(on: mac) { try await hosts.savePackageAccess($0, of: host.id) }
             }
         }
     }

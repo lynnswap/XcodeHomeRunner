@@ -38,6 +38,8 @@ final class GitHubHostSettings {
     private let authentication: GitHubAuthentication
     @ObservationIgnored private var packageAccess: GitHubPackageAccess?
     @ObservationIgnored private var packageUpdate: Task<Void, Never>?
+    @ObservationIgnored private var packageSave: Task<PackageAccessSave, any Error>?
+    private var packageAccessReport: GitHubReport.PackageAccess = .available([])
 
     private let client: GitHubClient
     private let provisioner: RunnerProvisioner
@@ -99,6 +101,7 @@ final class GitHubHostSettings {
         } catch {
             errorMessage = "Could not read GitHub settings: \(error.localizedDescription)"
         }
+        reloadPackageAccess()
     }
 
     var selectableRepositories: [GitHubRepository] {
@@ -123,28 +126,59 @@ final class GitHubHostSettings {
         try GitHubPackageAccess.repositories(in: installation.packageRepositories)
     }
 
+    func reloadPackageAccess() {
+        let report: GitHubReport.PackageAccess
+        do { report = .available(try packageRepositories()) }
+        catch { report = .unreadable(error.localizedDescription) }
+        if packageAccessReport != report { packageAccessReport = report }
+    }
+
     func changePackageAccess(_ change: PackageAccessChange) async -> HostLinkReply {
         do {
-            guard management?.manager == nil else { throw HostSettingsError("Edit package access on the managing host.") }
-            var names = try packageRepositories()
+            let saved: PackageAccessSave
             switch change {
-            case .list: return .packageRepositories(names)
-            case .add(let name):
-                guard PackageFetch.validRepository(name) else { throw HostSettingsError("Enter a GitHub repository as OWNER/REPO.") }
-                names.removeAll { $0.caseInsensitiveCompare(name) == .orderedSame }
-                names.append(name)
-            case .remove(let name):
-                names.removeAll { $0.caseInsensitiveCompare(name) == .orderedSame }
+            case .list:
+                try requireManagingPackageAccess()
+                return .packageRepositories(try packageRepositories())
+            case .add(let name): saved = try await savePackageAccess([.add(name)])
+            case .remove(let name): saved = try await savePackageAccess([.remove(name)])
+            case .edit(let edits): return .savedPackageAccess(try await savePackageAccess(edits))
+            }
+            if !saved.deliveryErrors.isEmpty {
+                return .refused("Package access was saved. " + saved.deliveryErrors.joined(separator: " "))
+            }
+            return .packageRepositories(saved.repositories)
+        } catch { return .refused(error.localizedDescription) }
+    }
+
+    private func requireManagingPackageAccess() throws {
+        guard management?.manager == nil else { throw HostSettingsError("Edit package access on the managing host.") }
+    }
+
+    func savePackageAccess(_ edits: [PackageAccessEdit]) async throws -> PackageAccessSave {
+        // Deliver one saved revision before accepting the next edit from Settings or the CLI.
+        while let pending = packageSave { _ = await pending.result }
+        let save = Task {
+            defer { packageSave = nil }
+            try requireManagingPackageAccess()
+            var names = try packageRepositories()
+            for edit in edits {
+                if case .add(let name) = edit, !PackageFetch.validRepository(name) {
+                    throw HostSettingsError("Enter a GitHub repository as OWNER/REPO.")
+                }
+                edit.applying(to: &names)
             }
             names.sort()
             try FileManager.default.createDirectory(at: installation.hostRoot, withIntermediateDirectories: true)
             try JSONEncoder().encode(names).write(to: installation.packageRepositories, options: .atomic)
+            packageAccessReport = .available(names)
             await preparePackageAccess()
             let deliveryErrors = await pairedMacs?.distributePackages() ?? []
             let errors = [packageAccessError].compactMap { $0 } + deliveryErrors
-            if !errors.isEmpty { throw HostSettingsError("Package access was saved. " + errors.joined(separator: " ")) }
-            return .packageRepositories(names)
-        } catch { return .refused(error.localizedDescription) }
+            return PackageAccessSave(repositories: names, deliveryErrors: errors)
+        }
+        packageSave = save
+        return try await save.value
     }
 
     func routePackages(_ names: [String], from manager: UUID) async throws {
@@ -286,7 +320,8 @@ final class GitHubHostSettings {
             isLoadingRepositories: isLoadingRepositories, isSavingSelection: isSavingSelection, isSynchronizing: isSynchronizing,
             supportsRegistrationRetry: true,
             selectableRepositories: selectableRepositories, hasListedRepositories: !repositories.isEmpty,
-            savedRepositoryIDs: savedRepositoryIDs, runnerStatuses: runnerStatuses.map(RepositoryRunnerReport.init),
+            savedRepositoryIDs: savedRepositoryIDs, packageAccess: management?.manager == nil ? packageAccessReport : nil,
+            runnerStatuses: runnerStatuses.map(RepositoryRunnerReport.init),
             errorMessage: errorMessage, installationURL: installationURL, addOrganizationURL: app.installationURL,
             managerName: management?.manager?.name, managesMacs: pairedMacs?.macs.isEmpty == false
         )
@@ -391,7 +426,8 @@ final class GitHubHostSettings {
     func answer(_ request: GitHubRequest) async -> HostLinkReply {
         do {
             switch request {
-            case .read: break
+            case .read:
+                if management?.manager == nil { reloadPackageAccess() }
             case .signIn:
                 guard !isBusy else { throw Self.busy }
                 // The reply does not wait for GitHub to issue the code, so the dashboard can cancel meanwhile.

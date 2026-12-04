@@ -494,14 +494,47 @@ struct HostPairingTests {
         runner.github.enablePackageAccess(on: runner.installation)
         let mac = try await pair(host.managedMacs, with: runner.management)
         try await waitUntil { runner.management.managementPort != nil }
-        await host.managedMacs.checkStatus(of: mac.id, at: try local(runner.management.managementPort))
+        let runnerEndpoint = try local(runner.management.managementPort)
+        await host.managedMacs.checkStatus(of: mac.id, at: runnerEndpoint)
+
+        let dashboard = PairedMacs(store: MemorySecretStore(), name: "Dashboard", role: .dashboard, browses: false)
+        let shown = try await pair(dashboard, with: host.management)
+        try await waitUntil { host.management.ports[shown.id] != nil }
+        let hostEndpoint = try local(host.management.ports[shown.id])
         let name = "owner/Library"
-        _ = await host.github.changePackageAccess(.add(name.lowercased()))
-        guard case .packageRepositories([name]) = await host.github.changePackageAccess(.add(name)) else {
-            Issue.record("The manager could not save the package grant.")
-            return
+        let other = "owner/Other"
+        guard case .packageRepositories([name.lowercased()]) = await host.github.changePackageAccess(.add(name.lowercased()))
+        else { throw HostSettingsError("The CLI route did not save the initial grant.") }
+        await dashboard.checkStatus(of: shown.id, at: hostEndpoint)
+        let remote = OverviewModel(hosts: dashboard, host: shown, addMac: {})
+        let localSettings = OverviewModel(settings: host, addMac: {})
+        #expect(remote.packageRepositories == [name.lowercased()])
+
+        remote.editPackageAccess(.remove(name.lowercased()))
+        remote.revert()
+        #expect(remote.packageRepositories == [name.lowercased()])
+        #expect(!remote.hasEdits)
+        remote.editPackageAccess(.add(name))
+        guard case .packageRepositories = await host.github.changePackageAccess(.add(other)) else {
+            throw HostSettingsError("The CLI route did not save the concurrent grant.")
         }
-        #expect(runner.github.packageRouting == .applied([name]))
+
+        // The runner can read the route state but cannot write the next revision.
+        let routes = runner.installation.hostRoot.appending(path: "managed-package-repositories.json")
+        try FileManager.default.removeItem(at: routes)
+        try FileManager.default.createDirectory(at: routes, withIntermediateDirectories: false)
+        remote.save()
+        try await waitUntil { !remote.isSaving }
+        #expect(remote.packageAccessSaveError?.contains("saved on Host") == true)
+        #expect(remote.packageAccessSaveError?.contains("Managed:") == true)
+        #expect(!remote.hasEdits)
+        #expect(remote.packageRepositories == [name, other])
+        #expect(localSettings.packageRepositories == [name, other])
+        #expect(try host.github.packageRepositories() == [name, other])
+        #expect(host.github.savedRepositoryIDs.isEmpty)
+        try FileManager.default.removeItem(at: routes)
+        await host.managedMacs.checkStatus(of: mac.id, at: runnerEndpoint)
+        #expect(runner.github.packageRouting == .applied([name, other]))
         #expect(try runner.github.packageRepositories().isEmpty)
 
         // Hold the last bytes until the runner has received the start of the Git response.
@@ -563,19 +596,19 @@ struct HostPairingTests {
         #expect(received.suffix(from: newline + 1) == body)
 
         // A failed reload stops the relay. The manager must see that the runner needs its routes again.
-        try Data("invalid".utf8).write(to: runner.installation.hostRoot.appending(path: "managed-package-repositories.json"))
+        try Data("invalid".utf8).write(to: routes)
         await runner.github.preparePackageAccess()
         guard case .failed = runner.github.packageRouting else {
             Issue.record("An unreadable routing file must be reported to the manager.")
             return
         }
 
-        guard case .packageRepositories([]) = await host.github.changePackageAccess(.remove(name)) else {
-            Issue.record("The manager could not remove the package grant.")
-            return
-        }
+        localSettings.editPackageAccess(.remove(name))
+        localSettings.save()
+        try await waitUntil { !localSettings.isSaving }
+        #expect(localSettings.packageRepositories == [other])
         await runner.github.preparePackageAccess()
-        #expect(runner.github.packageRouting == .applied([]))
+        #expect(runner.github.packageRouting == .applied([other]))
         let denied = await #expect(throws: HostSettingsError.self) {
             try await fetch.transfer(to: endpoint, manager: mac.pairing, input: input, output: output)
         }
@@ -591,6 +624,8 @@ struct HostPairingTests {
         await runner.github.shutDown()
         await runner.management.shutDown()
         await host.managedMacs.shutDown()
+        await host.management.shutDown()
+        await dashboard.shutDown()
     }
 
     @Test func damagedJobDefaultsDoNotPreventEndingManagement() async throws {
@@ -1097,6 +1132,7 @@ struct HostPairingTests {
         #expect(settings.github?.isSavingSelection == true)
         #expect(settings.githubError == nil)
         #expect(settings.github?.savedRepositoryIDs == [organizationRepository.id])
+        #expect(overview.packageRepositories == [])
         let record = host.installation.hostRoot.appending(path: "github-host.json")
         #expect(try GitHubHostConfiguration.load(from: record).repositories == [organizationRepository])
         // The host's own window shows the selection, as it does for any change it did not make.

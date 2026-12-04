@@ -384,11 +384,13 @@ enum RunnerSetting {
 
 @MainActor @Observable
 final class HostSettingsDraft {
-    enum Field { case jobOptions, repositories }
+    enum Field { case jobOptions, repositories, packageAccess }
 
     let save = SettingsSave<Field>()
     var jobOptions: HostJobOptions.Edits = [:]
     var jobOptionsError: String?
+    var packageAccessEdits: [PackageAccessEdit] = []
+    var packageAccessError: String?
 
     func saveJobOptions(using write: (HostJobOptions.Edits) async throws -> Void) async {
         let edits = jobOptions
@@ -397,6 +399,16 @@ final class HostSettingsDraft {
             if jobOptions == edits { jobOptions = [:] }
             jobOptionsError = nil
         } catch { jobOptionsError = error.localizedDescription }
+    }
+
+    func savePackageAccess(on mac: MacReference, using write: ([PackageAccessEdit]) async throws -> PackageAccessSave) async {
+        let edits = packageAccessEdits
+        do {
+            let saved = try await write(edits)
+            if packageAccessEdits == edits { packageAccessEdits = [] }
+            packageAccessError = saved.deliveryErrors.isEmpty ? nil
+                : "Package access was saved on \(mac.object). Could not update package routes. \(saved.deliveryErrors.joined(separator: " "))"
+        } catch { packageAccessError = error.localizedDescription }
     }
 }
 
