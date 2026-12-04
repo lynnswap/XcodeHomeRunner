@@ -508,8 +508,9 @@ enum HostLink {
         }
         try await listener.run { connection in
             do {
-                // Receiving throws when the connection ends.
-                while true {
+                // A request handler can finish after the listener is cancelled. Starting another receive then
+                // can make Network.framework try to set up the cancelled connection again.
+                while !Task.isCancelled {
                     let message = try await connection.receive().content
                     await connected(message.version)
                     guard message.version >= oldestVersion, let request = message.payload else {
