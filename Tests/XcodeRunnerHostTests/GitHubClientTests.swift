@@ -34,6 +34,52 @@ actor GitHubTestTransport {
 }
 
 struct GitHubClientTests {
+    @MainActor @Test func verifiesPendingDemandAfterObservingAWorkerDuringAPollFailure() async throws {
+        let (launches, launch) = AsyncStream<Void>.makeStream()
+        let (observations, observed) = AsyncStream<Void>.makeStream()
+        let sets = "/_apis/runtime/runnerscalesets"
+        let transport = GitHubTestTransport([
+            .init(path: "/actions/runner-registration", body: #"{"url":"https://example.com","token":"admin"}"#),
+            .init(path: sets, body: #"{"value":[{"id":1,"labels":[{"name":"fixture","type":"System"}]}]}"#),
+            .init(path: sets + "/1/sessions",
+                  body: #"{"sessionId":"00000000-0000-0000-0000-000000000001","messageQueueUrl":"https://example.com/queue","messageQueueAccessToken":"queue","statistics":{"totalAssignedJobs":1}}"#),
+            .init(path: "/queue", body: "", status: 503, beforeReply: {
+                for await _ in launches { break }
+            }),
+            .init(path: sets + "/1", body: #"{"statistics":{"totalAssignedJobs":1}}"#),
+        ])
+        let directory = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let pool = HostExecutionPool(directory: directory.appending(path: "pool"))
+        try await pool.configure(maximumConcurrentJobs: 1)
+        let grant = GitHubRunnerScaleSet.Grant(repository: "example/project", registrationToken: "test")
+        let set = try await GitHubRunnerScaleSet.connect(grant: grant, name: "runner", labels: ["fixture"], owner: "runner",
+            sessionFile: directory.appending(path: "session.json"), renewGrant: { grant }, transport: { try await transport.send($0) })
+        let timeline = GitHubJobTimeline(logsDirectory: directory)
+        await #expect(throws: GitHubError.self) {
+            try await set.listen(pool: pool,
+                trace: .init(timeline: timeline, repositoryID: 1, workload: .simulator, listener: .init(name: "runner")),
+                hasCapacity: { true }, workerIsRunning: {
+                    observed.yield(())
+                    return true
+                }, whileAuthorized: { #expect($0 == .acceptJob) },
+                begin: {}, finish: {}, run: { _, registered, launched in
+                    registered(9)
+                    launched()
+                    launch.yield(())
+                    for await _ in observations { break }
+                })
+        }
+        await timeline.flush()
+        let entries = try timelineEntries(at: directory.appending(path: "github-job-timeline.jsonl"))
+        let worker = try #require(entries.first { $0["event"] as? String == "workerObserved" })
+        let ended = try #require(entries.first { $0["event"] as? String == "admissionEnded" })
+        #expect(worker["runnerID"] as? Int == 9)
+        #expect(ended["outcome"] as? String == "failed")
+        #expect(await transport.requests.last?.url?.path == sets + "/1")
+    }
+
     @MainActor @Test func recordsAnOfferEvenWhenTheCapacityWatcherReissuesItsPoll() async throws {
         let capacity = GitHubJobCapacity()
         capacity.update(listening: [1: ["runner"]], freeSlots: 1)

@@ -374,7 +374,7 @@ package struct GitHubRunnerScaleSet: Sendable {
                         guard jobs.holdsSlot, !jobs.ended else { throw error }
                         if jobs.started { throw error }
                         if (try? workerIsRunning()) == true {
-                            jobs.workerStarted()
+                            jobs.recordWorkerObservation()
                             throw error
                         }
                         // Keep reading withdrawals while a JIT runner is starting. If the queue stays
@@ -484,6 +484,10 @@ package struct GitHubRunnerScaleSet: Sendable {
 
         func workerStarted() {
             started = true
+            recordWorkerObservation()
+        }
+
+        func recordWorkerObservation() {
             trace.record(.workerObserved) { $0.runnerID = runnerID }
         }
 
