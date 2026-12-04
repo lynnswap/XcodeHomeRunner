@@ -407,7 +407,11 @@ final class HostSettingsDraft {
             try await write(edits)
             if packageAccessEdits == edits { packageAccessEdits = [] }
             packageAccessError = nil
-        } catch { packageAccessError = error.localizedDescription }
+        } catch {
+            // Replaying an unacknowledged edit could undo a newer grant or revocation made on the host.
+            if error is UnconfirmedPackageAccessSave, packageAccessEdits == edits { packageAccessEdits = [] }
+            packageAccessError = error.localizedDescription
+        }
     }
 }
 

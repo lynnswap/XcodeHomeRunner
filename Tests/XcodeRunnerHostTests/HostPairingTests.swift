@@ -168,7 +168,7 @@ struct HostPairingTests {
 
         #expect(macs.status(of: mac.id) == .online)
         #expect(worker.jobOptions?.environment == [])
-        #expect(macs.settingsSyncErrors.isEmpty)
+        #expect(macs.settingsSyncErrors().isEmpty)
         old.task.cancel()
         replacement.task.cancel()
         await worker.management.shutDown()
@@ -280,6 +280,52 @@ struct HostPairingTests {
         await worker.github.shutDown()
         await worker.management.shutDown()
         await macs.shutDown()
+    }
+
+    @Test func dashboardDoesNotReplayAPackageSaveThatLostItsReply() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = managedMac(named: "Host", at: root)
+        let dashboard = PairedMacs(store: MemorySecretStore(), name: "Dashboard", role: .dashboard, browses: false)
+        let shown = try await pair(dashboard, with: host.management)
+        try await waitUntil { host.management.ports[shown.id] != nil }
+        let hostEndpoint = try local(host.management.ports[shown.id])
+        let connection = try await listener(key: shown.pairing.symmetricKey, identity: shown.id.uuidString) { request, reply, _ in
+            switch request {
+            case .settings(.read): try await reply(await host.answer(.read))
+            case .github(let request): try await reply(await host.github.answer(request))
+            case .macs:
+                try await reply(.macs(await host.managedMacsRelay.report(for: shown.id, on: host)))
+            case .packageAccess(let change):
+                _ = await host.github.changePackageAccess(change)
+                throw HostLinkError.unreachable("The connection closed after the host wrote the grants.")
+            default: throw HostLinkError.unexpectedReply
+            }
+        }
+        defer { connection.task.cancel() }
+        await dashboard.checkStatus(of: shown.id, at: connection.endpoint)
+        let overview = OverviewModel(hosts: dashboard, host: shown, addMac: {})
+        let name = "owner/Library"
+        overview.editPackageAccess(.add(name))
+        overview.save()
+        try await waitUntil { !overview.isSaving }
+        #expect(try host.github.packageRepositories() == [name])
+        #expect(overview.packageAccessSaveError?.contains("Could not confirm") == true)
+
+        // The administrator revokes the grant before this dashboard sends any other changes.
+        guard case .packageRepositories([]) = await host.github.changePackageAccess(.remove(name)) else {
+            throw HostSettingsError("The host did not revoke the grant.")
+        }
+        await dashboard.checkStatus(of: shown.id, at: hostEndpoint)
+        #expect(overview.packageRepositories == [])
+        let option = HostJobOptions.Entry(name: "LANG", value: "en")
+        overview[jobOptions: .environment] = [option]
+        overview.save()
+        try await waitUntil { !overview.isSaving }
+        #expect(host.jobOptions?.environment == [option])
+        #expect(try host.github.packageRepositories().isEmpty)
+        await host.management.shutDown()
+        await dashboard.shutDown()
     }
 
     @Test(arguments: [false, true])
@@ -590,6 +636,9 @@ struct HostPairingTests {
         #expect(localSettings.packageRepositories == [name, other])
         #expect(try host.github.packageRepositories() == [name, other])
         #expect(host.github.savedRepositoryIDs.isEmpty)
+        await dashboard.checkStatus(of: shown.id, at: hostEndpoint)
+        #expect(localSettings.notices.isEmpty)
+        #expect(remote.notices.isEmpty)
         try FileManager.default.removeItem(at: routes)
         await host.managedMacs.checkStatus(of: mac.id, at: runnerEndpoint)
         await dashboard.checkStatus(of: shown.id, at: hostEndpoint)

@@ -992,11 +992,12 @@ final class PairedMacs: MacList {
         return try await update.value
     }
 
-    var settingsSyncErrors: [String] {
+    func settingsSyncErrors(includingPackageSyncErrors: Bool = true) -> [String] {
         var seen: Set<String> = []
         return macs.flatMap { mac in
             let state = settings[mac.id]
-            return [state?.jobOptionsSyncError, state?.packageSyncError, state?.packageListenerError].compactMap { $0 }.map { "\(mac.name): \($0)" }
+            let packageError = includingPackageSyncErrors ? state?.packageSyncError : nil
+            return [state?.jobOptionsSyncError, packageError, state?.packageListenerError].compactMap { $0 }.map { "\(mac.name): \($0)" }
         }.filter { seen.insert($0).inserted }
     }
 
@@ -1161,7 +1162,9 @@ final class PairedMacs: MacList {
             settings.endChange()
         }
         let request = HostLinkRequest.packageAccess(.edit(edits))
-        let reply = try await send(request, to: mac, at: endpoint, timeout: request.replyTimeout)
+        let reply: HostLinkReply
+        do { reply = try await send(request, to: mac, at: endpoint, timeout: request.replyTimeout) }
+        catch { throw UnconfirmedPackageAccessSave(reason: error.localizedDescription) }
         switch reply {
         case .savedPackageAccess(let saved):
             if var github = settings.github {
@@ -1170,7 +1173,7 @@ final class PairedMacs: MacList {
                 settings.show(github)
             }
         case .refused(let message): throw HostLinkError.refused(message)
-        default: throw HostLinkError.unexpectedReply
+        default: throw UnconfirmedPackageAccessSave(reason: HostLinkError.unexpectedReply.localizedDescription)
         }
     }
 
