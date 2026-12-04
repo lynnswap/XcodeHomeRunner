@@ -923,7 +923,9 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
                 var data = try Data(contentsOf: directory.appending(path: name))
                 if pinsXcode, name == ".env" {
                     // Runner.Listener loads .env after inheriting the service's environment.
-                    let lines = String(decoding: data, as: UTF8.self).components(separatedBy: .newlines)
+                    let lines = String(decoding: data, as: UTF8.self)
+                        .drop(while: { $0 == "\u{FEFF}" })
+                        .split(omittingEmptySubsequences: false, whereSeparator: { $0 == "\n" || $0 == "\r\n" || $0 == "\r" })
                     data = Data(lines.filter { !$0.hasPrefix("DEVELOPER_DIR=") }.joined(separator: "\n").utf8)
                 }
                 try data.write(to: target, options: .atomic)

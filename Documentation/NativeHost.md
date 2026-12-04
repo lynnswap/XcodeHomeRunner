@@ -272,7 +272,9 @@ and Simulator runtimes available to the selected Xcode. A GitHub runner that
 advertises a selected-Xcode or Simulator runtime label starts jobs with the
 developer directory detected for those labels. If that Xcode or runtime becomes
 unavailable, the runner withdraws the affected labels before accepting more jobs
-through that scale set. Synchronization adds labels for newly available software.
+through that scale set. If the old set still has an assignment, jobs through
+that set wait for GitHub to clear it. Synchronization adds labels for newly
+available software.
 A workflow can still set its developer directory explicitly. The dashboard uses
 these labels for local workflows.
 

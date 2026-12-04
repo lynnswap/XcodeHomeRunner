@@ -388,7 +388,7 @@ fi''',
         registration_path.write_text(json.dumps(registration))
         (runner/'no-work').touch()
         (runner/'required-label').write_text(runtime)
-        (runner/'.env').write_text('DEVELOPER_DIR=/different-xcode\nOTHER=kept\n')
+        (runner/'.env').write_text('\ufeffDEVELOPER_DIR=/different-xcode\r\nOTHER=kept\r\n', encoding='utf-8')
         env = {**os.environ, 'HOME': str(home), 'DEVELOPER_DIR': str(root/'Unavailable selection'),
                'FIXTURE_PYTHON': str(Path(sys.executable).resolve())}
         with (root/'host.log').open('wb') as log:
