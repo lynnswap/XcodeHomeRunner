@@ -224,9 +224,10 @@ final class OverviewModel: PaneSaving {
     func save() {
         guard canSave, let draft else { return }
         var fields: [HostSettingsDraft.Field] = []
+        // Apply revocations before a runner can delay delivery of the other settings.
+        if canSavePackageAccess { fields.append(.packageAccess) }
         if canSaveOptions { fields.append(.jobOptions) }
         if canSaveSelection { fields.append(.repositories) }
-        if canSavePackageAccess { fields.append(.packageAccess) }
         let editedSelection = selection == github?.savedRepositoryIDs ? nil : selection
         draft.save.start(fields) { [source] field in
             switch (source, field) {

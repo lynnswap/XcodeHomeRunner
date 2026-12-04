@@ -235,18 +235,25 @@ struct HostPairingTests {
         let mac = try await pair(macs, with: worker.management)
         let requested = AsyncStream<Void>.makeStream()
         let release = AsyncStream<Void>.makeStream()
+        let releaseJobOptions = AsyncStream<Void>.makeStream()
         let runner = try await listener(key: mac.pairing.symmetricKey, identity: mac.id.uuidString) { request, reply, _ in
-            if case .syncPackageRepositories(let names) = request {
+            switch request {
+            case .syncPackageRepositories(let names):
                 if !names.isEmpty {
                     requested.continuation.yield(())
                     for await _ in release.stream {}
                 }
                 try await worker.github.routePackages(names, from: mac.id)
+            case .syncJobOptions(let options):
+                for await _ in releaseJobOptions.stream {}
+                try await worker.applyJobOptions(options, from: mac.id)
+            default: break
             }
             try await reply(await worker.answer(.read))
         }
         defer {
             release.continuation.finish()
+            releaseJobOptions.continuation.finish()
             runner.task.cancel()
         }
         await macs.checkStatus(of: mac.id, at: runner.endpoint)
@@ -254,17 +261,22 @@ struct HostPairingTests {
         let add = Task { await manager.github.changePackageAccess(.edit([.add(name)])) }
         var arrivals = requested.stream.makeAsyncIterator()
         _ = await arrivals.next()
-        let remove = Task { await manager.github.changePackageAccess(.remove(name)) }
+        let overview = OverviewModel(settings: manager, addMac: {})
+        let option = HostJobOptions.Entry(name: "LANG", value: "en")
+        overview.editPackageAccess(.remove(name))
+        overview[jobOptions: .environment] = [option]
+        overview.save()
         try await waitUntil { try manager.github.packageRepositories().isEmpty }
         release.continuation.finish()
         guard case .savedPackageAccess(let saved) = await add.value else {
             throw HostSettingsError("The earlier save did not return the current grants.")
         }
         #expect(saved.access == .available([]))
-        guard case .packageRepositories([]) = await remove.value else {
-            throw HostSettingsError("The runner did not acknowledge the revocation.")
-        }
+        releaseJobOptions.continuation.finish()
+        try await waitUntil { !overview.isSaving }
+        #expect(!overview.hasEdits)
         #expect(worker.github.packageRouting == .applied([]))
+        #expect(worker.jobOptions?.environment == [option])
         await worker.github.shutDown()
         await worker.management.shutDown()
         await macs.shutDown()
