@@ -797,7 +797,7 @@ struct HostPairingTests {
         let managed = managedMac(at: root) { installation in
             try? GitHubHostConfiguration(repositories: [repository])
                 .save(to: installation.hostRoot.appending(path: "github-host.json"))
-            return GitHubHostSettings(detectEnvironment: { _ in [] },
+            return GitHubHostSettings(detectEnvironment: { _ in .init(labels: []) },
                 installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory), client: client,
                 authentication: GitHubAuthentication(clientID: "app", client: client, store: MemorySecretStore()),
                 provisioner: RunnerProvisioner(
@@ -867,7 +867,7 @@ struct HostPairingTests {
         let macs = PairedMacs(store: MemorySecretStore(), name: "Manager", role: .manager, browses: false)
         let manager = HostSettingsModel(
             installation: installation,
-            github: GitHubHostSettings(detectEnvironment: { _ in [] },
+            github: GitHubHostSettings(detectEnvironment: { _ in .init(labels: []) },
                 installation: installation, pool: pool, client: managerClient,
                 authentication: GitHubAuthentication(clientID: "app", client: managerClient, store: store)
             ),
@@ -1160,7 +1160,7 @@ struct HostPairingTests {
         let host = managedMac(at: root) { installation in
             try? GitHubHostConfiguration(repositories: [repository])
                 .save(to: installation.hostRoot.appending(path: "github-host.json"))
-            return GitHubHostSettings(detectEnvironment: { _ in [] },
+            return GitHubHostSettings(detectEnvironment: { _ in .init(labels: []) },
                 installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory), client: client,
                 authentication: GitHubAuthentication(clientID: "app", client: client, store: credentials),
                 provisioner: RunnerProvisioner(
@@ -1223,7 +1223,7 @@ struct HostPairingTests {
         })
         var openedOnHost: [URL] = []
         let host = managedMac(at: root) { installation in
-            GitHubHostSettings(detectEnvironment: { _ in [] },
+            GitHubHostSettings(detectEnvironment: { _ in .init(labels: []) },
                 installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory),
                 app: GitHubApp(clientID: "app", slug: "host-app"), client: client, authentication: authentication,
                 openURL: { openedOnHost.append($0); return true }
@@ -1596,6 +1596,67 @@ struct HostPairingTests {
         #expect(report.jobs.first?.logLine == 50)
     }
 
+    @Test func remoteWorkflowProgressLeavesStdoutAsJSON() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        let directory = root.appending(path: "Checkout")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try git("init", "--quiet", "-b", "main", in: directory)
+        try git("commit", "--quiet", "--allow-empty", "-m", "Initial", in: directory)
+        try git("remote", "add", "origin", "https://github.com/owner/project.git", in: directory)
+        try Data("jobs: {test: {runs-on: macOS, steps: []}}\n".utf8).write(to: directory.appending(path: "ci.yml"))
+        let checkout = try await Checkout.containing(directory)
+
+        let job = root.appending(path: "Job")
+        try FileManager.default.createDirectory(at: job, withIntermediateDirectories: false)
+        let summary = WorkflowSummary(status: "passed", runner: "Runner", jobs: [.init(name: "Test", status: "success")])
+        try JSONEncoder().encode(summary).write(to: job.appending(path: "summary.json"))
+        let archive = root.appending(path: "results.tar")
+        let tar = Process()
+        tar.executableURL = URL(filePath: "/usr/bin/tar")
+        tar.arguments = ["-cf", archive.path, "-C", root.path, "Job"]
+        try tar.run()
+        tar.waitUntilExit()
+        try #require(tar.terminationStatus == 0)
+        let results = try Data(contentsOf: archive)
+
+        let pairing = HostPairing(id: UUID(), name: "Manager", key: Data(repeating: 1, count: 32))
+        let mac = PairedMac(pairing: pairing, hostID: UUID())
+        let (server, endpoint) = try await listener(key: pairing.symmetricKey, identity: pairing.id.uuidString) { request, reply, next in
+            guard case .operation(.workflow(let operation, dispatch: true)) = request, operation.workflow?.output == .json else {
+                throw HostLinkError.unexpectedReply
+            }
+            try await reply(.operation(.dispatching))
+            try await reply(.operation(.accepted(checkoutDirectory: "/Checkout", outputDirectory: "/Output", runner: "Runner")))
+            upload: while true {
+                switch try await next() {
+                case .operation(.files): continue
+                case .operation(.filesEnd): break upload
+                default: throw HostLinkError.unexpectedReply
+                }
+            }
+            try await reply(.operation(.output(Data(), startedOn: "Runner")))
+            try await reply(.operation(.output(Data("Workflow log line\n".utf8))))
+            try await reply(.operation(.exited(0)))
+            try await reply(.operation(.results(results)))
+            try await reply(.operation(.finished))
+            _ = try await next()
+        }
+        defer { server.cancel() }
+
+        let output = Output()
+        let progress = Output()
+        let status = try await RemoteOperationClient.run(
+            ["workflow", "ci.yml", "push", "main", "json"], in: checkout, host: mac, outputDirectory: root.appending(path: "Output"),
+            endpoint: { _ in endpoint }, progress: { progress.append(Data("\($0)\n".utf8)) }, output: { output.append($0) }
+        )
+        #expect(status == 0)
+        #expect(progress.text.contains("Running on Runner\n"))
+        let report = try JSONDecoder().decode(WorkflowSummary.self, from: Data(output.text.utf8))
+        #expect(report.status == "passed")
+        #expect(report.jobs.map(\.name) == ["Test"])
+    }
+
     @Test func workflowUsesTheDashboardRefAndRepositoryFromASubdirectory() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         let directory = root.appending(path: "Sources")
@@ -1690,25 +1751,28 @@ struct HostPairingTests {
         let checkout = try await Checkout.containing(directory.appending(path: "App/Empty"))
         let output = root.appending(path: "Output")
         let received = Output()
+        let progress = Output()
         let occupied = Task { try await worker.pool.withSlot { try await Task.sleep(for: .seconds(60)) } }
         defer { occupied.cancel() }
         try await waitUntil { try await worker.pool.status()?.activeJobCount == 1 }
         try await host.pool.withSlot {
-            let contacts = Mutex(0)
             let result = try await RemoteOperationClient.run(
                 ["build", "--scheme=App"], in: checkout, host: shown, outputDirectory: output,
                 endpoint: { _ in
-                    let number = contacts.withLock { $0 += 1; return $0 }
-                    if number == 2 {
+                    if progress.text.contains("Waiting for an eligible slot (") {
                         occupied.cancel()
                         _ = await occupied.result
                     }
                     return endpoint
-                }, output: { received.append($0) }
+                }, progress: { progress.append(Data("\($0)\n".utf8)) }, output: { received.append($0) }
             )
             #expect(result == 3)
-            #expect(contacts.withLock { $0 } >= 2)
         }
+        let stages = progress.text.split(separator: "\n").filter { !$0.hasSuffix("s elapsed)") }
+        #expect(stages == ["Connecting to Managed", "Looking for an eligible runner", "Waiting for an eligible slot", "Transferring checkout to Runner",
+                           "Checkout sent. Waiting for Runner to start", "Running on Runner"])
+        #expect(progress.text.contains("Waiting for an eligible slot ("))
+        #expect(!received.text.contains("Running on Runner"))
         #expect(received.text.contains(worker.installation.homeDirectory.path(percentEncoded: false)))
         #expect(received.text.contains("files: ../changed ../committed ../link ../untracked "))
         #expect(received.text.contains("contents: changed"))

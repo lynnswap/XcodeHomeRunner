@@ -99,7 +99,7 @@ enum RunnerRequest: Codable, Sendable {
     case inventory
     case prepareArchive(GitHubRunnerDownload)
     case install(RunnerProvisioner.InstallationRequest)
-    case configureJobRunner(runner: String, repositoryID: Int, labels: [String])
+    case configureJobRunner(runner: String, repositoryID: Int, labels: [String], developerDirectory: String?)
     case retainRegistration(runner: String)
     case markUnregistering(runner: String, repositoryID: Int)
     case markRemoved(runner: String)
@@ -171,8 +171,9 @@ enum RemoteOperationEvent: Codable, Sendable {
     case busy
     case unavailable(String)
     /// The host takes the operation. Its output names the checkout and the operation's output by these folders.
-    case accepted(checkoutDirectory: String, outputDirectory: String)
-    case output(Data)
+    case accepted(checkoutDirectory: String, outputDirectory: String, runner: String? = nil)
+    /// A start announcement carries the runner separately so a dashboard can show it outside command output.
+    case output(Data, startedOn: String? = nil)
     /// The command's exit status. The log and result bundle follow.
     case exited(Int32)
     /// A piece of a tar archive of the log and result bundle.

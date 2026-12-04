@@ -329,8 +329,8 @@ struct PairedRunnerMac: RunnerMac {
         default: throw HostLinkError.unexpectedReply
         }
     }
-    func configureJobRunner(_ runner: String, repositoryID: Int, labels: [String]) async throws {
-        try await change(.configureJobRunner(runner: runner, repositoryID: repositoryID, labels: labels))
+    func configureJobRunner(_ runner: String, repositoryID: Int, labels: [String], developerDirectory: String?) async throws {
+        try await change(.configureJobRunner(runner: runner, repositoryID: repositoryID, labels: labels, developerDirectory: developerDirectory))
     }
     func retainRegistration(_ runner: String) async throws { try await change(.retainRegistration(runner: runner)) }
 

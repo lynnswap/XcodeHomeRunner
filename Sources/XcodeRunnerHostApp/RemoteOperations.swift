@@ -21,14 +21,16 @@ final class RemoteOperations {
     private let installation: HostInstallation
     /// The command-line tool that jobs on this Mac use.
     private let tool: URL
+    private let runnerName: String
     /// The storage that jobs use, once the host prepared it.
     var storage: HostInstallation.Storage?
     /// The folders of the checkouts that operations use now.
     private var foldersInUse: Set<URL> = []
 
-    init(installation: HostInstallation, tool: URL) {
+    init(installation: HostInstallation, tool: URL, runnerName: String) {
         self.installation = installation
         self.tool = tool
+        self.runnerName = runnerName
     }
 
     /// The dashboard's connection ended while it sent the checkout.
@@ -89,7 +91,7 @@ final class RemoteOperations {
             }
             executable = URL(filePath: "/usr/bin/python3")
             arguments = [script.path, workflowEngine.path, checkout.path, output.path, workflow.file,
-                         workflow.event, workflow.repository, workflow.sha, workflow.ref, workflow.base, workflow.output.rawValue, HostPane.macName] + labels
+                         workflow.event, workflow.repository, workflow.sha, workflow.ref, workflow.base, workflow.output.rawValue, runnerName] + labels
             if let developer = try workflowXcode ?? installation.developerDirectory()?.path { hostEnvironment["DEVELOPER_DIR"] = developer }
         } else {
             executable = tool
@@ -115,8 +117,9 @@ final class RemoteOperations {
         } catch {
             throw HostAvailability.unavailable(error.localizedDescription)
         }
+        let runner = slot.map { _ in runnerName }
         try await reply(.operation(.accepted(
-            checkoutDirectory: checkout.path(percentEncoded: false), outputDirectory: output.path(percentEncoded: false)
+            checkoutDirectory: checkout.path(percentEncoded: false), outputDirectory: output.path(percentEncoded: false), runner: runner
         )))
         do {
             try await Self.receiveCheckout(into: checkout, archive: folder.appending(path: "files.tar"), next: next)
@@ -140,10 +143,9 @@ final class RemoteOperations {
             }
             group.addTask {
                 do {
-                    if slot != nil, operation.workflow?.output != .json { try await reply(.operation(.output(Data("Running on \(HostPane.macName)\n".utf8)))) }
                     try await Self.execute(
                         operation, in: checkout, output: output, tool: executable, arguments: arguments, environment: environment,
-                        slot: operation.workflow == nil ? slot : nil, reply: reply
+                        slot: operation.workflow == nil ? slot : nil, runner: runner, reply: reply
                     )
                     return .ran(.success(()))
                 } catch {
@@ -254,7 +256,7 @@ final class RemoteOperations {
             .inherit.updating(["DEVELOPER_DIR": $0])
         } ?? .inherit
         labels = labels.filter { !RunnerEnvironment.isVersionLabel($0.lowercased()) }
-        labels += try await RunnerEnvironment.detect(installation, jobXcode: jobXcode)
+        labels += try await RunnerEnvironment.detect(installation, jobXcode: jobXcode).labels
         guard let script = Bundle.module.url(forResource: "run-workflow", withExtension: "py") else {
             throw RemoteOperationFailure("The workflow helper is missing.")
         }
@@ -283,7 +285,7 @@ final class RemoteOperations {
     /// Runs the command in the checkout and sends its output, its exit status, and its log and result bundles.
     @concurrent private nonisolated static func execute(
         _ operation: RemoteOperation, in checkout: URL, output: URL, tool: URL, arguments: [String], environment: [String: String], slot: Int32?,
-        reply: @Sendable (HostLinkReply) async throws -> Void
+        runner: String?, reply: @Sendable (HostLinkReply) async throws -> Void
     ) async throws {
         var options = PlatformOptions()
         // Asked to end, the tool stops its build, returns its Simulator, and frees its place in the job limit.
@@ -310,6 +312,11 @@ final class RemoteOperations {
                 workingDirectory: .init(directory.path(percentEncoded: false)),
                 platformOptions: options, input: .none, output: .sequence, error: .combinedWithOutput
             ) { execution in
+                if let runner {
+                    // Earlier dashboards still get the original text announcement.
+                    let line = operation.workflow?.output == .json ? Data() : Data("Running on \(runner)\n".utf8)
+                    try await reply(.operation(.output(line, startedOn: runner)))
+                }
                 for try await buffer in execution.standardOutput {
                     try await reply(.operation(.output(buffer.withUnsafeBytes { Data($0) })))
                 }

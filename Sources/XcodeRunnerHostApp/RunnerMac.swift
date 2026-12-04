@@ -5,6 +5,22 @@ import XcodeRunnerHostSupport
 
 /// Version labels describe the software on the executing Mac. The selected Xcode supplies simctl.
 enum RunnerEnvironment {
+    struct Detection: Sendable {
+        let labels: [String]
+        var developerDirectory: String? = nil
+    }
+
+    struct Xcode {
+        let developerDirectory: String
+        let version: String
+        let runtimes: [Runtime]
+
+        var routingLabels: Set<String> {
+            RunnerEnvironment.labels(macOS: ProcessInfo.processInfo.operatingSystemVersion,
+                selected: version, installed: [], runtimes: runtimes).filter(RunnerEnvironment.requiresSelectedXcode)
+        }
+    }
+
     struct Runtime: Decodable {
         let identifier: String
         let version: String
@@ -17,7 +33,11 @@ enum RunnerEnvironment {
     }
 
     static func isVersionLabel(_ label: String) -> Bool {
-        isSimulatorLabel(label) || ["macos", "xcode", "xcode-installed"].contains { isVersion(label, of: $0) }
+        requiresSelectedXcode(label) || isVersion(label, of: "macos") || isVersion(label, of: "xcode-installed")
+    }
+
+    static func requiresSelectedXcode(_ label: String) -> Bool {
+        isVersion(label, of: "xcode") || isSimulatorLabel(label)
     }
 
     private static func isVersion(_ label: String, of prefix: String) -> Bool {
@@ -54,16 +74,34 @@ enum RunnerEnvironment {
         return labels
     }
 
-    static func detect(_ installation: HostInstallation, jobXcode: String? = nil) async throws -> [String] {
-        let directory = try jobXcode ?? installation.developerDirectory()?.path
+    static func detect(_ installation: HostInstallation, jobXcode: String? = nil) async throws -> Detection {
+        let selection = try jobXcode ?? installation.developerDirectory()?.path(percentEncoded: false)
+        let xcode = try await selectedXcode(selection: selection, includeRuntimes: true)
         let installed = InstalledXcode.installed().map(\.version)
-        let environment: Subprocess.Environment = directory.map { .inherit.updating(["DEVELOPER_DIR": $0]) } ?? .inherit
+        return Detection(labels: labels(macOS: ProcessInfo.processInfo.operatingSystemVersion,
+            selected: xcode?.version, installed: installed, runtimes: xcode?.runtimes ?? []).sorted(),
+            developerDirectory: xcode?.developerDirectory)
+    }
+
+    static func selectedXcode(selection: String?, includeRuntimes: Bool) async throws -> Xcode? {
+        let environment: Subprocess.Environment = selection.map { .inherit.updating(["DEVELOPER_DIR": $0]) } ?? .inherit
+        let result = try await Subprocess.run(.path("/usr/bin/xcode-select"), arguments: ["-p"], environment: environment,
+            output: .string(limit: 4096), error: .discarded)
+        let path = result.standardOutput.trimmingCharacters(in: .newlines)
+        guard result.terminationStatus.isSuccess, !path.isEmpty else { return nil }
+        let directory = URL(filePath: path).standardizedFileURL.resolvingSymlinksInPath().path(percentEncoded: false)
+        return try await probeXcode(in: directory, includeRuntimes: includeRuntimes)
+    }
+
+    static func probeXcode(in directory: String, includeRuntimes: Bool) async throws -> Xcode? {
+        let environment: Subprocess.Environment = .inherit.updating(["DEVELOPER_DIR": directory])
         let xcode = try await Subprocess.run(.path("/usr/bin/xcodebuild"), arguments: ["-version"], environment: environment,
             output: .string(limit: 4096), error: .string(limit: 4096))
-        let selected = xcode.standardOutput.split(separator: "\n").first { $0.hasPrefix("Xcode ") }
-            .flatMap { $0.split(whereSeparator: \.isWhitespace).dropFirst().first }.map(String.init)
+        let versionLine = xcode.standardOutput.split(separator: "\n").first { $0.hasPrefix("Xcode ") }
+        guard xcode.terminationStatus.isSuccess,
+              let selected = versionLine?.split(whereSeparator: \.isWhitespace).dropFirst().first else { return nil }
         var runtimes: [Runtime] = []
-        if xcode.terminationStatus.isSuccess, selected != nil {
+        if includeRuntimes {
             let simctl = try await Subprocess.run(.path("/usr/bin/xcrun"), arguments: ["simctl", "list", "runtimes", "--json"],
                 environment: environment, output: .bytes(limit: 1 << 22), error: .string(limit: 4096))
             if simctl.terminationStatus.isSuccess {
@@ -71,8 +109,7 @@ enum RunnerEnvironment {
                 runtimes = (try? JSONDecoder().decode(Listing.self, from: Data(simctl.standardOutput)).runtimes) ?? []
             }
         }
-        // macOS and other installed Xcodes can still serve jobs when the chosen toolchain or simctl is unavailable.
-        return labels(macOS: ProcessInfo.processInfo.operatingSystemVersion, selected: selected, installed: installed, runtimes: runtimes).sorted()
+        return Xcode(developerDirectory: directory, version: String(selected), runtimes: runtimes)
     }
 }
 
@@ -87,7 +124,7 @@ protocol RunnerMac: Sendable {
     func prepareArchive(_ download: GitHubRunnerDownload) async throws -> URL
     func install(_ request: RunnerProvisioner.InstallationRequest) async throws
     func markUnregistering(_ runner: String, from repositoryID: Int) async throws -> Bool
-    func configureJobRunner(_ runner: String, repositoryID: Int, labels: [String]) async throws
+    func configureJobRunner(_ runner: String, repositoryID: Int, labels: [String], developerDirectory: String?) async throws
     func retainRegistration(_ runner: String) async throws
     func markRemoved(_ runner: String) async throws
     /// Records the labels of the Mac's lists that its runners have, after the host put them on the runners.
@@ -129,6 +166,7 @@ struct RunnerInventory: Codable, Sendable {
     var additionalCapacity: [String: Int]? = nil
     var environmentLabels: [String]? = nil
     var environmentError: String? = nil
+    var developerDirectory: String? = nil
 
     func folder(named name: String) -> RunnerFolder? { folders.first { $0.name == name } }
 }
@@ -222,7 +260,7 @@ struct RunnerFolder: Codable, Sendable {
 struct LocalRunnerMac: RunnerMac {
     let installation: HostInstallation
     var reservations = GitHubJobReservations()
-    let detectEnvironment: @Sendable (HostInstallation) async throws -> [String]
+    let detectEnvironment: @Sendable (HostInstallation) async throws -> RunnerEnvironment.Detection
     let resolveHostName: @Sendable () -> String
     let prepare: @Sendable (GitHubRunnerDownload) async throws -> URL
     let installRunner: @Sendable (RunnerProvisioner.InstallationRequest) async throws -> Void
@@ -244,7 +282,11 @@ struct LocalRunnerMac: RunnerMac {
                 return (kind.rawValue, configuration.maximumConcurrentJobs)
             })
         )
-        do { inventory.environmentLabels = try await detectEnvironment(installation) }
+        do {
+            let detected = try await detectEnvironment(installation)
+            inventory.environmentLabels = detected.labels
+            inventory.developerDirectory = detected.developerDirectory
+        }
         catch is CancellationError { throw CancellationError() }
         catch {
             inventory.environmentLabels = RunnerEnvironment.labels(macOS: ProcessInfo.processInfo.operatingSystemVersion,
@@ -264,8 +306,9 @@ struct LocalRunnerMac: RunnerMac {
         return !reservations.contains(folder.url)
     }
 
-    func configureJobRunner(_ runner: String, repositoryID: Int, labels: [String]) throws {
-        try directory(named: runner).configureJobRunner(repositoryID: repositoryID, labels: labels, workloadLabel: RunnerWorkload(labels: labels).rawValue)
+    func configureJobRunner(_ runner: String, repositoryID: Int, labels: [String], developerDirectory: String?) throws {
+        try directory(named: runner).configureJobRunner(repositoryID: repositoryID, labels: labels,
+            workloadLabel: RunnerWorkload(labels: labels).rawValue, developerDirectory: developerDirectory)
     }
 
     func retainRegistration(_ runner: String) throws { try directory(named: runner).clearUnregistering() }

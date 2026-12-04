@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 import Network
 import Subprocess
@@ -267,6 +268,131 @@ struct PathRewriter {
     }
 }
 
+/// Reports one stage at a time while a dashboard waits for its job to start.
+final class RemoteOperationProgress: Sendable {
+    enum Stage: Equatable {
+        case connecting(String)
+        case selectingRunner
+        case waitingForSlot
+        case transferring(String?)
+        case waitingForStart(String)
+
+        var message: String {
+            switch self {
+            case .connecting(let host): "Connecting to \(host)"
+            case .selectingRunner: "Looking for an eligible runner"
+            case .waitingForSlot: "Waiting for an eligible slot"
+            case .transferring(let runner): runner.map { "Transferring checkout to \($0)" } ?? "Transferring checkout"
+            case .waitingForStart(let runner): "Checkout sent. Waiting for \(runner) to start"
+            }
+        }
+    }
+
+    private let currentStage = Mutex<(stage: Stage, startedAt: ContinuousClock.Instant)?>(nil)
+    private let write: @Sendable (String) -> Void
+
+    init(write: @escaping @Sendable (String) -> Void) {
+        self.write = write
+    }
+
+    func show(_ stage: Stage) {
+        currentStage.withLock { current in
+            guard current?.stage != stage else { return }
+            // Keep counting the same wait while the host checks each retry for a free slot.
+            if current?.stage == .waitingForSlot, stage == .selectingRunner { return }
+            current = (stage, .now)
+            write(stage.message)
+        }
+    }
+
+    func finish(_ message: String? = nil) {
+        currentStage.withLock { current in
+            current = nil
+            if let message { write(message) }
+        }
+    }
+
+    func reportElapsedTime() async {
+        let interval = Duration.seconds(5)
+        while (try? await Task.sleep(for: interval)) != nil {
+            let isWaiting = currentStage.withLock { current in
+                guard let current else { return false }
+                let elapsed = current.startedAt.duration(to: .now)
+                if elapsed >= interval { write("\(current.stage.message) (\(elapsed.components.seconds)s elapsed)") }
+                return true
+            }
+            if !isWaiting { return }
+        }
+    }
+}
+
+/// Keeps the CLI's job output independent of the stderr reader.
+private final class RemoteOperationTerminalOutput: Sendable {
+    private let queue = DispatchQueue(label: "xcode-runner.progress")
+    private let writes = DispatchGroup()
+    private let available = DispatchSemaphore(value: 8)
+    private let stopped = Atomic(false)
+    // This process serves one CLI invocation. With a handler, a closed progress pipe returns a
+    // write error. Executing a subprocess resets the caught signal to its default disposition.
+    private let previousPipeHandler = signal(SIGPIPE) { _ in }
+
+    func writeProgress(_ message: String) {
+        guard available.wait(timeout: .now()) == .success else { return }
+        queue.async(group: writes) {
+            defer { self.available.signal() }
+            guard !self.stopped.load(ordering: .relaxed) else { return }
+            let stderr = FileHandle.standardError
+            let line = Data("\(message)\n".utf8)
+            guard Self.hasRoomForProgress(line.count, on: stderr.fileDescriptor) else { return }
+            try? stderr.write(contentsOf: line)
+        }
+    }
+
+    private static func hasRoomForProgress(_ length: Int, on descriptor: Int32) -> Bool {
+        var info = stat()
+        guard fstat(descriptor, &info) == 0 else { return false }
+        guard info.st_mode & S_IFMT == S_IFIFO else { return true }
+
+        // Leave room in the pipe for a text command's final diagnostic.
+        // Do not change the flags of the descriptor shared with the shell.
+        let events = kqueue()
+        guard events >= 0 else { return false }
+        defer { close(events) }
+        var interest = kevent(ident: UInt(descriptor), filter: Int16(EVFILT_WRITE), flags: UInt16(EV_ADD | EV_ONESHOT),
+                              fflags: 0, data: 0, udata: nil)
+        var event = kevent()
+        var now = timespec()
+        return kevent(events, &interest, 1, &event, 1, &now) == 1 &&
+            event.flags & UInt16(EV_EOF | EV_ERROR) == 0 && event.data >= length + 4_096
+    }
+
+    func writeError(_ message: String) {
+        // The diagnostic is the result of a failed text command. Give it the pipe directly
+        // and discard progress that has yet to be written.
+        stopped.store(true, ordering: .relaxed)
+        try? FileHandle.standardError.write(contentsOf: Data("Error: \(message)\n".utf8))
+    }
+
+    func writeStdout(_ data: Data) throws {
+        do {
+            try FileHandle.standardOutput.write(contentsOf: data)
+        } catch {
+            // Use the original SIGPIPE disposition when the result reader closes its pipe.
+            if let underlying = (error as NSError).userInfo[NSUnderlyingErrorKey] as? NSError,
+               underlying.domain == NSPOSIXErrorDomain, underlying.code == Int(EPIPE) {
+                signal(SIGPIPE, previousPipeHandler)
+                raise(SIGPIPE)
+            }
+            throw error
+        }
+    }
+
+    func finish() {
+        // Give pending lines time to reach a reader without holding up the result.
+        _ = writes.wait(timeout: .now() + .milliseconds(100))
+    }
+}
+
 /// Runs a build or test of a checkout on a host that this Mac shows.
 enum RemoteOperationClient {
     /// Finds the service that a host advertises for its pairing with this Mac.
@@ -298,6 +424,7 @@ enum RemoteOperationClient {
     /// a disconnection independently of the task that streams the checkout and results.
     static func exchange<T: Sendable>(
         _ request: RemoteOperationRequest, with host: PairedMac, at endpoint: NWEndpoint, version: Int = HostLink.version,
+        progress: RemoteOperationProgress? = nil,
         body: @escaping @Sendable (HostLinkReply, HostLink.Exchange) async throws -> T
     ) async throws -> T {
         let accepted = Mutex(false)
@@ -308,7 +435,10 @@ enum RemoteOperationClient {
                     return try await link.receive()
                 }
                 // The host has answered and may now contact several workers, each with its own deadline.
-                if request.dispatches, case .operation(.dispatching) = response { response = try await link.receive() }
+                if request.dispatches, case .operation(.dispatching) = response {
+                    progress?.show(.selectingRunner)
+                    response = try await link.receive()
+                }
                 switch response {
                 case .operation(.needsRuntimeDownload): throw HostAvailability.needsRuntimeDownload
                 case .operation(.busy): throw HostAvailability.busy
@@ -341,7 +471,8 @@ enum RemoteOperationClient {
     /// - Returns: The command's exit status.
     static func run(
         _ action: String, arguments: [String], workflow: WorkflowInvocation? = nil, in checkout: Checkout, on host: PairedMac, at endpoint: NWEndpoint,
-        outputDirectory: URL, automatic: Bool = false, allowRuntimeDownload: Bool = false, version: Int = HostLink.version, output: @escaping @Sendable (Data) throws -> Void
+        outputDirectory: URL, automatic: Bool = false, allowRuntimeDownload: Bool = false, version: Int = HostLink.version,
+        progress: RemoteOperationProgress? = nil, output: @escaping @Sendable (Data) throws -> Void
     ) async throws -> Int32 {
         let operation = RemoteOperation(
             repository: checkout.repository, name: checkout.name, directory: checkout.directory, action: action, arguments: arguments, workflow: workflow
@@ -350,9 +481,12 @@ enum RemoteOperationClient {
         if action == "workflow" { request = .workflow(operation, dispatch: true) }
         else if automatic { request = .dispatch(operation, allowRuntimeDownload: allowRuntimeDownload) }
         else { request = .start(operation) }
-        return try await exchange(request, with: host, at: endpoint, version: version) { accepted, exchange in
-            guard case .operation(.accepted(let hostCheckout, let hostOutput)) = accepted else { throw unexpected(accepted) }
+        return try await exchange(request, with: host, at: endpoint, version: version, progress: progress) { accepted, exchange in
+            guard case .operation(.accepted(let hostCheckout, let hostOutput, let runner)) = accepted else { throw unexpected(accepted) }
+            progress?.show(.transferring(runner))
             try await send(checkout.files(excludingResultsIn: outputDirectory), of: checkout, workflow: workflow, through: exchange)
+            if let runner { progress?.show(.waitingForStart(runner)) }
+            else { progress?.finish() }
             var rewriter = PathRewriter([
                 (hostCheckout, checkout.root.path(percentEncoded: false)), (hostOutput, outputDirectory.path(percentEncoded: false)),
             ])
@@ -363,7 +497,9 @@ enum RemoteOperationClient {
             do {
                 events: while true {
                     switch try await exchange.receive() {
-                    case .operation(.output(let data)):
+                    case .operation(.output(_, let runner?)) where progress != nil:
+                        progress?.finish("Running on \(runner)")
+                    case .operation(.output(let data, _)):
                         let bytes = rewriter.rewrite(data)
                         if workflow?.output == .json {
                             diagnostic = (diagnostic + bytes).suffix(2048)
@@ -432,23 +568,27 @@ enum RemoteOperationClient {
     @MainActor static func run(
         _ command: [String], installation: HostInstallation, outputDirectory: URL
     ) async -> Int32 {
+        let terminal = RemoteOperationTerminalOutput()
+        defer { terminal.finish() }
         do {
             guard let host = try pairedHost(installation: installation) else {
                 throw RemoteOperationFailure("Pair a host in XcodeHomeRunner to run this checkout, or pass --local.")
             }
             let checkout = try await Checkout.containing(.currentDirectory())
-            return try await run(command, in: checkout, host: host, outputDirectory: outputDirectory,
-                                 endpoint: find) { try FileHandle.standardOutput.write(contentsOf: $0) }
+            return try await run(
+                command, in: checkout, host: host, outputDirectory: outputDirectory, endpoint: find,
+                progress: terminal.writeProgress, output: terminal.writeStdout
+            )
         } catch {
             // The shell's status for a command that an interrupt ended.
             if Task.isCancelled { return 130 }
             if command.first == "workflow", command.last == "json" {
                 let message = String(error.localizedDescription.suffix(2048))
                 if let data = try? JSONEncoder().encode(["status": "error", "message": message]) {
-                    try? FileHandle.standardOutput.write(contentsOf: data + Data([10]))
+                    try? terminal.writeStdout(data + Data([10]))
                 }
             } else {
-                try? FileHandle.standardError.write(contentsOf: Data("Error: \(error.localizedDescription)\n".utf8))
+                terminal.writeError(error.localizedDescription)
             }
             return EXIT_FAILURE
         }
@@ -457,6 +597,23 @@ enum RemoteOperationClient {
     static func run(
         _ command: [String], in checkout: Checkout, host: PairedMac, outputDirectory: URL,
         endpoint: @Sendable (PairedMac) async throws -> NWEndpoint,
+        progress: @escaping @Sendable (String) -> Void = { _ in },
+        output: @escaping @Sendable (Data) throws -> Void
+    ) async throws -> Int32 {
+        let reporter = RemoteOperationProgress(write: progress)
+        reporter.show(.connecting(host.name))
+        return try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask { await reporter.reportElapsedTime() }
+            defer { group.cancelAll() }
+            return try await run(command, in: checkout, host: host, outputDirectory: outputDirectory, endpoint: endpoint,
+                                 reporter: reporter, output: output)
+        }
+    }
+
+    private static func run(
+        _ command: [String], in checkout: Checkout, host: PairedMac, outputDirectory: URL,
+        endpoint: @Sendable (PairedMac) async throws -> NWEndpoint,
+        reporter: RemoteOperationProgress,
         output: @escaping @Sendable (Data) throws -> Void
     ) async throws -> Int32 {
         var allowRuntimeDownload = false
@@ -475,11 +632,12 @@ enum RemoteOperationClient {
             do {
                 return try await run(command[0], arguments: workflow == nil ? Array(command.dropFirst()) : [], workflow: workflow,
                                      in: checkout, on: host, at: address, outputDirectory: outputDirectory, automatic: true,
-                                     allowRuntimeDownload: allowRuntimeDownload, output: output)
+                                     allowRuntimeDownload: allowRuntimeDownload, progress: reporter, output: output)
             } catch HostAvailability.needsRuntimeDownload where !allowRuntimeDownload {
                 allowRuntimeDownload = true
             } catch HostAvailability.busy {
                 allowRuntimeDownload = false
+                reporter.show(.waitingForSlot)
                 try await Task.sleep(for: .seconds(1))
             } catch HostAvailability.unavailable(let reason) {
                 throw RemoteOperationFailure("\(host.name): \(reason)")

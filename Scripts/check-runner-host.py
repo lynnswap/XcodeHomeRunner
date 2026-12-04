@@ -126,6 +126,9 @@ signal.signal(signal.SIGINT, stop)
 signal.signal(signal.SIGTERM, stop)
 pending = Path('pid.pending')
 pending.write_text(json.dumps({'pid':os.getpid(), 'group':os.getpgrp(),
+                              'developerDirectory':os.environ.get('DEVELOPER_DIR'),
+                              'pinsXcode':os.environ.get('XCODE_RUNNER_GITHUB_XCODE_PINNED'),
+                              'githubJob':os.environ.get('XCODE_RUNNER_GITHUB_JOB'),
                               'storage':os.environ.get('XCODE_RUNNER_HOST_STORAGE_DIRECTORY'),
                               'hostRoot':os.environ.get('XCODE_RUNNER_HOST_ROOT')}))
 pending.replace('pid.json')
@@ -133,7 +136,7 @@ while True: time.sleep(1)
 ''')
     (directory / 'fixture-job.sh').write_text('''#!/bin/bash
 trap 'kill -INT "$PID"' TERM INT
-python3 worker.py &
+"${FIXTURE_PYTHON:-python3}" worker.py &
 PID=$!
 wait "$PID"
 trap - TERM INT
@@ -353,6 +356,100 @@ with tempfile.TemporaryDirectory(prefix='RunnerHost pause ') as temporary:
         finally:
             stop_host(watched.process, runners)
             watched.close()
+
+# GitHub jobs use the Xcode recorded with their labels even when discovery would now select another toolchain.
+for remove_xcode, wide_environment in ((None, False), (None, True), ('before-acquire', False), ('during-jit', False)):
+    with tempfile.TemporaryDirectory(prefix='RunnerHost Xcode ') as temporary:
+        root = Path(temporary)
+        home = root/'home'
+        host_root = home/'Library/Application Support/XcodeRunnerKit'
+        runners = home/'Library/XcodeRunnerKit/runners'
+        runners.mkdir(parents=True)
+        tools = root/'Fixture Xcode.app/Contents/Developer/usr/bin'
+        tools.mkdir(parents=True)
+        developer = tools.parents[1].resolve()
+        for name, script in {
+            'xcrun': 'tool="$1"; shift; exec "$(dirname "$0")/$tool" "$@"',
+            'xcodebuild': '''if [ "$1" = -version ]; then
+    printf "Xcode 27.2\\nBuild version 27B48\\n"
+else
+    printf 'Fixture build selected %s\\n' "$DEVELOPER_DIR"
+fi''',
+            'simctl': """echo '{"runtimes":[{"identifier":"com.apple.CoreSimulator.SimRuntime.iOS-27-2","version":"27.2","isAvailable":true}]}'""",
+        }.items():
+            (tools/name).write_text('#!/bin/sh\n' + script + '\n')
+            (tools/name).chmod(0o755)
+
+        runner = fixture(runners, 'xcode')
+        registration_path = runner/'.xcode-home-runner-job.json'
+        registration = json.loads(registration_path.read_text())
+        runtime = 'ios-simulator-27.2'
+        registration.update(labels=['fixture', 'xcode-27.2', runtime], developerDirectory=str(developer))
+        registration_path.write_text(json.dumps(registration))
+        (runner/'no-work').touch()
+        (runner/'required-label').write_text(runtime)
+        if wide_environment:
+            environment_bytes = 'DEVELOPER_DIR=/different-xcode\r\nOTHER=kept\r\n'.encode('utf-16')
+            expected_environment = '\r\nOTHER=kept\r\n'.encode('utf-16')
+        else:
+            expected_environment = b'\r\n\xef\xbb\xbfDEVELOPER_DIR=/copied-snippet\r\nOTHER=kept\xff\r\n'
+            environment_bytes = b'DEVELOPER_DIR=/different-xcode' + expected_environment
+        (runner/'.env').write_bytes(environment_bytes)
+        env = {**os.environ, 'HOME': str(home), 'DEVELOPER_DIR': str(root/'Unavailable selection'),
+               'FIXTURE_PYTHON': str(Path(sys.executable).resolve())}
+        with (root/'host.log').open('wb') as log:
+            watched = HostOutput([executable, '--host', '--home-directory', str(home)], log, env=env)
+            try:
+                wait_for(lambda:(runner/'subscribed').exists(), 'Xcode runner did not connect')
+                routing = runner/'routing-labels'
+                assert json.loads(routing.read_text()) == registration['labels']
+                if remove_xcode == 'before-acquire':
+                    (tools/'xcodebuild').unlink()
+                elif remove_xcode == 'during-jit':
+                    (runner/'remove-xcode-at-jit').write_text(str(tools/'xcodebuild'))
+                (runner/'no-work').unlink()
+                if remove_xcode:
+                    wait_for(lambda:json.loads(routing.read_text()) == ['fixture'], 'Unavailable Xcode labels were retained')
+                    if remove_xcode == 'before-acquire':
+                        assert not (runner/'acquired').exists(), 'An offer for the unavailable runtime was acquired'
+                    else:
+                        assert (runner/'removed-jit-runner').exists(), 'The unused JIT runner was retained'
+                        assert not (runner/'pid.json').exists(), 'A worker started after Xcode disappeared during JIT setup'
+                    (runner/'required-label').write_text('fixture')
+                wait_for(lambda:(runner/'pid.json').exists(), 'The eligible job did not start')
+                if not remove_xcode:
+                    worker = json.loads((runner/'pid.json').read_text())
+                    assert worker['developerDirectory'] == str(developer)
+                    assert (runner/'.xcode-home-runner-job/.env').read_bytes() == expected_environment
+                if not remove_xcode and not wide_environment:
+                    # A hosted xcode-runner command ignores changes to the host default and honors workflow env.
+                    defaults = host_root/'JobDefaults'
+                    defaults.mkdir()
+                    (defaults/'options.json').write_text(json.dumps({
+                        'local': {'buildSettings': [], 'environment': [{
+                            'id': '00000000-0000-0000-0000-000000000001', 'isEnabled': True,
+                            'name': 'DEVELOPER_DIR', 'value': env['DEVELOPER_DIR'],
+                        }]},
+                        'inherited': {'buildSettings': [], 'environment': []},
+                    }))
+                    explicit = root/'Workflow Xcode.app/Contents/Developer'
+                    shutil.copytree(developer, explicit)
+                    command = [cli, 'build', '--package', scripts.parent/'Tests/Fixtures/BuildProbe',
+                               '--scheme', 'BuildProbe', '--output-directory', root/'Build logs']
+                    job_env = {**env, 'GITHUB_ACTIONS': 'true', 'GITHUB_REPOSITORY_ID': '1',
+                               'XCODE_RUNNER_GITHUB_JOB': worker['githubJob'],
+                               'XCODE_RUNNER_GITHUB_XCODE_PINNED': worker['pinsXcode'],
+                               'XCODE_RUNNER_HOST_ROOT': worker['hostRoot'],
+                               'XCODE_RUNNER_HOST_STORAGE_DIRECTORY': worker['storage'],
+                               'XCODE_RUNNER_HOST_EXECUTABLE': executable}
+                    for selection in (developer, explicit):
+                        build = subprocess.run(command, env={**job_env, 'DEVELOPER_DIR': str(selection)},
+                                               capture_output=True, text=True, timeout=HANG_LIMIT)
+                        assert build.returncode == 0, (build.stdout, build.stderr)
+                        assert f'Fixture build selected {selection}' in build.stdout, build.stdout
+            finally:
+                stop_host(watched.process, runners)
+                watched.close()
 
 # With one direct build in the pool, a GitHub offer remains unacquired. Disconnecting drains an accepted job.
 with tempfile.TemporaryDirectory(prefix='RunnerHost admission ') as temporary:

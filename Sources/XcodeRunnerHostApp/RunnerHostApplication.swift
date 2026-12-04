@@ -774,6 +774,25 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
         return Array(members.prefix(Int(count) / MemoryLayout<Int32>.stride))
     }
 
+    private struct GitHubXcodeChanged: Error {}
+
+    private func githubXcode(for registration: RunnerDirectory.JobRegistration) async throws -> RunnerEnvironment.Xcode? {
+        guard registration.labels.contains(where: RunnerEnvironment.requiresSelectedXcode) else { return nil }
+        let includeRuntimes = registration.labels.contains(where: RunnerEnvironment.isSimulatorLabel)
+        do {
+            if let directory = registration.developerDirectory {
+                return try await RunnerEnvironment.probeXcode(in: directory, includeRuntimes: includeRuntimes)
+            }
+            // Registrations made before Xcode was saved with the labels can use only labels verified on this Mac.
+            let selection = try settings.optionsForJobs().values(for: .environment)["DEVELOPER_DIR"]
+                ?? installation.developerDirectory()?.path(percentEncoded: false)
+            return try await RunnerEnvironment.selectedXcode(selection: selection, includeRuntimes: includeRuntimes)
+        } catch {
+            try Task.checkCancellation()
+            return nil
+        }
+    }
+
     private func listen(_ directory: RunnerDirectory, registration: RunnerDirectory.JobRegistration) async {
         while !Task.isCancelled && !settings.isPaused {
             do {
@@ -788,13 +807,26 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
                 }
                 let grant = try await renew()
                 let name = registration.name
+                let xcode = try await githubXcode(for: registration)
+                let supported = xcode?.routingLabels ?? []
+                let labels = registration.labels.filter { !RunnerEnvironment.requiresSelectedXcode($0) || supported.contains($0) }
+                let advertisedXcodeLabels = Set(labels.filter(RunnerEnvironment.requiresSelectedXcode))
+                let registeredXcodeLabels = Set(registration.labels.filter(RunnerEnvironment.requiresSelectedXcode))
+                let pinnedDeveloperDirectory = advertisedXcodeLabels.isEmpty ? nil : xcode?.developerDirectory
+                let validateXcode: @MainActor @Sendable () async throws -> Void = {
+                    let current = try await self.githubXcode(for: registration)
+                    if registeredXcodeLabels.intersection(current?.routingLabels ?? []) != advertisedXcodeLabels
+                        || (pinnedDeveloperDirectory != nil && current?.developerDirectory != pinnedDeveloperDirectory) {
+                        throw GitHubXcodeChanged()
+                    }
+                }
                 let set: GitHubRunnerScaleSet
                 do {
                     // Unlinking must drain an in-flight creation before looking up and deleting its scale set.
                     try Task.checkCancellation()
                     try settings.github.reservations.begin(directory, installation: installation)
                     defer { settings.github.reservations.finish(directory.url) }
-                    set = try await GitHubRunnerScaleSet.connect(grant: grant, name: name, labels: registration.labels,
+                    set = try await GitHubRunnerScaleSet.connect(grant: grant, name: name, labels: labels,
                                                                owner: name, sessionFile: directory.url.appending(path: ".xcode-home-runner-session.json"),
                                                                renewGrant: renew, transport: transport)
                 }
@@ -812,6 +844,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
                         guard !self.installation.isPaused(), try !directory.isRemoved(),
                               try directory.unregisteringRepository() == nil else { throw CancellationError() }
                         _ = try await self.authorization(registration.repositoryID, access)
+                        try await validateXcode()
                         try Task.checkCancellation()
                     }, begin: {
                         guard try directory.jobRegistration() == registration else { throw CancellationError() }
@@ -823,7 +856,12 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
                     }, run: { slot, registered in
                         let configuration = try await set.configuration(name: name, workFolder: workFolder)
                         registered(configuration.runner.id)
-                        do { try await self.serve(directory.url, configuration: configuration.encodedJITConfig, slot: slot) }
+                        do {
+                            let runtime = try await Self.jobRuntime(in: directory.url, pinsXcode: pinnedDeveloperDirectory != nil)
+                            if pinnedDeveloperDirectory != nil { try await validateXcode() }
+                            try await self.launchJob(runtime, name: directory.name, configuration: configuration.encodedJITConfig,
+                                                     slot: slot, pinnedDeveloperDirectory: pinnedDeveloperDirectory)
+                        }
                         catch {
                             let original = error
                             do { try await Task { try await set.removeRunner(configuration.runner.id) }.value }
@@ -839,6 +877,9 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
                     throw original
                 }
                 try await set.close()
+            } catch is GitHubXcodeChanged {
+                // Reconnect with the labels that the saved Xcode still supports.
+                continue
             } catch {
                 if Task.isCancelled || settings.isPaused { break }
                 if runners[directory.url]?.state != .failed {
@@ -852,14 +893,9 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
         runners[directory.url]?.state = .stopped
     }
 
-    private func serve(_ directory: URL, configuration: String, slot: Int32) async throws {
-        let runtime = try await Self.jobRuntime(in: directory)
-        try await launchJob(runtime, name: directory.lastPathComponent, configuration: configuration, slot: slot)
-    }
-
     /// The official run script keeps its self-updates here. JIT credentials must never replace the registration
     /// that the managing host uses to identify this work directory.
-    @concurrent private static func jobRuntime(in directory: URL) async throws -> URL {
+    @concurrent private static func jobRuntime(in directory: URL, pinsXcode: Bool) async throws -> URL {
         let files = FileManager.default
         let runtime = directory.appending(path: ".xcode-home-runner-job")
         if !files.fileExists(atPath: runtime.path) {
@@ -883,7 +919,14 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
         }
         for name in [".path", ".env"] {
             let target = runtime.appending(path: name)
-            do { try Data(contentsOf: directory.appending(path: name)).write(to: target, options: .atomic) }
+            do {
+                var data = try Data(contentsOf: directory.appending(path: name))
+                if pinsXcode, name == ".env" {
+                    // Runner.Listener loads .env after inheriting the service's environment.
+                    data = removingDeveloperDirectory(from: data)
+                }
+                try data.write(to: target, options: .atomic)
+            }
             catch CocoaError.fileReadNoSuchFile {
                 do { try files.removeItem(at: target) } catch CocoaError.fileNoSuchFile { }
             }
@@ -891,7 +934,44 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
         return runtime
     }
 
-    private func launchJob(_ directory: URL, name: String, configuration: String, slot: Int32) async throws {
+    private nonisolated static func removingDeveloperDirectory(from data: Data) -> Data {
+        // .NET's reader accepts these BOMs and defaults to UTF-8. Match encoded keys and
+        // line endings so that the listener still decodes every other value itself.
+        let formats: [(bom: [UInt8], encoding: String.Encoding, unitSize: Int)] = [
+            ([0xff, 0xfe, 0, 0], .utf32LittleEndian, 4),
+            ([0, 0, 0xfe, 0xff], .utf32BigEndian, 4),
+            ([0xff, 0xfe], .utf16LittleEndian, 2),
+            ([0xfe, 0xff], .utf16BigEndian, 2),
+            ([0xef, 0xbb, 0xbf], .utf8, 1),
+        ]
+        let (bom, encoding, unitSize) = formats.first { data.starts(with: $0.bom) } ?? ([], .utf8, 1)
+        guard let key = "DEVELOPER_DIR=".data(using: encoding),
+              let lf = "\n".data(using: encoding), let cr = "\r".data(using: encoding) else { return data }
+
+        var result = Data(bom)
+        var lineStart = data.startIndex + bom.count
+        var cursor = lineStart
+        while cursor + unitSize <= data.endIndex {
+            var end = cursor + unitSize
+            let unit = data[cursor..<end]
+            if unit == lf || unit == cr {
+                if unit == cr, end + unitSize <= data.endIndex, data[end..<(end + unitSize)] == lf {
+                    end += unitSize
+                }
+                let line = data[lineStart..<end]
+                // Keep the line break so that removing the first key cannot turn a later BOM
+                // into the file's encoding marker.
+                result.append(line.starts(with: key) ? data[cursor..<end] : line)
+                lineStart = end
+            }
+            cursor = end
+        }
+        let tail = data[lineStart...]
+        if !tail.starts(with: key) { result.append(tail) }
+        return result
+    }
+
+    private func launchJob(_ directory: URL, name: String, configuration: String, slot: Int32, pinnedDeveloperDirectory: String?) async throws {
         let log = logs.appending(path: name + ".log")
         let descriptor = open(log.path(percentEncoded: false), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0o600)
         guard descriptor >= 0 else {
@@ -906,11 +986,13 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
         options.inheritOwnership(lockDescriptor, slot)
         options.teardownSequence = [.gracefulShutDown(allowedDurationToNextStep: .seconds(50))]
         var jobEnvironment = environment
-        // A shell job can still run when saved Xcode settings are unreadable. Managed Xcode commands
-        // report their own configuration errors when the workflow actually invokes them.
-        let jobXcode = try? settings.optionsForJobs().values(for: .environment)["DEVELOPER_DIR"]
-        if let developer = jobXcode ?? (try? installation.developerDirectory()?.path) {
-            jobEnvironment["DEVELOPER_DIR"] = developer
+        if let pinnedDeveloperDirectory {
+            jobEnvironment["DEVELOPER_DIR"] = pinnedDeveloperDirectory
+            jobEnvironment["XCODE_RUNNER_GITHUB_XCODE_PINNED"] = "1"
+        } else {
+            // A shell job can still run when saved Xcode settings are unreadable.
+            let jobXcode = try? settings.optionsForJobs().values(for: .environment)["DEVELOPER_DIR"]
+            jobEnvironment["DEVELOPER_DIR"] = jobXcode ?? (try? installation.developerDirectory()?.path(percentEncoded: false))
         }
         jobEnvironment["ACTIONS_RUNNER_INPUT_JITCONFIG"] = configuration
         defer { serviceGroups[name] = nil }

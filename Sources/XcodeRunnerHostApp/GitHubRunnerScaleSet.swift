@@ -49,17 +49,14 @@ package struct GitHubRunnerScaleSet: Sendable {
         let id: Int
         let labels: [Label]
 
-        func matches(_ definition: Definition) -> Bool {
-            Set(labels.map { $0.name.lowercased() }) == Set(definition.labels.map { $0.name.lowercased() })
-        }
+        var routingLabels: Set<String> { Set(labels.map { $0.name.lowercased() }) }
     }
 
     private struct ScaleSetActivity: Decodable {
         struct Counts: Decodable {
             let totalAvailableJobs, totalAcquiredJobs, totalAssignedJobs, totalRunningJobs, totalRegisteredRunners: Int
-            var isIdle: Bool {
-                totalAvailableJobs == 0 && totalAcquiredJobs == 0 && totalAssignedJobs == 0
-                    && totalRunningJobs == 0 && totalRegisteredRunners == 0
+            var hasClaimsOrRunners: Bool {
+                totalAcquiredJobs != 0 || totalAssignedJobs != 0 || totalRunningJobs != 0 || totalRegisteredRunners != 0
             }
         }
         let statistics: Counts
@@ -82,6 +79,7 @@ package struct GitHubRunnerScaleSet: Sendable {
     }
     private let id: Int
     private let needsLabelRefresh: Bool
+    private let hasStaleXcodeLabels: Bool
     private let sessionFile: URL
     private struct SavedSession: Codable { let set: Int; let session: UUID }
     let session: Session
@@ -132,23 +130,43 @@ package struct GitHubRunnerScaleSet: Sendable {
     ) async throws -> Self {
         let credentials = try await credentials(repository: grant.repository, registrationToken: grant.registrationToken, transport: transport)
         let sets = credentials.url.appending(path: "_apis/runtime/runnerscalesets")
+        let runners = credentials.url.appending(path: "_apis/distributedtask/pools/0/agents")
         let auth = "Bearer " + credentials.token
         let definition = Definition(name: name, labels: labels.map { Label(name: $0) })
+        let desiredLabels = Set(labels.map { $0.lowercased() })
         var needsLabelRefresh = false
+        var hasStaleXcodeLabels = false
         var existing = try await find(name, at: sets, authorization: auth, transport: transport)
-        if let found = existing, !found.matches(definition) {
+        if let found = existing, found.routingLabels != desiredLabels {
             let url = versioned(sets.appending(path: String(found.id)))
-            let updated: ScaleSet = try await json(url, method: "PATCH", authorization: auth,
-                body: JSONEncoder().encode(definition), transport: transport)
-            if !updated.matches(definition) {
-                // GitHub can return success while retaining the original routing labels. A host reconnects
-                // after each job, so an existing assignment can finish before we replace its scale set.
-                let activity: ScaleSetActivity = try await json(url.appending(queryItems: [.init(name: "includeStatistics", value: "true")]),
-                    authorization: auth, transport: transport)
-                if activity.statistics.isIdle {
+            let removesXcodeLabels = found.routingLabels.subtracting(desiredLabels).contains(where: RunnerEnvironment.requiresSelectedXcode)
+            let needsReplacement: Bool
+            if removesXcodeLabels {
+                // Even a successful PATCH would leave this set's earlier assignments in its queue.
+                needsReplacement = true
+            } else {
+                let updated: ScaleSet = try await json(url, method: "PATCH", authorization: auth,
+                    body: JSONEncoder().encode(definition), transport: transport)
+                needsReplacement = updated.routingLabels != desiredLabels
+            }
+            if needsReplacement {
+                let statisticsURL = url.appending(queryItems: [.init(name: "includeStatistics", value: "true")])
+                var activity: ScaleSetActivity = try await json(statisticsURL, authorization: auth, transport: transport)
+                if removesXcodeLabels, activity.statistics.totalRegisteredRunners > 0, activity.statistics.totalRunningJobs == 0,
+                   let orphan = try await findRunner(name, scaleSet: found.id, at: runners, credentials: credentials, transport: transport) {
+                    // The local ownership lock outlives the worker. Its previous unused JIT registration
+                    // can survive a host crash, and stale labels prevent creating another worker to reclaim it.
+                    try await removeRunner(orphan.id, at: runners, token: credentials.token, transport: transport)
+                    activity = try await json(statisticsURL, authorization: auth, transport: transport)
+                }
+                // Available offers are unclaimed. Stale Xcode offers cannot be drained by running them.
+                if !activity.statistics.hasClaimsOrRunners && (activity.statistics.totalAvailableJobs == 0 || removesXcodeLabels) {
                     try await delete(url, token: credentials.token, transport: transport)
                     existing = nil
-                } else { needsLabelRefresh = true }
+                } else {
+                    needsLabelRefresh = true
+                    hasStaleXcodeLabels = removesXcodeLabels
+                }
             }
         }
         let id: Int
@@ -193,8 +211,9 @@ package struct GitHubRunnerScaleSet: Sendable {
                     method: "PATCH", authorization: "Bearer " + credentials.token, transport: transport)
             }
         }
-        return Self(id: id, needsLabelRefresh: needsLabelRefresh, sessionFile: sessionFile, session: session, endpoint: endpoint,
-                    runnersURL: credentials.url.appending(path: "_apis/distributedtask/pools/0/agents"),
+        return Self(id: id, needsLabelRefresh: needsLabelRefresh, hasStaleXcodeLabels: hasStaleXcodeLabels,
+                    sessionFile: sessionFile, session: session, endpoint: endpoint,
+                    runnersURL: runners,
                     admin: admin, queue: queue, transport: transport)
     }
 
@@ -232,7 +251,7 @@ package struct GitHubRunnerScaleSet: Sendable {
         let jobs = Jobs(pool: pool, set: self, workerIsRunning: workerIsRunning, authorize: { try await whileAuthorized(.acceptJob) }, begin: begin, finish: finish, run: run)
         try await withTaskCancellationHandler {
             do {
-                try await jobs.receive([], statistics: session.statistics, recovering: true)
+                if !hasStaleXcodeLabels { try await jobs.receive([], statistics: session.statistics, recovering: true) }
                 var last: Int?
                 var retryUntil: ContinuousClock.Instant?
                 while !jobs.ended {
@@ -256,7 +275,9 @@ package struct GitHubRunnerScaleSet: Sendable {
                         let events = body.isEmpty ? [] : try JSONDecoder().decode([Offer].self, from: Data(body.utf8))
                         if jobs.holdsSlot, !jobs.started, try workerIsRunning() { jobs.workerStarted() }
                         if let assigned = message.statistics?.totalAssignedJobs { jobs.observeDemand(assigned) }
-                        try await jobs.receive(events, statistics: message.statistics)
+                        // A recovered assignment may be described only by an aggregate count. Launching any
+                        // worker here could pick up a job that matched an unavailable Xcode or runtime.
+                        if !hasStaleXcodeLabels { try await jobs.receive(events, statistics: message.statistics) }
                         try await acknowledge(message.messageId)
                         last = message.messageId
                         retryUntil = nil
@@ -515,24 +536,32 @@ package struct GitHubRunnerScaleSet: Sendable {
         do { return try await admin.perform { credentials in try await Self.json(url, method: "POST", authorization: "Bearer " + credentials.token, body: body, transport: transport) } }
         catch GitHubError.response(status: 409, message: _) {
             // The host's ownership lock outlives its helpers. A previous process can leave an unused JIT registration.
-            let list: Listing<Runner> = try await admin.perform { credentials in
-                try await Self.json(Self.versioned(runnersURL).appending(queryItems: [.init(name: "agentName", value: name)]),
-                    authorization: "Bearer " + credentials.token, transport: transport)
+            let orphan = try await admin.perform { credentials in
+                try await Self.findRunner(name, scaleSet: id, at: runnersURL, credentials: credentials, transport: transport)
             }
-            guard let runner = list.value.first(where: { $0.runnerScaleSetId == id }) else {
+            guard let orphan else {
                 throw HostSettingsError("Another runner already uses the GitHub job runner name \(name).")
             }
-            try await removeRunner(runner.id)
+            try await removeRunner(orphan.id)
             return try await admin.perform { credentials in try await Self.json(url, method: "POST", authorization: "Bearer " + credentials.token, body: body, transport: transport) }
         }
     }
 
     func removeRunner(_ id: Int) async throws {
-        do {
-            try await admin.perform { credentials in
-                try await Self.delete(Self.versioned(runnersURL.appending(path: String(id))), token: credentials.token, transport: transport)
-            }
+        try await admin.perform { credentials in
+            try await Self.removeRunner(id, at: runnersURL, token: credentials.token, transport: transport)
         }
+    }
+
+    private static func findRunner(_ name: String, scaleSet: Int, at runners: URL, credentials: Credentials,
+                                   transport: GitHubClient.Transport) async throws -> Runner? {
+        let list: Listing<Runner> = try await json(versioned(runners).appending(queryItems: [.init(name: "agentName", value: name)]),
+            authorization: "Bearer " + credentials.token, transport: transport)
+        return list.value.first { $0.runnerScaleSetId == scaleSet }
+    }
+
+    private static func removeRunner(_ id: Int, at runners: URL, token: String, transport: GitHubClient.Transport) async throws {
+        do { try await delete(versioned(runners.appending(path: String(id))), token: token, transport: transport) }
         catch GitHubError.response(status: 404, message: _) { }
     }
 
