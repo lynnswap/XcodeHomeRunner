@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from execution_pool_probe import build_execution_pool_probe
 
 scripts = Path(__file__).resolve().parent
@@ -127,46 +128,78 @@ with tempfile.TemporaryDirectory(prefix="Host storage concurrent initialization 
                 process.wait(timeout=HANG_LIMIT)
 
 
-with tempfile.TemporaryDirectory(prefix="host-package-failure-") as temporary:
+with tempfile.TemporaryDirectory(prefix="Host package failure ") as temporary:
     root = Path(temporary)
     layout = json.loads(configure(root / "home", root / "storage").stdout)
     package = root / "Probe"
     sources = package / "Sources/Probe"
     sources.mkdir(parents=True)
     (sources / "Probe.swift").write_text("public struct Probe {}\n")
-    repository = "example-owner/FixtureDependency"
+    # SwiftPM records release fingerprints by URL outside the checkout.
+    repository = f"example-{uuid.uuid4().hex[:16]}/FixtureDependency"
     url = f"https://github.com/{repository}.git"
-    (package / "Package.swift").write_text(f'''// swift-tools-version: 6.4
+    manifest = package / "Package.swift"
+    manifest.write_text(f'''// swift-tools-version: 6.4
 import PackageDescription
-let package = Package(name: "Probe", dependencies: [.package(url: "{url}", from: "1.0.0")],
+let package = Package(name: "Probe", products: [.library(name: "Probe", targets: ["Probe"])],
+    dependencies: [.package(url: "{url}", from: "1.0.0")],
     targets: [.target(name: "Probe", dependencies: [.product(name: "FixtureDependency", package: "FixtureDependency")])])
 ''')
     # Xcode and SwiftPM run normally. Only Git's transport for the fixture URL is replaced.
     transport = root / "git-failure"
     transport.write_text('#!/bin/sh\nprintf "%s\\n" "$FIXTURE_GIT_FAILURE" >&2\nexit 128\n')
     transport.chmod(0o700)
+    ext_command = str(transport).replace("%", "%%").replace(" ", "% ")
     # This temporary installation has no running settings service, even on a Mac with its own host.
     pool = root / "pool"
     subprocess.run([str(executable), "pool", "configure", "--pool-directory", str(pool),
                     "--maximum-concurrent-jobs", "1"], check=True, capture_output=True)
     environment = {**os.environ, "XCODE_RUNNER_HOST_STORAGE_DIRECTORY": layout["storageDirectory"],
                    "XCODE_RUNNER_HOST_ROOT": layout["hostRoot"], "GITHUB_REPOSITORY_ID": "101",
-                   "GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": f"url.ext::{transport}.insteadOf",
+                   "GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": f"url.ext::{ext_command}.insteadOf",
                    "GIT_CONFIG_VALUE_0": url, "GIT_CONFIG_KEY_1": "protocol.ext.allow", "GIT_CONFIG_VALUE_1": "always"}
     guide = f"Could not verify the private package grant for {repository}."
-    for error, expected in [("fatal: could not read Username for 'https://github.com': terminal prompts disabled", 1),
-                            (f"fatal: unable to access '{url}/': The requested URL returned error: 403", 1),
-                            ("fatal: unable to access 'https://github.com/': Could not resolve host: github.com", 0),
-                            ("remote: Repository not found.", 0)]:
-        result = subprocess.run(
-            [str(executable), "test", "--package", str(package), "--scheme", "Probe", "--pool-directory", str(pool),
+    forbidden = f"fatal: unable to access '{url}/': The requested URL returned error: 403"
+
+    def build_with_dependency(environment, *arguments):
+        return subprocess.run(
+            [str(executable), "build", "--package", str(package), "--scheme", "Probe", "--pool-directory", str(pool), *arguments,
              "--", "-scmProvider", "system", "-disablePackageRepositoryCache"],
-            env={**environment, "FIXTURE_GIT_FAILURE": error}, capture_output=True, text=True, timeout=HANG_LIMIT)
+            env=environment, capture_output=True, text=True, timeout=HANG_LIMIT)
+
+    def check_failure(result, error, expected):
         assert result.returncode == os.EX_IOERR, (result.returncode, result.stdout, result.stderr)
         log = Path(next(line[5:] for line in result.stderr.splitlines() if line.startswith("Log: "))).read_text()
         for output in (result.stdout, log):
             assert error in output and output.count(guide) == expected, output
             assert "has no private package grant" not in output, output
+
+    for error, expected in [("fatal: could not read Username for 'https://github.com': terminal prompts disabled", 1),
+                            (forbidden, 1),
+                            ("fatal: unable to access 'https://github.com/': Could not resolve host: github.com", 0),
+                            ("remote: Repository not found.", 0)]:
+        check_failure(build_with_dependency({**environment, "FIXTURE_GIT_FAILURE": error}), error, expected)
+
+    # A new version constraint has to update the existing checkout. Git's error precedes the final summary.
+    dependency = root / "FixtureDependency"
+    dependency_sources = dependency / "Sources/FixtureDependency"
+    dependency_sources.mkdir(parents=True)
+    (dependency_sources / "FixtureDependency.swift").write_text("public struct FixtureDependency {}\n")
+    (dependency / "Package.swift").write_text('''// swift-tools-version: 6.4
+import PackageDescription
+let package = Package(name: "FixtureDependency", products: [.library(name: "FixtureDependency", targets: ["FixtureDependency"])],
+    targets: [.target(name: "FixtureDependency")])
+''')
+    for arguments in [("init",), ("add", "."), ("commit", "-m", "Initial package"), ("tag", "1.0.0")]:
+        subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", *arguments],
+                       cwd=dependency, check=True, capture_output=True)
+    derived = ["--derived-data", str(root / "CachedDependencies")]
+    cached = build_with_dependency({**environment, "GIT_CONFIG_KEY_0": f"url.{dependency.as_uri()}.insteadOf"}, *derived)
+    assert cached.returncode == 0, (cached.stdout, cached.stderr)
+    manifest.write_text(manifest.read_text().replace('from: "1.0.0"', 'from: "2.0.0"'))
+    update = build_with_dependency({**environment, "FIXTURE_GIT_FAILURE": forbidden}, *derived)
+    assert update.stdout.replace("’", "'").count("Couldn't fetch updates from remote repositories:") >= 2, update.stdout
+    check_failure(update, forbidden, 1)
 
 
 with tempfile.TemporaryDirectory(prefix="Hosted CLI unavailable storage ") as temporary:
