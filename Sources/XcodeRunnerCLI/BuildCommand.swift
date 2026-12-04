@@ -184,9 +184,34 @@ struct BuildOptions: ParsableArguments {
         let configuredRunner = runner
         let packageFailure = host.map { PrivatePackageFailure(hostRoot: $0.hostRoot, quiet: request.arguments.contains("-quiet")) }
         let task = Task {
-            try await configuredRunner.run(action, request: request) { data in
-                packageFailure?.observe(data)
-                try FileHandle.standardOutput.write(contentsOf: data)
+            do {
+                let result = try await configuredRunner.run(action, request: request) { data in
+                    packageFailure?.observe(data)
+                    try FileHandle.standardOutput.write(contentsOf: data)
+                }
+                print("Log: \(result.logURL.path(percentEncoded: false))")
+                print("Result bundle: \(result.resultBundleURL.path(percentEncoded: false))")
+            } catch let failure as XcodeBuildFailure {
+                if let result = failure.result {
+                    Self.writeError("Log: " + result.logURL.path(percentEncoded: false))
+                }
+                let exitCode: Int32
+                switch failure.result?.status {
+                case .exited(let code)? where code != 0: exitCode = code
+                case .terminated(let number)?: exitCode = 128 + number
+                case .cancelled?: exitCode = 130
+                case .exited?, .executionFailed?, nil:
+                    guard failure.underlyingError is CancellationError else { throw failure }
+                    exitCode = 130
+                }
+                // An exit code alone would hide cleanup failures that need attention.
+                if !failure.cleanupErrors.isEmpty {
+                    Self.writeError("Error: " + failure.localizedDescription)
+                }
+                if let result = failure.result, case .exited(let code) = result.status, code != 0 {
+                    await packageFailure?.report(in: result.logURL)
+                }
+                throw ExitCode(exitCode)
             }
         }
         let signals = [SIGINT, SIGTERM].map { number in
@@ -199,32 +224,7 @@ struct BuildOptions: ParsableArguments {
         defer {
             for source in signals { source.cancel() }
         }
-        do {
-            let result = try await task.value
-            print("Log: \(result.logURL.path(percentEncoded: false))")
-            print("Result bundle: \(result.resultBundleURL.path(percentEncoded: false))")
-        } catch let failure as XcodeBuildFailure {
-            if let result = failure.result {
-                Self.writeError("Log: " + result.logURL.path(percentEncoded: false))
-            }
-            let exitCode: Int32
-            switch failure.result?.status {
-            case .exited(let code)? where code != 0: exitCode = code
-            case .terminated(let number)?: exitCode = 128 + number
-            case .cancelled?: exitCode = 130
-            case .exited?, .executionFailed?, nil:
-                guard failure.underlyingError is CancellationError else { throw failure }
-                exitCode = 130
-            }
-            // An exit code alone would hide cleanup failures that need attention.
-            if !failure.cleanupErrors.isEmpty {
-                Self.writeError("Error: " + failure.localizedDescription)
-            }
-            if let result = failure.result, case .exited(let code) = result.status, code != 0 {
-                await packageFailure?.report(in: result.logURL)
-            }
-            throw ExitCode(exitCode)
-        }
+        try await task.value
     }
 
     /// Replaces this process with the app, which sends the checkout to the host and shows the operation's output.

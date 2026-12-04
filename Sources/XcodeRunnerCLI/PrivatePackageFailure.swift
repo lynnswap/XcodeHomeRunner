@@ -37,13 +37,7 @@ final class PrivatePackageFailure: Sendable {
         let relayOrigins = [startingRelayOrigin, Self.relayOrigin(at: hostRoot)].compactMap { $0 }
         guard let failures = try? await Self.failedRepositories(in: log, relayOrigins: relayOrigins) else { return }
         let repositories = failures.repositories.values.sorted { $0.repository < $1.repository }
-        let grants: [String: Bool]? = if repositories.isEmpty {
-            nil
-        } else {
-            try? await HostSettingsBridge.request(
-                .packageGrants(hostRoot: hostRoot.path(percentEncoded: false), repositories: repositories.map(\.repository)), timeout: 6
-            ).packageGrants
-        }
+        let grants = await verifyGrants(for: repositories.map(\.repository))
         guard !Task.isCancelled else { return }
         var messages = repositories.compactMap { failure -> String? in
             let granted = grants?[failure.repository]
@@ -68,6 +62,22 @@ final class PrivatePackageFailure: Sendable {
         // Diagnostics are best effort. A settings or file error must not replace the build failure.
         try? Self.append(data, to: log)
         Self.writeLive(data)
+    }
+
+    private func verifyGrants(for repositories: [String]) async -> [String: Bool]? {
+        guard !repositories.isEmpty, !Task.isCancelled else { return nil }
+        // A cancelled build can stop waiting without holding up its exit while the XPC request times out.
+        let (responses, reply) = AsyncStream<[String: Bool]?>.makeStream()
+        let lookup = Task {
+            let response = try? await HostSettingsBridge.request(
+                .packageGrants(hostRoot: hostRoot.path(percentEncoded: false), repositories: repositories), timeout: 6
+            )
+            reply.yield(response?.packageGrants)
+            reply.finish()
+        }
+        defer { lookup.cancel() }
+        var iterator = responses.makeAsyncIterator()
+        return await iterator.next() ?? nil
     }
 
     private static func writeLive(_ data: Data) {
