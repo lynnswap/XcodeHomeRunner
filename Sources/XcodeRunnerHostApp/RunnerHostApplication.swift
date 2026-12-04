@@ -959,7 +959,9 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
                     end += unitSize
                 }
                 let line = data[lineStart..<end]
-                if !line.starts(with: key) { result.append(line) }
+                // Keep the line break so that removing the first key cannot turn a later BOM
+                // into the file's encoding marker.
+                result.append(line.starts(with: key) ? data[cursor..<end] : line)
                 lineStart = end
             }
             cursor = end

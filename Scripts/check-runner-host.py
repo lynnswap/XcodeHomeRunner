@@ -390,10 +390,10 @@ fi''',
         (runner/'required-label').write_text(runtime)
         if wide_environment:
             environment_bytes = 'DEVELOPER_DIR=/different-xcode\r\nOTHER=kept\r\n'.encode('utf-16')
-            expected_environment = 'OTHER=kept\r\n'.encode('utf-16')
+            expected_environment = '\r\nOTHER=kept\r\n'.encode('utf-16')
         else:
-            expected_environment = b'\xef\xbb\xbfOTHER=kept\xff\r\n'
-            environment_bytes = expected_environment[:3] + b'DEVELOPER_DIR=/different-xcode\r\n' + expected_environment[3:]
+            expected_environment = b'\r\n\xef\xbb\xbfDEVELOPER_DIR=/copied-snippet\r\nOTHER=kept\xff\r\n'
+            environment_bytes = b'DEVELOPER_DIR=/different-xcode' + expected_environment
         (runner/'.env').write_bytes(environment_bytes)
         env = {**os.environ, 'HOME': str(home), 'DEVELOPER_DIR': str(root/'Unavailable selection'),
                'FIXTURE_PYTHON': str(Path(sys.executable).resolve())}
