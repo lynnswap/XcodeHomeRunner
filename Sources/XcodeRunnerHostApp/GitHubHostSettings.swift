@@ -38,7 +38,6 @@ final class GitHubHostSettings {
     private let authentication: GitHubAuthentication
     @ObservationIgnored private var packageAccess: GitHubPackageAccess?
     @ObservationIgnored private var packageUpdate: Task<Void, Never>?
-    @ObservationIgnored private var packageSave: Task<PackageAccessSave, any Error>?
     private var packageAccessReport: GitHubReport.PackageAccess = .available([])
 
     private let client: GitHubClient
@@ -156,29 +155,23 @@ final class GitHubHostSettings {
     }
 
     func savePackageAccess(_ edits: [PackageAccessEdit]) async throws -> PackageAccessSave {
-        // Deliver one saved revision before accepting the next edit from Settings or the CLI.
-        while let pending = packageSave { _ = await pending.result }
-        let save = Task {
-            defer { packageSave = nil }
-            try requireManagingPackageAccess()
-            var names = try packageRepositories()
-            for edit in edits {
-                if case .add(let name) = edit, !PackageFetch.validRepository(name) {
-                    throw HostSettingsError("Enter a GitHub repository as OWNER/REPO.")
-                }
-                edit.applying(to: &names)
+        // Publish the grant before waiting for a relay or runner. Each runner reconciles with the latest file.
+        try requireManagingPackageAccess()
+        var names = try packageRepositories()
+        for edit in edits {
+            if case .add(let name) = edit, !PackageFetch.validRepository(name) {
+                throw HostSettingsError("Enter a GitHub repository as OWNER/REPO.")
             }
-            names.sort()
-            try FileManager.default.createDirectory(at: installation.hostRoot, withIntermediateDirectories: true)
-            try JSONEncoder().encode(names).write(to: installation.packageRepositories, options: .atomic)
-            packageAccessReport = .available(names)
-            await preparePackageAccess()
-            let deliveryErrors = await pairedMacs?.distributePackages() ?? []
-            let errors = [packageAccessError].compactMap { $0 } + deliveryErrors
-            return PackageAccessSave(repositories: names, deliveryErrors: errors)
+            edit.applying(to: &names)
         }
-        packageSave = save
-        return try await save.value
+        names.sort()
+        try FileManager.default.createDirectory(at: installation.hostRoot, withIntermediateDirectories: true)
+        try JSONEncoder().encode(names).write(to: installation.packageRepositories, options: .atomic)
+        packageAccessReport = .available(names)
+        await preparePackageAccess()
+        let deliveryErrors = await pairedMacs?.distributePackages() ?? []
+        let errors = [packageAccessError].compactMap { $0 } + deliveryErrors
+        return PackageAccessSave(repositories: names, deliveryErrors: errors)
     }
 
     func routePackages(_ names: [String], from manager: UUID) async throws {

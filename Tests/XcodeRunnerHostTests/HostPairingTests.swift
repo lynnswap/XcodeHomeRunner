@@ -225,6 +225,48 @@ struct HostPairingTests {
         await macs.shutDown()
     }
 
+    @Test func packageRevocationIsSavedWhileAnEarlierDeliveryWaits() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let manager = managedMac(at: root.appending(path: "Manager"))
+        let worker = managedMac(at: root.appending(path: "Worker"))
+        worker.github.enablePackageAccess(on: worker.installation)
+        let macs = manager.managedMacs
+        let mac = try await pair(macs, with: worker.management)
+        let requested = AsyncStream<Void>.makeStream()
+        let release = AsyncStream<Void>.makeStream()
+        let runner = try await listener(key: mac.pairing.symmetricKey, identity: mac.id.uuidString) { request, reply, _ in
+            if case .syncPackageRepositories(let names) = request {
+                if !names.isEmpty {
+                    requested.continuation.yield(())
+                    for await _ in release.stream {}
+                }
+                try await worker.github.routePackages(names, from: mac.id)
+            }
+            try await reply(await worker.answer(.read))
+        }
+        defer {
+            release.continuation.finish()
+            runner.task.cancel()
+        }
+        await macs.checkStatus(of: mac.id, at: runner.endpoint)
+        let name = "owner/Library"
+        let add = Task { await manager.github.changePackageAccess(.add(name)) }
+        var arrivals = requested.stream.makeAsyncIterator()
+        _ = await arrivals.next()
+        let remove = Task { await manager.github.changePackageAccess(.remove(name)) }
+        try await waitUntil { try manager.github.packageRepositories().isEmpty }
+        release.continuation.finish()
+        _ = await add.value
+        guard case .packageRepositories([]) = await remove.value else {
+            throw HostSettingsError("The runner did not acknowledge the revocation.")
+        }
+        #expect(worker.github.packageRouting == .applied([]))
+        await worker.github.shutDown()
+        await worker.management.shutDown()
+        await macs.shutDown()
+    }
+
     @Test(arguments: [false, true])
     func dispatchReconcilesChangesMadeDuringEitherSettingsWrite(initialPackageReadFails: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
@@ -621,6 +663,9 @@ struct HostPairingTests {
         try JSONEncoder().encode([name]).write(to: host.installation.packageRepositories, options: .atomic)
         await host.managedMacs.checkStatus(of: mac.id, at: try local(runner.management.managementPort))
         #expect(runner.github.packageRouting == .applied([name]))
+        let reopened = OverviewModel(settings: host, addMac: {})
+        await reopened.watch()
+        #expect(reopened.packageRepositories == [name])
         await runner.github.shutDown()
         await runner.management.shutDown()
         await host.managedMacs.shutDown()

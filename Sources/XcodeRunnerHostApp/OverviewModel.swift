@@ -322,8 +322,11 @@ final class OverviewModel: PaneSaving {
         if case .thisMac(let settings) = source { settings.managedMacs.message } else { nil }
     }
 
-    /// Reads a host's settings every few seconds until the task is cancelled. This Mac's settings need no reading.
+    /// Reads the local grants on entry and watches a remote host until the task is cancelled.
     func watch() async {
-        if case .host(let hosts, let host) = source { await hosts.watchSettings(of: host.id) }
+        switch source {
+        case .thisMac(let settings): settings.github.reloadPackageAccess()
+        case .host(let hosts, let host): await hosts.watchSettings(of: host.id)
+        }
     }
 }
