@@ -183,8 +183,15 @@ struct BuildOptions: ParsableArguments {
         }
         let configuredRunner = runner
         let task = Task {
-            try await configuredRunner.run(action, request: request) { data in
-                try FileHandle.standardOutput.write(contentsOf: data)
+            do {
+                return try await configuredRunner.run(action, request: request) { data in
+                    try FileHandle.standardOutput.write(contentsOf: data)
+                }
+            } catch let failure as XcodeBuildFailure {
+                if let host, let result = failure.result, case .exited(let code) = result.status, code != 0 {
+                    await PrivatePackageFailure.report(in: result.logURL, hostRoot: host.hostRoot)
+                }
+                throw failure
             }
         }
         let signals = [SIGINT, SIGTERM].map { number in

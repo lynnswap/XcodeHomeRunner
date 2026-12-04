@@ -713,6 +713,11 @@ struct HostPairingTests {
             try await host.managedMacs.answerPackageRequest(request, from: mac.pairing, reply: reply, next: next)
         }
         defer { server.cancel() }
+        let grants = HostLinkRequest.packageGrants([name, "owner/Missing"])
+        guard case .packageGrants(let statuses) = try await HostLink.send(
+            grants, to: endpoint, key: mac.pairing.symmetricKey, identity: mac.id.uuidString
+        ) else { throw HostSettingsError("The managing host did not answer the grant lookup.") }
+        #expect(statuses == [name: true, "owner/Missing": false])
         let body = Data((0..<(96 * 1024)).map { UInt8(truncatingIfNeeded: $0) })
         let source = root.appending(path: "request")
         try body.write(to: source)

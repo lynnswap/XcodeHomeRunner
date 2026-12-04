@@ -49,6 +49,29 @@ struct HostSettingsBridgeTests {
         #expect(history.samples == [first, next])
     }
 
+    @Test func packageGrantLookupReadsTheInstallingHostsSavedGrants() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let installation = HostInstallation(homeDirectory: root)
+        let settings = host(installation)
+        let (server, connection) = serve(settings)
+        defer {
+            connection.invalidate()
+            server.stop()
+        }
+
+        let request = HostSettingsBridgeRequest.packageGrants(
+            hostRoot: installation.hostRoot.path, repositories: ["owner/Library", "owner/Missing"]
+        )
+        let grants = installation.packageRepositories
+        try FileManager.default.createDirectory(at: installation.hostRoot, withIntermediateDirectories: true)
+        try JSONEncoder().encode(["Owner/library", "owner/Unrelated"]).write(to: grants)
+        #expect(try await self.request(request, over: connection).packageGrants == ["owner/Library": true, "owner/Missing": false])
+
+        try Data("invalid".utf8).write(to: grants, options: .atomic)
+        #expect(try await self.request(request, over: connection).packageGrants == nil)
+    }
+
     @Test func commandsReadAndChangeTheHostAsADashboardDoes() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

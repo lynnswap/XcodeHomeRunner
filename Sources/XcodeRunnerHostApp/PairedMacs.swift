@@ -569,6 +569,12 @@ final class PairedMacs: MacList {
             catch { try await reply(.refused(error.localizedDescription)) }
             return
         }
+        if case .packageGrants(let repositories) = request {
+            let answer: HostLinkReply
+            do { answer = .packageGrants(try owner.github.savedPackageGrants(for: repositories)) }
+            catch { answer = .refused(error.localizedDescription) }
+            return try await reply(answer)
+        }
         guard case .fetchPackage(let fetch) = request else {
             return try await reply(.refused("Runners can only fetch approved packages here."))
         }
@@ -1512,7 +1518,7 @@ extension HostLinkRequest {
     /// it, which can take a download or a call to GitHub.
     @MainActor var replyTimeout: Duration {
         switch self {
-        case .settings(.read), .github(.read):
+        case .settings(.read), .github(.read), .packageGrants:
             HostLink.requestTimeout
         case .settings, .syncJobOptions, .syncPackageRepositories, .github, .packageAccess, .runnerAdmission, .fetchPackage, .packageData, .packageEnd:
             PairedMacs.changeTimeout
