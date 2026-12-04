@@ -160,6 +160,8 @@ let package = Package(name: "Probe", products: [.library(name: "Probe", targets:
                    "GIT_CONFIG_VALUE_0": url, "GIT_CONFIG_KEY_1": "protocol.ext.allow", "GIT_CONFIG_VALUE_1": "always"}
     guide = f"Could not verify the private package grant for {repository}."
     forbidden = f"fatal: unable to access '{url}/': The requested URL returned error: 403"
+    rpc_forbidden = "error: RPC failed; HTTP 403 curl 22 The requested URL returned error: 403"
+    relay_reason = "The host has not allowed this package repository."
 
     def build_with_dependency(environment, *arguments, quiet=False):
         return subprocess.run(
@@ -178,6 +180,8 @@ let package = Package(name: "Probe", products: [.library(name: "Probe", targets:
 
     for error, expected in [("fatal: could not read Username for 'https://github.com': terminal prompts disabled", 1),
                             (forbidden, 1),
+                            (rpc_forbidden, 0),
+                            (f"fatal: remote error: {relay_reason}", 0),
                             ("fatal: unable to access 'https://github.com/': Could not resolve host: github.com", 0),
                             (f"fatal: repository '{url}/' not found", 0)]:
         check_failure(build_with_dependency({**environment, "FIXTURE_GIT_FAILURE": error}), error, expected)
@@ -210,8 +214,9 @@ let package = Package(name: "{name}", products: [.library(name: "{name}", target
     loopback_error = forbidden.replace("https://github.com/", loopback)
     check_failure(build_with_dependency({**environment, "FIXTURE_GIT_FAILURE": loopback_error}, *derived), loopback_error, 0)
     relay_metadata = Path(layout["hostRoot"]) / "github-packages.json"
-    relay_metadata.write_text(json.dumps({"origin": loopback}))
+    relay_metadata.write_text(json.dumps({"origin": loopback, "repositories": [repository]}))
     check_failure(build_with_dependency({**environment, "FIXTURE_GIT_FAILURE": loopback_error}, *derived), loopback_error, 1)
+    check_failure(build_with_dependency({**environment, "FIXTURE_GIT_FAILURE": rpc_forbidden}), rpc_forbidden, 1)
 
     spare = make_dependency("SpareDependency")
     spare_url = url.replace("FixtureDependency.git", "SpareDependency.git")
@@ -231,7 +236,7 @@ let package = Package(name: "{name}", products: [.library(name: "{name}", target
     assert f"Updating from {url}" in ambiguous.stdout and f"Updating from {spare_url}" in ambiguous.stdout, ambiguous.stdout
     check_failure(ambiguous, authentication, 0, unidentified=1)
     relay_status = loopback_error.replace("403", "502")
-    rejection = "remote: The host has not allowed this package repository.\n" + relay_status
+    rejection = f"remote: {relay_reason}\n{relay_status}"
     rejected = build_with_dependency({**environment, **spare_rewrite, "FIXTURE_GIT_FAILURE": rejection}, *derived)
     check_failure(rejected, relay_status, 1)
     quiet = build_with_dependency({**environment, **spare_rewrite, "FIXTURE_GIT_FAILURE": forbidden}, *derived, quiet=True)
