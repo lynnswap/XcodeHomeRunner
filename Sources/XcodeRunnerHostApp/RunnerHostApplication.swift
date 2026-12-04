@@ -820,7 +820,8 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
     private func listen(_ directory: RunnerDirectory, registration: RunnerDirectory.JobRegistration) async {
         let kind = registration.workloadLabel.flatMap(RunnerWorkload.init(rawValue:)) ?? .simulator
         while !Task.isCancelled && !settings.isPaused {
-            let trace = GitHubJobTimeline.Context(timeline: githubTimeline, repositoryID: registration.repositoryID, workload: kind)
+            let trace = GitHubJobTimeline.Context(timeline: githubTimeline, repositoryID: registration.repositoryID,
+                                                  workload: kind, listener: .init(name: registration.name))
             trace.record(.listenerConnecting)
             do {
                 struct WorkSettings: Decodable { let workFolder: String }

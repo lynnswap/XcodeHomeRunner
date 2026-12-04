@@ -531,6 +531,7 @@ with tempfile.TemporaryDirectory(prefix='RunnerHost admission ') as temporary:
             (home/'disconnected').touch()
             second = fixture(runners, 'next')
             (second/'unused-worker').touch()
+            (second/'assigned').touch()
             try:
                 fcntl.flock(slot, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
@@ -558,6 +559,14 @@ with tempfile.TemporaryDirectory(prefix='RunnerHost admission ') as temporary:
             (second/'withdrawn').touch()
             wait_for(lambda:not alive(unused_pid), 'An unused worker kept its slot after GitHub withdrew the job')
             wait_for(reclaim_slot, 'The withdrawn job left its host slot occupied')
+            wait_for(lambda:any(record['event'] == 'admissionEnded' and record.get('repositoryID') == second_id
+                                for record in timeline_records()), 'The timeline did not record the withdrawn assignment')
+            second_records = [record for record in timeline_records() if record.get('repositoryID') == second_id]
+            unavailable = next(record for record in second_records if record['event'] == 'listenerUnavailable')
+            assigned = next(record for record in second_records if record['event'] == 'assignmentReceived')
+            ended = next(record for record in second_records if record['event'] == 'admissionEnded')
+            assert unavailable['listener']['name'] == assigned['listener']['name']
+            assert assigned['runnerRequestID'] == 0 and ended['jobID'] == assigned['jobID']
         finally:
             stop_host(host, runners)
 

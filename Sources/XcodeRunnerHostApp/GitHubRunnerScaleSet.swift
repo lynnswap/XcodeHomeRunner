@@ -115,7 +115,6 @@ package struct GitHubRunnerScaleSet: Sendable {
         struct Reference: Decodable { let id: Int }
     }
     private let id: Int
-    private let name: String
     private let labels: [String]
     private let needsLabelRefresh: Bool
     private let hasStaleXcodeLabels: Bool
@@ -253,7 +252,7 @@ package struct GitHubRunnerScaleSet: Sendable {
             }
         }
         let observedLabels = existing == nil ? scaleSet.labels : updatedLabels ?? scaleSet.labels
-        return Self(id: id, name: name, labels: observedLabels.map(\.name).sorted(),
+        return Self(id: id, labels: observedLabels.map(\.name).sorted(),
                     needsLabelRefresh: needsLabelRefresh, hasStaleXcodeLabels: hasStaleXcodeLabels,
                     sessionFile: sessionFile, session: session, endpoint: endpoint,
                     runnersURL: runners,
@@ -293,7 +292,9 @@ package struct GitHubRunnerScaleSet: Sendable {
         run: @escaping @MainActor @Sendable (Int32, @MainActor @Sendable (Int) -> Void, @MainActor @Sendable () -> Void) async throws -> Void
     ) async throws {
         var trace = context
-        trace.listener = .init(scaleSetID: id, name: name, sessionID: session.sessionId, labels: labels)
+        trace.listener.scaleSetID = id
+        trace.listener.sessionID = session.sessionId
+        trace.listener.labels = labels
         trace.record(.sessionOpened) {
             $0.assignedJobs = session.statistics?.totalAssignedJobs
             $0.availableJobs = session.statistics?.totalAvailableJobs
@@ -338,7 +339,11 @@ package struct GitHubRunnerScaleSet: Sendable {
                     } catch {
                         try Task.checkCancellation()
                         guard jobs.holdsSlot, !jobs.ended else { throw error }
-                        if jobs.started || (try? workerIsRunning()) == true { throw error }
+                        if jobs.started { throw error }
+                        if (try? workerIsRunning()) == true {
+                            jobs.workerStarted()
+                            throw error
+                        }
                         // Keep reading withdrawals while a JIT runner is starting. If the queue stays
                         // unreachable for a minute, retire the unused worker and reconnect.
                         let deadline = retryUntil ?? ContinuousClock.now.advanced(by: .seconds(60))
@@ -376,6 +381,7 @@ package struct GitHubRunnerScaleSet: Sendable {
         var holdsSlot = false
         var ended = false
         private var request: Int64?
+        private var jobID: UUID?
         private var runnerID: Int?
         private(set) var started = false
         private var wasAssigned = false
@@ -463,7 +469,10 @@ package struct GitHubRunnerScaleSet: Sendable {
             let completed = Set(events.filter { $0.messageType == "JobCompleted" }.compactMap(\.runnerRequestId))
             let assigned = events.first { $0.messageType == "JobAssigned" && $0.runnerRequestId.map { !completed.contains($0) } == true }
             if current != nil {
-                if request == nil { request = assigned?.runnerRequestId }
+                if let assigned, request == nil || (request != 0 && request == assigned.runnerRequestId) {
+                    request = assigned.runnerRequestId
+                    jobID = jobID ?? assigned.details?.jobId
+                }
                 if assigned != nil || (statistics?.totalAssignedJobs ?? 0) > 0 { wasAssigned = true }
                 for event in events where event.messageType == "JobStarted" && ((runnerID != nil && event.runnerId == runnerID) || (request != nil && request == event.runnerRequestId)) {
                     request = event.runnerRequestId
@@ -477,11 +486,12 @@ package struct GitHubRunnerScaleSet: Sendable {
                 return
             }
             if statistics.map({ $0.totalAssignedJobs > 0 }) ?? (assigned != nil) {
-                start(assigned?.runnerRequestId, source: assigned == nil ? .assignmentCount : .assignment)
+                start(assigned?.runnerRequestId, jobID: assigned?.details?.jobId,
+                      source: assigned == nil ? .assignmentCount : .assignment)
             } else if let offer = events.first(where: {
                 $0.messageType == "JobAvailable" && $0.runnerRequestId.map { !completed.contains($0) } == true
-            })?.runnerRequestId {
-                start(offer, source: .offer)
+            }), let id = offer.runnerRequestId {
+                start(id, jobID: offer.details?.jobId, source: .offer)
             } else if (statistics?.totalAvailableJobs ?? 0) > 0 || (recovering && statistics == nil) {
                 // Acknowledging an availability notification does not acquire its job. GitHub keeps the
                 // outstanding offers here, including offers this host saw before a pause or restart.
@@ -494,9 +504,10 @@ package struct GitHubRunnerScaleSet: Sendable {
             await current?.value
         }
 
-        private func start(_ id: Int64?, source: GitHubJobTimeline.AdmissionSource) {
+        private func start(_ id: Int64?, jobID: UUID? = nil, source: GitHubJobTimeline.AdmissionSource) {
             let assigned = source == .assignment || source == .assignmentCount
             request = id
+            self.jobID = jobID
             wasAssigned = assigned
             trace.record(.admissionQueued) {
                 identify(&$0)
@@ -549,6 +560,7 @@ package struct GitHubRunnerScaleSet: Sendable {
 
         private func identify(_ entry: inout GitHubJobTimeline.Entry) {
             entry.runnerRequestID = request
+            entry.jobID = jobID
             entry.runnerID = runnerID
         }
     }

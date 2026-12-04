@@ -60,7 +60,7 @@ struct GitHubClientTests {
         let timeline = GitHubJobTimeline(logsDirectory: directory)
         await #expect(throws: CancellationError.self) {
             try await set.listen(pool: HostExecutionPool(directory: directory),
-                trace: .init(timeline: timeline, repositoryID: 1, workload: .simulator),
+                trace: .init(timeline: timeline, repositoryID: 1, workload: .simulator, listener: .init(name: "runner")),
                 hasCapacity: { capacity.offered.contains("runner") }, workerIsRunning: { false },
                 whileAuthorized: { _ in throw CancellationError() },
                 begin: { Issue.record("A discarded response started admission") }, finish: {},
@@ -123,7 +123,7 @@ struct GitHubClientTests {
         if hasActiveRunner {
             let timeline = GitHubJobTimeline(logsDirectory: directory)
             try await set.listen(pool: HostExecutionPool(directory: directory),
-                trace: .init(timeline: timeline, repositoryID: 1, workload: .simulator),
+                trace: .init(timeline: timeline, repositoryID: 1, workload: .simulator, listener: .init(name: "runner")),
                 hasCapacity: { true }, workerIsRunning: { false },
                 whileAuthorized: { #expect($0 == .checkConnection) },
                 begin: { Issue.record("Unexpected reservation during label migration") }, finish: {},

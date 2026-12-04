@@ -462,14 +462,16 @@ Read the previous file first when the wait crosses a rotation.
    or `jobStarted` entries by `workflowRunID` when GitHub includes it. Use
    `repositoryID`, `listener.scaleSetID`, and a nonzero `runnerRequestID` to
    follow the request across sessions. If the request ID is zero or missing,
-   use `jobID`, when present, to match GitHub events. For an assignment reported
-   only as a count, follow `listener.sessionID` to the JIT `runnerID` on
+   use `jobID`, when present, to match the offer or assignment to admission.
+   For an assignment reported only as a count, follow `listener.sessionID`
+   to the JIT `runnerID` on
    `runnerLaunched` and use that runner ID to match pickup. Several jobs can
    share a workflow run ID. The scale-set request ID and job UUID are separate
    from the job ID in the Actions REST API.
 2. Before the first offer or assignment, check `listener.labels` or the
    scale-set `listener.name` used in `runs-on`, and look for `pollSent` records
-   with positive `capacity`.
+   with positive `capacity`. Connection attempts include `listener.name` even
+   if the host cannot open a GitHub session.
    Match `pollResponded` by `pollID` for a successful HTTP response. A cancelled,
    failed, or outstanding poll leaves delivery uncertain. For zero capacity,
    `capacityReason` distinguishes a label refresh from a scale set the pool did

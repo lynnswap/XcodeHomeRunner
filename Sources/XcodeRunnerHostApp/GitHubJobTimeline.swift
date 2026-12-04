@@ -41,10 +41,10 @@ final class GitHubJobTimeline: Sendable {
     }
 
     struct Listener: Encodable, Sendable {
-        let scaleSetID: Int
         let name: String
-        let sessionID: UUID
-        let labels: [String]
+        var scaleSetID: Int?
+        var sessionID: UUID?
+        var labels: [String]?
     }
 
     enum AdmissionSource: String, Encodable, Sendable {
@@ -85,7 +85,7 @@ final class GitHubJobTimeline: Sendable {
         let repositoryID: Int
         let workload: RunnerWorkload
         let connectionID = UUID()
-        var listener: Listener?
+        var listener: Listener
 
         func record(_ event: Event, _ update: (inout Entry) -> Void = { _ in }) {
             var entry = Entry(event: event, workload: workload.rawValue, repositoryID: repositoryID,
