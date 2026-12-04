@@ -49,7 +49,7 @@ def run(engine, checkout, output, file, event, repository, sha, ref, base, prese
                 '--env-file', '/dev/null', '--var-file', '/dev/null',
                 '--secret-file', '/dev/null', '--input-file', '/dev/null']
         if not plan:
-            args.extend(['--rm', '--artifact-server-path', str(job / 'artifacts'), '--artifact-server-addr', '127.0.0.1',
+            args.extend(['--artifact-server-path', str(job / 'artifacts'), '--artifact-server-addr', '127.0.0.1',
                          '--artifact-server-port', '0'])
         for key, value in {'GITHUB_REPOSITORY': repository, 'SHA_REF': sha, 'GITHUB_REF': ref,
                            'GITHUB_BASE_REF': base if event.startswith('pull_request') else '',
@@ -73,7 +73,6 @@ def run(engine, checkout, output, file, event, repository, sha, ref, base, prese
             log_line = 1
             for line in child.stdout:
                 message = line.rstrip()
-                body = message
                 try:
                     record = json.loads(line)
                 except ValueError:
@@ -81,6 +80,8 @@ def run(engine, checkout, output, file, event, repository, sha, ref, base, prese
                 else:
                     name = record.get('job', '').strip()
                     body = str(record.get('msg', '')).rstrip()
+                    if not record.get('raw_output') and body.startswith('Error while stop job container:'):
+                        teardown_failed = True
                     message = ('[' + name + '] ' if name else '') + body
                     if name:
                         job_id = record.get('jobID') or name
@@ -108,8 +109,6 @@ def run(engine, checkout, output, file, event, repository, sha, ref, base, prese
                                 job_result.pop('logLine', None)
                 if message.startswith(('Error:', 'panic:')):
                     failure = message[:480]
-                if body.startswith('Error while stop job container:'):
-                    teardown_failed = True
                 if presentation == 'verbose' or (plan and message.startswith(('Error:', 'panic:'))):
                     print(message, flush=True)
                 print(message, file=log, flush=True)

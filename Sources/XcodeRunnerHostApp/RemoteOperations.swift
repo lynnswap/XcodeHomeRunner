@@ -123,6 +123,7 @@ final class RemoteOperations {
         }
         do {
             try await Self.receiveCheckout(into: checkout, archive: folder.appending(path: "files.tar"), lease: descriptor, next: next)
+            try await operationStorage.recordWorkflowStart(folders)
         } catch let left as DashboardLeft {
             for message in await operationStorage.finish(folders) { print(message) }
             throw left.reason
@@ -380,7 +381,7 @@ private actor RemoteOperationStorage {
         let output: Folder
         let record: URL
         let lease: FileHandle
-        let workflowBoot: String?
+        let isWorkflow: Bool
     }
 
     struct Folder: Codable, Sendable {
@@ -422,7 +423,7 @@ private actor RemoteOperationStorage {
     func prepare(in storage: HostInstallation.Storage, repository: String, workflow: Bool) async throws -> Allocation {
         let record = records.appending(path: UUID().uuidString)
         try files.createDirectory(at: record, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        var receipt = Receipt(unfinishedWorkflowBoot: workflow ? Self.bootSession ?? "" : nil)
+        var receipt = Receipt()
         do {
             guard let lease = try lock(record, exclusive: false) else { throw POSIXError(.EBUSY) }
             defer { withExtendedLifetime(lease) {} }
@@ -451,7 +452,7 @@ private actor RemoteOperationStorage {
                 let output = try create(in: storage.directory, components: ["Build", "Remote", UUID().uuidString],
                                         beforePublishing: recordFolder)
                 return Allocation(checkout: checkout, output: output, record: record, lease: lease,
-                                  workflowBoot: receipt.unfinishedWorkflowBoot)
+                                  isWorkflow: workflow)
             } catch {
                 // Keep the lock while rolling back the directories this attempt made.
                 let failures = await clean(receipt.folders, record: record)
@@ -465,6 +466,12 @@ private actor RemoteOperationStorage {
 
     private func save(_ receipt: Receipt, in record: URL) throws {
         try JSONEncoder().encode(receipt).write(to: record.appending(path: "folders.json"), options: .atomic)
+    }
+
+    func recordWorkflowStart(_ allocation: Allocation) throws {
+        guard allocation.isWorkflow else { return }
+        let receipt = Receipt(folders: [allocation.checkout, allocation.output], unfinishedWorkflowBoot: Self.bootSession ?? "")
+        try save(receipt, in: allocation.record)
     }
 
     private func lock(_ record: URL, exclusive: Bool = true) throws -> FileHandle? {
@@ -483,7 +490,7 @@ private actor RemoteOperationStorage {
     func finish(_ allocation: Allocation, workflowMayHaveStarted: Bool = false) async -> [String] {
         do {
             let folders = [allocation.checkout, allocation.output]
-            if workflowMayHaveStarted, allocation.workflowBoot != nil, !workflowCompleted(in: allocation.record) {
+            if workflowMayHaveStarted, allocation.isWorkflow, !workflowCompleted(in: allocation.record) {
                 try allocation.lease.close()
                 return ["\(HostPane.macName) deferred workflow cleanup until the Mac restarts because native steps may still be running."]
             }
