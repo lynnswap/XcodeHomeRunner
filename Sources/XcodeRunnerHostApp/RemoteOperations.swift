@@ -145,7 +145,8 @@ final class RemoteOperations {
                 do {
                     let completed = try await Self.execute(
                         operation, in: checkout, output: output, tool: executable, arguments: arguments, environment: environment,
-                        slot: operation.workflow == nil ? slot : nil, lease: descriptor, runner: runner, reply: reply
+                        slot: operation.workflow == nil ? slot : nil, lease: descriptor, runner: runner,
+                        workflowCompletion: folders.record.appending(path: "workflow-complete"), reply: reply
                     )
                     return .ran(.success(completed))
                 } catch {
@@ -293,7 +294,7 @@ final class RemoteOperations {
     /// Runs the command in the checkout and sends its output, its exit status, and its log and result bundles.
     @concurrent private nonisolated static func execute(
         _ operation: RemoteOperation, in checkout: URL, output: URL, tool: URL, arguments: [String], environment: [String: String], slot: Int32?,
-        lease: Int32, runner: String?, reply: @Sendable (HostLinkReply) async throws -> Void
+        lease: Int32, runner: String?, workflowCompletion: URL, reply: @Sendable (HostLinkReply) async throws -> Void
     ) async throws -> Bool {
         var options = PlatformOptions()
         // Asked to end, the tool stops its build, returns its Simulator, and frees its place in the job limit.
@@ -347,7 +348,7 @@ final class RemoteOperations {
             }
         }
         // A workflow engine that exits abnormally can leave native step groups running.
-        let workflowCompleted = operation.workflow == nil || command.terminationStatus.isSuccess
+        let workflowCompleted = operation.workflow == nil || FileManager.default.fileExists(atPath: workflowCompletion.path)
         guard !results.isEmpty else { return workflowCompleted }
         let archive = try await Subprocess.run(
             .path("/usr/bin/tar"), arguments: .init(["-cf", "-", "--no-mac-metadata", "--no-xattrs", "-C", output.path(percentEncoded: false)] + results),

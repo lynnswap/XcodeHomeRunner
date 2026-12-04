@@ -49,7 +49,7 @@ def run(engine, checkout, output, file, event, repository, sha, ref, base, prese
                 '--env-file', '/dev/null', '--var-file', '/dev/null',
                 '--secret-file', '/dev/null', '--input-file', '/dev/null']
         if not plan:
-            args.extend(['--artifact-server-path', str(job / 'artifacts'), '--artifact-server-addr', '127.0.0.1',
+            args.extend(['--rm', '--artifact-server-path', str(job / 'artifacts'), '--artifact-server-addr', '127.0.0.1',
                          '--artifact-server-port', '0'])
         for key, value in {'GITHUB_REPOSITORY': repository, 'SHA_REF': sha, 'GITHUB_REF': ref,
                            'GITHUB_BASE_REF': base if event.startswith('pull_request') else '',
@@ -69,9 +69,11 @@ def run(engine, checkout, output, file, event, repository, sha, ref, base, prese
             jobs = {}
             recent = {}
             failure = None
+            teardown_failed = False
             log_line = 1
             for line in child.stdout:
                 message = line.rstrip()
+                body = message
                 try:
                     record = json.loads(line)
                 except ValueError:
@@ -106,11 +108,17 @@ def run(engine, checkout, output, file, event, repository, sha, ref, base, prese
                                 job_result.pop('logLine', None)
                 if message.startswith(('Error:', 'panic:')):
                     failure = message[:480]
+                if body.startswith('Error while stop job container:'):
+                    teardown_failed = True
                 if presentation == 'verbose' or (plan and message.startswith(('Error:', 'panic:'))):
                     print(message, flush=True)
                 print(message, file=log, flush=True)
                 log_line += message.count("\n") + 1
             status = child.wait()
+            # act reports jobResult after its complete-job teardown, even for unsuccessful jobs.
+            workflow_finished = (status >= 0 and not teardown_failed
+                                 and (status == 0 or jobs)
+                                 and all(j['status'] in ('success', 'failure') for j in jobs.values()))
             if plan and status and not failure:
                 print(f'The workflow planner exited with status {status}.', file=sys.stderr)
             if not plan and not status and not jobs:
@@ -133,6 +141,11 @@ def run(engine, checkout, output, file, event, repository, sha, ref, base, prese
         if failure and not any(j['status'] == 'failure' for j in jobs.values()):
             summary['message'] = failure
         (job / 'summary.json').write_text(json.dumps(summary, ensure_ascii=False) + '\n')
+        if workflow_finished and (lease_path := os.environ.get('XCODE_RUNNER_REMOTE_OPERATION_LEASE')):
+            try:
+                Path(lease_path).with_name('workflow-complete').touch()
+            except OSError as error:
+                print(f'Could not record workflow teardown: {error}', file=sys.stderr)
     return status
 
 
