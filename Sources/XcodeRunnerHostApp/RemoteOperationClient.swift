@@ -326,6 +326,26 @@ final class RemoteOperationProgress: Sendable {
     }
 }
 
+/// Writes terminal progress without making the job wait for the stderr reader.
+private final class RemoteOperationProgressOutput: Sendable {
+    private let queue = DispatchQueue(label: "xcode-runner.progress")
+    private let writes = DispatchGroup()
+    private let available = DispatchSemaphore(value: 8)
+
+    func write(_ message: String) {
+        guard available.wait(timeout: .now()) == .success else { return }
+        queue.async(group: writes) {
+            defer { self.available.signal() }
+            try? FileHandle.standardError.write(contentsOf: Data("\(message)\n".utf8))
+        }
+    }
+
+    func finish() {
+        // Give pending lines time to reach a reader without holding up the result.
+        _ = writes.wait(timeout: .now() + .milliseconds(100))
+    }
+}
+
 /// Runs a build or test of a checkout on a host that this Mac shows.
 enum RemoteOperationClient {
     /// Finds the service that a host advertises for its pairing with this Mac.
@@ -506,8 +526,13 @@ enum RemoteOperationClient {
                 throw RemoteOperationFailure("Pair a host in XcodeHomeRunner to run this checkout, or pass --local.")
             }
             let checkout = try await Checkout.containing(.currentDirectory())
+            // This process serves one CLI invocation. A handler lets a closed progress pipe report a write
+            // error, and exec restores the default signal disposition for subprocesses.
+            signal(SIGPIPE) { _ in }
+            let progress = RemoteOperationProgressOutput()
+            defer { progress.finish() }
             return try await run(
-                command, in: checkout, host: host, outputDirectory: outputDirectory, endpoint: find, progress: writeProgress
+                command, in: checkout, host: host, outputDirectory: outputDirectory, endpoint: find, progress: progress.write
             ) { try FileHandle.standardOutput.write(contentsOf: $0) }
         } catch {
             // The shell's status for a command that an interrupt ended.
@@ -521,23 +546,6 @@ enum RemoteOperationClient {
                 try? FileHandle.standardError.write(contentsOf: Data("Error: \(error.localizedDescription)\n".utf8))
             }
             return EXIT_FAILURE
-        }
-    }
-
-    private static func writeProgress(_ message: String) {
-        // An agent may stop reading progress while it still waits for the result on stdout.
-        let stderr = FileHandle.standardError
-        let descriptor = stderr.fileDescriptor
-        let previous = fcntl(descriptor, F_GETNOSIGPIPE)
-        guard previous >= 0, fcntl(descriptor, F_SETNOSIGPIPE, 1) == 0 else { return }
-        // The shell may have redirected both streams to the same pipe.
-        defer { _ = fcntl(descriptor, F_SETNOSIGPIPE, previous) }
-        // Skip progress when an open pipe has no room.
-        let flags = fcntl(descriptor, F_GETFL)
-        guard flags >= 0, fcntl(descriptor, F_SETFL, flags | O_NONBLOCK) == 0 else { return }
-        defer { _ = fcntl(descriptor, F_SETFL, flags) }
-        Data("\(message)\n".utf8).withUnsafeBytes { bytes in
-            _ = Darwin.write(descriptor, bytes.baseAddress, bytes.count)
         }
     }
 
