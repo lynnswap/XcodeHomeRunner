@@ -1,4 +1,5 @@
 import Darwin
+import Dispatch
 import Foundation
 import Synchronization
 import XcodeRunnerHostSupport
@@ -66,9 +67,17 @@ final class PrivatePackageFailure: Sendable {
         let data = Data(("\n" + messages.joined(separator: "\n") + "\n").utf8)
         // Diagnostics are best effort. A settings or file error must not replace the build failure.
         try? Self.append(data, to: log)
-        // Xcode has exited. If a log consumer leaves during the lookup, still return Xcode's exit status.
+        Self.writeLive(data)
+    }
+
+    private static func writeLive(_ data: Data) {
+        // Keep the result available even if the reader has closed the pipe or is waiting for this process to exit.
         signal(SIGPIPE, SIG_IGN)
-        try? FileHandle.standardOutput.write(contentsOf: data)
+        let write = DispatchGroup()
+        DispatchQueue.global().async(group: write) {
+            try? FileHandle.standardOutput.write(contentsOf: data)
+        }
+        _ = write.wait(timeout: .now() + .milliseconds(100))
     }
 
     private static func diagnostic(for failure: Failure, granted: Bool?) -> String {
@@ -78,7 +87,7 @@ final class PrivatePackageFailure: Sendable {
         case false?:
             "The managing host has no private package grant for \(repository). If this is an intended private dependency, add it under Private Package Access in Settings on the host or its paired dashboard, then retry. Run `xcode-runner host settings package-access add \(repository) --local` on the managing host or `xcode-runner host settings package-access add \(repository)` on its paired dashboard."
         case true?:
-            "The managing host grants private package access to \(repository). Check the GitHub App installation and its Contents: read permission, and verify the managing host is signed in to GitHub. If the dependency URL uses different capitalization, use the spelling from Private Package Access so Git can route it through the host."
+            "The managing host grants private package access to \(repository). Check the GitHub App installation and its Contents: read permission, and verify the managing host is signed in to GitHub. Use a URL starting with https://github.com/ and match the repository spelling saved in Private Package Access so Git can route it through the host."
         case nil:
             "Could not verify the private package grant for \(repository). Check Private Package Access in Settings on the managing host or its paired dashboard."
         }
@@ -255,7 +264,7 @@ final class PrivatePackageFailure: Sendable {
             }
             if let name = repository(in: url) {
                 self = .named(name)
-            } else if url == "https://github.com" || url == "https://github.com/" {
+            } else if let github = githubURL(url), github.percentEncodedPath.isEmpty || github.percentEncodedPath == "/" {
                 self = .hostOnly
             } else {
                 self = .other
@@ -277,9 +286,17 @@ final class PrivatePackageFailure: Sendable {
     }
 
     private static func repository(in url: Substring) -> String? {
-        guard let match = url.wholeMatch(of: #/https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?/#),
+        guard let github = githubURL(url),
+              let match = github.percentEncodedPath.wholeMatch(of: #/\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?/#),
               match.1 != ".", match.1 != "..", match.2 != ".", match.2 != ".." else { return nil }
         return "\(match.1)/\(match.2)"
+    }
+
+    private static func githubURL(_ url: Substring) -> URLComponents? {
+        guard let github = URLComponents(string: String(url)), github.scheme?.lowercased() == "https",
+              github.host?.lowercased() == "github.com", github.port == nil || github.port == 443,
+              github.user == nil, github.password == nil, github.query == nil, github.fragment == nil else { return nil }
+        return github
     }
 
     private static func isAuthenticationFailure(_ line: Substring) -> Bool {

@@ -184,16 +184,9 @@ struct BuildOptions: ParsableArguments {
         let configuredRunner = runner
         let packageFailure = host.map { PrivatePackageFailure(hostRoot: $0.hostRoot, quiet: request.arguments.contains("-quiet")) }
         let task = Task {
-            do {
-                return try await configuredRunner.run(action, request: request) { data in
-                    packageFailure?.observe(data)
-                    try FileHandle.standardOutput.write(contentsOf: data)
-                }
-            } catch let failure as XcodeBuildFailure {
-                if let result = failure.result, case .exited(let code) = result.status, code != 0 {
-                    await packageFailure?.report(in: result.logURL)
-                }
-                throw failure
+            try await configuredRunner.run(action, request: request) { data in
+                packageFailure?.observe(data)
+                try FileHandle.standardOutput.write(contentsOf: data)
             }
         }
         let signals = [SIGINT, SIGTERM].map { number in
@@ -226,6 +219,9 @@ struct BuildOptions: ParsableArguments {
             // An exit code alone would hide cleanup failures that need attention.
             if !failure.cleanupErrors.isEmpty {
                 Self.writeError("Error: " + failure.localizedDescription)
+            }
+            if let result = failure.result, case .exited(let code) = result.status, code != 0 {
+                await packageFailure?.report(in: result.logURL)
             }
             throw ExitCode(exitCode)
         }

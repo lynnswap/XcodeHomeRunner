@@ -190,6 +190,13 @@ let package = Package(name: "Probe", products: [.library(name: "Probe", targets:
         check_failure(build_with_dependency({**environment, "FIXTURE_GIT_FAILURE": error}), error, expected)
     for error in (rpc_forbidden, f"fatal: remote error: {relay_reason}"):
         check_failure(build_with_dependency({**environment, "FIXTURE_GIT_FAILURE": error}), error, 0, unknown_server=1)
+    original_manifest = manifest.read_text()
+    alternate_url = url.replace("https://github.com/", "https://GitHub.com:443/")
+    alternate_error = forbidden.replace(url, alternate_url)
+    manifest.write_text(original_manifest.replace(url, alternate_url))
+    check_failure(build_with_dependency({**environment, "GIT_CONFIG_VALUE_0": alternate_url, "FIXTURE_GIT_FAILURE": alternate_error}),
+                  alternate_error, 1)
+    manifest.write_text(original_manifest)
 
     # A new version constraint has to update the existing checkout. Git's error precedes the final summary.
     def make_dependency(name):
