@@ -462,10 +462,13 @@ Read the previous file first when the wait crosses a rotation.
    or `jobStarted` entries by `workflowRunID` when GitHub includes it. Use
    `repositoryID`, `listener.scaleSetID`, and a nonzero `runnerRequestID` to
    follow the request across sessions. If the request ID is zero or missing,
-   use `jobID`, when present, to match the offer or assignment to admission.
-   For an assignment reported only as a count, follow `listener.sessionID`
-   to the JIT `runnerID` on
-   `runnerLaunched` and use that runner ID to match pickup. Several jobs can
+   use `jobID`, when available, to match the offer or assignment to
+   `admissionQueued`. When the host admits work from an aggregate assignment
+   count, the admission record has no job ID. Use its `pollID`, when present,
+   to inspect the messages returned with that count. Follow `listener.sessionID`
+   to the JIT `runnerID` on `runnerLaunched` and match it to the runner on
+   `jobStarted`. The runner can pick up a different job from the one that
+   triggered admission. Several jobs can
    share a workflow run ID. The scale-set request ID and job UUID are separate
    from the job ID in the Actions REST API.
 2. Before the first offer or assignment, check `listener.labels` or the

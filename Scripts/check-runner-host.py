@@ -497,6 +497,8 @@ with tempfile.TemporaryDirectory(prefix='RunnerHost admission ') as temporary:
             assert offer['listener']['labels'] == ['fixture'] and offer['requestedLabels'] == ['fixture']
             assert offer['workflowRunID'] == 47 and offer['queueTime'] == '2026-01-01T12:00:00.123Z'
             assert offer['scaleSetAssignTime'] == '2026-01-01T12:01:00.000Z'
+            queued = next(record for record in records if record['event'] == 'admissionQueued')
+            assert queued['jobID'] == offer['jobID'] and queued['pollID'] == offer['pollID']
             response = next(record for record in records if record['event'] == 'pollResponded' and record['pollID'] == offer['pollID'])
             poll = next(record for record in records if record['event'] == 'pollSent' and record['pollID'] == response['pollID'])
             assert poll['capacity'] == 0 and poll['capacityReason'] == 'notSelected'
@@ -564,9 +566,14 @@ with tempfile.TemporaryDirectory(prefix='RunnerHost admission ') as temporary:
             second_records = [record for record in timeline_records() if record.get('repositoryID') == second_id]
             unavailable = next(record for record in second_records if record['event'] == 'listenerUnavailable')
             assigned = next(record for record in second_records if record['event'] == 'assignmentReceived')
+            completed = next(record for record in second_records if record['event'] == 'jobCompleted')
+            queued = next(record for record in second_records if record['event'] == 'admissionQueued')
             ended = next(record for record in second_records if record['event'] == 'admissionEnded')
             assert unavailable['listener']['name'] == assigned['listener']['name']
-            assert assigned['runnerRequestID'] == 0 and ended['jobID'] == assigned['jobID']
+            assert assigned['runnerRequestID'] == completed['runnerRequestID'] == 0
+            assert assigned['jobID'] != completed['jobID']
+            assert queued['source'] == 'assignmentCount' and 'jobID' not in queued and 'jobID' not in ended
+            assert queued['pollID'] == ended['pollID'] == assigned['pollID'] == completed['pollID']
         finally:
             stop_host(host, runners)
 

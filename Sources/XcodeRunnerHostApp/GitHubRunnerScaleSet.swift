@@ -77,6 +77,7 @@ package struct GitHubRunnerScaleSet: Sendable {
 
     private struct PolledMessage: Sendable {
         let id: Int
+        let pollID: UUID
         let events: [Offer]
         let statistics: Statistics?
     }
@@ -332,7 +333,9 @@ package struct GitHubRunnerScaleSet: Sendable {
                         if let assigned = message.statistics?.totalAssignedJobs { jobs.observeDemand(assigned) }
                         // A recovered assignment may be described only by an aggregate count. Launching any
                         // worker here could pick up a job that matched an unavailable Xcode or runtime.
-                        if !hasStaleXcodeLabels { try await jobs.receive(message.events, statistics: message.statistics) }
+                        if !hasStaleXcodeLabels {
+                            try await jobs.receive(message.events, statistics: message.statistics, pollID: message.pollID)
+                        }
                         try await acknowledge(message.id)
                         last = message.id
                         retryUntil = nil
@@ -368,6 +371,12 @@ package struct GitHubRunnerScaleSet: Sendable {
     }
 
     @MainActor @Observable fileprivate final class Jobs {
+        private struct Admission {
+            let requestID: Int64?
+            let jobID: UUID?
+            let pollID: UUID?
+        }
+
         let pool: HostExecutionPool
         let set: GitHubRunnerScaleSet
         let trace: GitHubJobTimeline.Context
@@ -381,7 +390,7 @@ package struct GitHubRunnerScaleSet: Sendable {
         var holdsSlot = false
         var ended = false
         private var request: Int64?
-        private var jobID: UUID?
+        private var admission: Admission?
         private var runnerID: Int?
         private(set) var started = false
         private var wasAssigned = false
@@ -445,7 +454,7 @@ package struct GitHubRunnerScaleSet: Sendable {
 
         func workerStarted() {
             started = true
-            trace.record(.workerObserved) { identify(&$0) }
+            trace.record(.workerObserved) { $0.runnerID = runnerID }
         }
 
         init(pool: HostExecutionPool, set: GitHubRunnerScaleSet, trace: GitHubJobTimeline.Context,
@@ -465,14 +474,11 @@ package struct GitHubRunnerScaleSet: Sendable {
 
         /// A session serves one worker. On exit a new session reads GitHub's current demand, even if
         /// individual job messages were delayed, omitted, or delivered while the worker was shutting down.
-        func receive(_ events: [Offer], statistics: Statistics?, recovering: Bool = false) async throws {
+        func receive(_ events: [Offer], statistics: Statistics?, pollID: UUID? = nil, recovering: Bool = false) async throws {
             let completed = Set(events.filter { $0.messageType == "JobCompleted" }.compactMap(\.runnerRequestId))
             let assigned = events.first { $0.messageType == "JobAssigned" && $0.runnerRequestId.map { !completed.contains($0) } == true }
             if current != nil {
-                if let assigned, request == nil || (request != 0 && request == assigned.runnerRequestId) {
-                    request = assigned.runnerRequestId
-                    jobID = jobID ?? assigned.details?.jobId
-                }
+                if request == nil { request = assigned?.runnerRequestId }
                 if assigned != nil || (statistics?.totalAssignedJobs ?? 0) > 0 { wasAssigned = true }
                 for event in events where event.messageType == "JobStarted" && ((runnerID != nil && event.runnerId == runnerID) || (request != nil && request == event.runnerRequestId)) {
                     request = event.runnerRequestId
@@ -487,15 +493,15 @@ package struct GitHubRunnerScaleSet: Sendable {
             }
             if statistics.map({ $0.totalAssignedJobs > 0 }) ?? (assigned != nil) {
                 start(assigned?.runnerRequestId, jobID: assigned?.details?.jobId,
-                      source: assigned == nil ? .assignmentCount : .assignment)
+                      source: assigned == nil ? .assignmentCount : .assignment, pollID: pollID)
             } else if let offer = events.first(where: {
                 $0.messageType == "JobAvailable" && $0.runnerRequestId.map { !completed.contains($0) } == true
             }), let id = offer.runnerRequestId {
-                start(id, jobID: offer.details?.jobId, source: .offer)
+                start(id, jobID: offer.details?.jobId, source: .offer, pollID: pollID)
             } else if (statistics?.totalAvailableJobs ?? 0) > 0 || (recovering && statistics == nil) {
                 // Acknowledging an availability notification does not acquire its job. GitHub keeps the
                 // outstanding offers here, including offers this host saw before a pause or restart.
-                if let offer = try await set.availableJob() { start(offer, source: .availableJobsLookup) }
+                if let offer = try await set.availableJob() { start(offer, source: .availableJobsLookup, pollID: pollID) }
             }
         }
 
@@ -504,10 +510,11 @@ package struct GitHubRunnerScaleSet: Sendable {
             await current?.value
         }
 
-        private func start(_ id: Int64?, jobID: UUID? = nil, source: GitHubJobTimeline.AdmissionSource) {
+        private func start(_ id: Int64?, jobID: UUID? = nil, source: GitHubJobTimeline.AdmissionSource, pollID: UUID?) {
             let assigned = source == .assignment || source == .assignmentCount
             request = id
-            self.jobID = jobID
+            // An assigned runner can pick up a different job. Keep the evidence that caused admission.
+            admission = Admission(requestID: id, jobID: jobID, pollID: pollID)
             wasAssigned = assigned
             trace.record(.admissionQueued) {
                 identify(&$0)
@@ -559,8 +566,9 @@ package struct GitHubRunnerScaleSet: Sendable {
         }
 
         private func identify(_ entry: inout GitHubJobTimeline.Entry) {
-            entry.runnerRequestID = request
-            entry.jobID = jobID
+            entry.runnerRequestID = admission?.requestID
+            entry.jobID = admission?.jobID
+            entry.pollID = admission?.pollID
             entry.runnerID = runnerID
         }
     }
@@ -620,7 +628,7 @@ package struct GitHubRunnerScaleSet: Sendable {
             let events = body.isEmpty ? [] : try JSONDecoder().decode([Offer].self, from: Data(body.utf8))
             // The capacity watcher can win the task group even after GitHub has sent this message.
             for event in events { Self.record(event, messageID: message.messageId, pollID: pollID, trace: trace) }
-            return PolledMessage(id: message.messageId, events: events, statistics: message.statistics)
+            return PolledMessage(id: message.messageId, pollID: pollID, events: events, statistics: message.statistics)
         } catch {
             if case GitHubError.response(let code, _) = error { status = code }
             trace.record(.pollInterrupted) {
