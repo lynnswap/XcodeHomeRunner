@@ -241,7 +241,7 @@ struct XcodeRunnerKitTests {
         if outcome != .externalConfiguration {
             request.compilationCache = CompilationCache(directory: root.appending(path: "CAS"))
         }
-        request.environment["OUTCOME"] = outcome.rawValue
+        request.environment = ["OUTCOME": outcome.rawValue, "XCODE_XCCONFIG_FILE": ""]
         if outcome == .cacheDisabledByArgument {
             request.arguments = ["SWIFT_ENABLE_COMPILE_CACHE=NO"]
         }

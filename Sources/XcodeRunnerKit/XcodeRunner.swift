@@ -285,7 +285,8 @@ public struct XcodeRunner: Sendable {
                             let workingDirectory = URL(
                                 filePath: commandSource.workingDirectory.path(percentEncoded: false), directoryHint: .isDirectory
                             )
-                            let original = URL(filePath: configurationOverride, relativeTo: workingDirectory).path(percentEncoded: false)
+                            let expanded = (configurationOverride as NSString).expandingTildeInPath
+                            let original = URL(filePath: expanded, relativeTo: workingDirectory).path(percentEncoded: false)
                             // An xcconfig include cannot quote these characters inside a path.
                             guard !original.contains(where: { $0 == "\"" || $0.isNewline }) else {
                                 try writeOutput(Data("\nXcodeRunner: Cannot retry with compilation caching disabled because the XCODE_XCCONFIG_FILE path cannot be included.\n".utf8))
