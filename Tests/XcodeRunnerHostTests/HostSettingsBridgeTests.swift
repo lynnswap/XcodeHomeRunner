@@ -107,6 +107,36 @@ struct HostSettingsBridgeTests {
         }
     }
 
+    @Test func statusReportsTheSelectedBuildAndHandlesOlderReports() throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let settings = host(HostInstallation(homeDirectory: root))
+        let encoder = JSONEncoder()
+        func fields(_ value: some Encodable) throws -> [String: Any] {
+            try #require(JSONSerialization.jsonObject(with: encoder.encode(value)) as? [String: Any])
+        }
+
+        var wire = try fields(HostSettingsReport(settings))
+        wire.removeValue(forKey: "buildProvenance")
+        let older = try JSONDecoder().decode(HostSettingsReport.self, from: JSONSerialization.data(withJSONObject: wire))
+        #expect(try fields(HostControl.Status.Output(older))["buildProvenance"] is NSNull)
+
+        let provenance = ["sourceCommit": String(repeating: "a", count: 40), "builtAt": "2026-01-01T00:00:00Z"]
+        wire["buildProvenance"] = provenance
+        let newer = try JSONDecoder().decode(HostSettingsReport.self, from: JSONSerialization.data(withJSONObject: wire))
+        let hostStatus = try fields(HostControl.Status.Output(newer))
+        #expect(hostStatus["buildProvenance"] as? [String: String] == provenance)
+        #expect(hostStatus["hostState"] as? String == older.hostState.rawValue)
+
+        let id = UUID()
+        let online = ManagedMacsReport.Mac(id: id, name: "Runner", status: .online, settings: newer, readAt: .now)
+        let offline = ManagedMacsReport.Mac(id: id, name: "Runner", status: .notFound, settings: newer, readAt: .now)
+        let runnerStatus = try fields(HostControl.Status.Output(online))
+        #expect(runnerStatus["buildProvenance"] as? [String: String] == provenance)
+        #expect((runnerStatus["settings"] as? [String: Any])?["hostState"] as? String == older.hostState.rawValue)
+        #expect(try fields(HostControl.Status.Output(offline))["buildProvenance"] is NSNull)
+    }
+
     @Test func commandsConnectTheHostToGitHub() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

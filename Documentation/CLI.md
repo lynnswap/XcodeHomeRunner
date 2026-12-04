@@ -34,6 +34,12 @@ runner="$PWD/.build/release/xcode-runner"
 ```
 
 The standalone CLI runs Xcode on the Mac where you invoke it.
+`xcode-runner --version` reports the local executable's build provenance.
+A standalone CLI built with `swift build` or directly in Xcode reports
+`build provenance unknown`. Build the app with `Scripts/build-runner-host.sh`
+to include a source commit and build time in its bundled CLI. See
+[Verify a rollout](NativeHost.md#verify-a-rollout) for the host and runner checks.
+
 After `test` or `test-without-building` finishes, the CLI removes the
 DerivedData it created for that run, including after failure or cancellation.
 The build log and any result bundle stay in the job directory. To keep the
