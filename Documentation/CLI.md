@@ -22,6 +22,40 @@ The dashboard can submit `build`, `test`, and `build-for-testing`. Use
 child environment variable, and `--` for additional `xcodebuild` arguments.
 The CLI returns the build status. Press Control-C to cancel a running job.
 
+### Send generated inputs
+
+By default, the dashboard sends tracked files and unignored new files. If
+Xcode reports that a local Swift package is missing on the runner, check that
+it exists in the dashboard checkout. Run `git check-ignore -- <path>` to see
+whether Git excludes it. Generate the package on the dashboard if needed,
+then include its directory when you submit the job.
+
+```sh
+"$runner" test --package . --scheme App --destination 'platform=macOS' \
+  --include-path Generated/LocalPackage
+```
+
+Repeat `--include-path` for each additional file or directory. Use paths
+relative to the current directory, inside the checkout. A directory includes
+its contents, including ignored files, except for `.git` metadata. Symbolic
+links are copied as links. To include a link's target, use the target's real
+path. The command rejects missing paths, paths outside the checkout, and
+selections that overlap the results directory inside the checkout. Use this
+option on the dashboard with `build`, `build-for-testing`, or `test`.
+
+### Pass a revision or version to the build
+
+The runner's copy for a direct build or test has no Git metadata. If a build
+script or plug-in needs a revision or version, compute it on the dashboard
+and pass the value using an environment variable or build setting that the
+script reads. For example, a script that reads `BUILD_REVISION` can use
+
+```sh
+revision=$(git rev-parse HEAD)
+"$runner" build --package . --scheme App --destination 'platform=macOS' \
+  --environment "BUILD_REVISION=$revision"
+```
+
 ### Run locally
 
 Pass `--local` to the app's CLI to use Xcode on this Mac. You can also build

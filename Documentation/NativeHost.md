@@ -124,9 +124,11 @@ matching Xcode and destination. If all eligible slots are busy, the command
 waits. Run `"$runner" host runners` to see that host’s runner Macs and free slots,
 including when the dashboard Mac is itself a managed runner.
 
-The transfer includes tracked edits and unignored new files present when the
-job is accepted, including those in submodules. Name the project, workspace or
-package relative to the current directory. The runner copies the log and
+The default transfer includes tracked edits and unignored new files present
+when the job is accepted, including those in submodules. See the CLI guide for
+[sending ignored build inputs](CLI.md#send-generated-inputs) and
+[passing a revision or version](CLI.md#pass-a-revision-or-version-to-the-build).
+Name the project, workspace or package relative to the current directory. The runner copies the log and
 result bundle back to `XcodeRunnerOutput` on the dashboard. Pass
 `--output-directory` to change that location. Interrupt the CLI to cancel.
 

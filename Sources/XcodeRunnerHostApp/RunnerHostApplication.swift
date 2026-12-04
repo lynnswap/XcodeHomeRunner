@@ -32,6 +32,8 @@ struct HostOptions: ParsableCommand {
     @Flag(help: .hidden) var runOnHost = false
     /// This Mac's folder for the operation's log and result bundle.
     @Option(help: .hidden) var outputDirectory: String?
+    /// Additional checkout paths sent by the dashboard, alongside Git's file selection.
+    @Option(help: .hidden) var includePath: [String] = []
     /// Reads or changes a host as `operation` says. `xcode-runner host` starts the app with this for the commands that
     /// send a host what its window sends it.
     @Flag(help: .hidden) var control = false
@@ -149,7 +151,7 @@ public enum RunnerHostApplication {
                 let command = Task {
                     await RemoteOperationClient.run(
                         options.operation, installation: installation,
-                        outputDirectory: URL(filePath: outputDirectory)
+                        outputDirectory: URL(filePath: outputDirectory), includePaths: options.includePath
                     )
                 }
                 let signals = [SIGINT, SIGTERM].map { number in

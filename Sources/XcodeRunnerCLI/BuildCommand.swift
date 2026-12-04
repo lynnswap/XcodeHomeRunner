@@ -52,6 +52,8 @@ struct BuildOptions: ParsableArguments {
     var local = false
     @Option(help: .hidden) var reservedSlot: Int32?
     @Option var outputDirectory: String?
+    @Option(help: "Include a path relative to the current directory in the remote checkout, even if Git ignores it. May be repeated.")
+    var includePath: [String] = []
     @Option var derivedData: String?
     @Option var developerDirectory: String?
     @Option(help: "Custom build service executable. Overrides the host's saved selection.")
@@ -84,6 +86,9 @@ struct BuildOptions: ParsableArguments {
         if host == nil, !local, action != .testWithoutBuilding, HostApp.executable() != nil,
            ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] != "true" {
             try runRemotely(action)
+        }
+        guard includePath.isEmpty else {
+            throw ValidationError("--include-path requires a remote build or test from the dashboard.")
         }
         let sources: [XcodeBuildSource] = [
             workspace.map { .workspace(Self.url($0)) },
@@ -258,8 +263,7 @@ struct BuildOptions: ParsableArguments {
         try HostApp.replaceProcess(with: [
             app.path(percentEncoded: false), "--run-on-host",
             "--output-directory", Self.url(outputDirectory ?? "XcodeRunnerOutput").path(percentEncoded: false),
-            "--", action.rawValue,
-        ] + hostArguments)
+        ] + includePath.map { "--include-path=\($0)" } + ["--", action.rawValue] + hostArguments)
     }
 
     /// The options that a host takes: the options excluding those that name this Mac's folders.

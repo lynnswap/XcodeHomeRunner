@@ -1580,6 +1580,74 @@ struct HostPairingTests {
         #expect(Set(files) == ["new.swift", "XcodeRunnerOutput/" + job.lastPathComponent + "/tracked.txt"])
     }
 
+    @Test func checkoutAddsOnlyTheSelectedIgnoredPaths() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        let package = root.appending(path: "Generated/Local Package")
+        try FileManager.default.createDirectory(at: package, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try git("init", "--quiet", in: root)
+        try Data("Generated/\nVersion.txt\n".utf8).write(to: root.appending(path: ".gitignore"))
+        for path in ["Generated/Unselected", "Generated/Local Package/Package.swift", "Generated/Local Package/.git", "Version.txt"] {
+            try Data().write(to: root.appending(path: path))
+        }
+        let generated = package.deletingLastPathComponent()
+        try FileManager.default.createSymbolicLink(
+            atPath: generated.appending(path: "Package Alias").path, withDestinationPath: "Local Package"
+        )
+        let alias = FileManager.default.fileExists(atPath: generated.appending(path: "package alias").path)
+            ? "package alias/" : "Package Alias/"
+        let checkout = try await Checkout.containing(generated)
+        let output = root.appending(path: "XcodeRunnerOutput")
+        let files = try await checkout.files(
+            including: ["Local Package", "Local Package/Package.swift", alias, "../Version.txt"], excludingResultsIn: output
+        )
+        #expect(files.sorted() == [
+            ".gitignore", "Generated/Local Package", "Generated/Local Package/Package.swift", "Generated/Package Alias", "Version.txt",
+        ])
+    }
+
+    @Test func checkoutRejectsInvalidPathsBeforeTransfer() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        let directory = root.appending(path: "Checkout")
+        let generated = directory.appending(path: "Generated")
+        let outside = root.appending(path: "Outside")
+        for folder in [generated, outside] {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        }
+        defer { try? FileManager.default.removeItem(at: root) }
+        try git("init", "--quiet", in: directory)
+        try Data().write(to: outside.appending(path: "Input"))
+        try FileManager.default.createSymbolicLink(at: directory.appending(path: "External"), withDestinationURL: outside)
+        try FileManager.default.createSymbolicLink(at: directory.appending(path: "Alias"), withDestinationURL: generated)
+        let checkout = try await Checkout.containing(directory)
+        let output = directory.appending(path: "Alias/Results")
+        for (path, diagnostic) in [
+            ("Missing", "does not exist"),
+            ("Missing/../Generated", "does not exist"),
+            ("../Outside/Input", "inside the checkout"),
+            ("External/Input", "symlinked parent"),
+            ("External/../Generated", "symlinked parent"),
+            ("External", "outside the checkout"),
+            (".git/config", "cannot include Git metadata"),
+            ("Generated", "overlaps --output-directory"),
+        ] {
+            let failure = await #expect(throws: RemoteOperationFailure.self) {
+                try await checkout.files(including: [path], excludingResultsIn: output)
+            }
+            #expect(failure?.localizedDescription.contains(diagnostic) == true)
+        }
+
+        let pairing = HostPairing(id: UUID(), name: "Manager", key: Data(repeating: 1, count: 32))
+        let host = PairedMac(pairing: pairing, hostID: UUID())
+        let failure = await #expect(throws: RemoteOperationFailure.self) {
+            try await RemoteOperationClient.run(
+                ["test"], in: checkout, host: host, outputDirectory: output, includePaths: ["Missing"],
+                endpoint: { _ in throw HostLinkError.unexpectedReply }, output: { _ in }
+            )
+        }
+        #expect(failure?.localizedDescription.contains("--include-path does not exist") == true)
+    }
+
     @Test func compactWorkflowOutputKeepsTheFailedStepInALargeMatrix() throws {
         let folder = URL.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
