@@ -532,7 +532,13 @@ enum RemoteOperationClient {
         guard previous >= 0, fcntl(descriptor, F_SETNOSIGPIPE, 1) == 0 else { return }
         // The shell may have redirected both streams to the same pipe.
         defer { _ = fcntl(descriptor, F_SETNOSIGPIPE, previous) }
-        try? stderr.write(contentsOf: Data("\(message)\n".utf8))
+        // Skip progress when an open pipe has no room.
+        let flags = fcntl(descriptor, F_GETFL)
+        guard flags >= 0, fcntl(descriptor, F_SETFL, flags | O_NONBLOCK) == 0 else { return }
+        defer { _ = fcntl(descriptor, F_SETFL, flags) }
+        Data("\(message)\n".utf8).withUnsafeBytes { bytes in
+            _ = Darwin.write(descriptor, bytes.baseAddress, bytes.count)
+        }
     }
 
     static func run(
