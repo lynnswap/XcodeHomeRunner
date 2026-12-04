@@ -341,8 +341,30 @@ private final class RemoteOperationTerminalOutput: Sendable {
         queue.async(group: writes) {
             defer { self.available.signal() }
             guard !self.stopped.load(ordering: .relaxed) else { return }
-            try? FileHandle.standardError.write(contentsOf: Data("\(message)\n".utf8))
+            let stderr = FileHandle.standardError
+            let line = Data("\(message)\n".utf8)
+            guard Self.hasRoomForProgress(line.count, on: stderr.fileDescriptor) else { return }
+            try? stderr.write(contentsOf: line)
         }
+    }
+
+    private static func hasRoomForProgress(_ length: Int, on descriptor: Int32) -> Bool {
+        var info = stat()
+        guard fstat(descriptor, &info) == 0 else { return false }
+        let type = info.st_mode & S_IFMT
+        guard type == S_IFIFO || type == S_IFSOCK else { return true }
+
+        // Leave room in the pipe for a text command's final diagnostic.
+        // Do not change the flags of the descriptor shared with the shell.
+        let events = kqueue()
+        guard events >= 0 else { return false }
+        defer { close(events) }
+        var interest = kevent(ident: UInt(descriptor), filter: Int16(EVFILT_WRITE), flags: UInt16(EV_ADD | EV_ONESHOT),
+                              fflags: 0, data: 0, udata: nil)
+        var event = kevent()
+        var now = timespec()
+        return kevent(events, &interest, 1, &event, 1, &now) == 1 &&
+            event.flags & UInt16(EV_EOF | EV_ERROR) == 0 && event.data >= length + 4_096
     }
 
     func writeError(_ message: String) {
