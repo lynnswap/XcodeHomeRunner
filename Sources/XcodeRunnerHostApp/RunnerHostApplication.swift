@@ -918,15 +918,20 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
             }
         }
         for name in [".path", ".env"] {
+            let source = directory.appending(path: name)
             let target = runtime.appending(path: name)
             do {
-                var data = try Data(contentsOf: directory.appending(path: name))
+                let data: Data
                 if pinsXcode, name == ".env" {
                     // Runner.Listener loads .env after inheriting the service's environment.
-                    let lines = String(decoding: data, as: UTF8.self)
-                        .drop(while: { $0 == "\u{FEFF}" })
+                    // Foundation detects the byte order mark, as the listener does.
+                    var encoding = String.Encoding.utf8
+                    let contents = try String(contentsOf: source, usedEncoding: &encoding)
+                    let lines = contents
                         .split(omittingEmptySubsequences: false, whereSeparator: { $0 == "\n" || $0 == "\r\n" || $0 == "\r" })
                     data = Data(lines.filter { !$0.hasPrefix("DEVELOPER_DIR=") }.joined(separator: "\n").utf8)
+                } else {
+                    data = try Data(contentsOf: source)
                 }
                 try data.write(to: target, options: .atomic)
             }
