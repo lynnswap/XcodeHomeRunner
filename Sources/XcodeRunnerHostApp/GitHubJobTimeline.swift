@@ -8,7 +8,7 @@ final class GitHubJobTimeline: Sendable {
     enum Event: String, Encodable, Sendable {
         case poolSample
         case listenerConnecting, listenerUnavailable, sessionOpened, sessionStopped
-        case pollSent, pollResponded, pollInterrupted
+        case pollSent, pollResponded, pollInterrupted, messageUndecodable
         case offerReceived, assignmentReceived, jobStarted, jobCompleted
         case admissionQueued, slotAcquired, githubAcquireStarted, githubAcquireFinished
         case runnerLaunched, workerObserved, admissionEnded
@@ -88,10 +88,14 @@ final class GitHubJobTimeline: Sendable {
         var listener: Listener
 
         func record(_ event: Event, _ update: (inout Entry) -> Void = { _ in }) {
+            timeline.record(entry(event, update))
+        }
+
+        func entry(_ event: Event, _ update: (inout Entry) -> Void = { _ in }) -> Entry {
             var entry = Entry(event: event, workload: workload.rawValue, repositoryID: repositoryID,
                               connectionID: connectionID, listener: listener)
             update(&entry)
-            timeline.record(entry)
+            return entry
         }
     }
 
@@ -104,6 +108,12 @@ final class GitHubJobTimeline: Sendable {
 
     func record(_ entry: Entry) {
         queue.async { self.writer.append(entry) }
+    }
+
+    func record(_ entries: @escaping @Sendable () -> [Entry]) {
+        queue.async {
+            for entry in entries() { self.writer.append(entry) }
+        }
     }
 
     /// Drain after the last listener and pool monitor stop.
@@ -138,9 +148,11 @@ final class GitHubJobTimeline: Sendable {
                 let size = UInt64(line.count)
                 guard size <= maximumBytes else { throw CocoaError(.fileWriteOutOfSpace) }
                 var (destination, bytes) = try openFile()
-                if bytes > maximumBytes - size {
-                    guard rename(current.path(percentEncoded: false), previous.path(percentEncoded: false)) == 0 else {
-                        throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                while bytes > maximumBytes - size {
+                    if try isCurrent(destination) {
+                        guard rename(current.path(percentEncoded: false), previous.path(percentEncoded: false)) == 0 else {
+                            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                        }
                     }
                     (destination, bytes) = try openFile()
                 }
@@ -169,6 +181,19 @@ final class GitHubJobTimeline: Sendable {
             let bytes = try Self.endOfLastLine(in: opened, before: end)
             if bytes < end { try opened.truncate(atOffset: bytes) }
             return (opened, bytes)
+        }
+
+        private func isCurrent(_ file: FileHandle) throws -> Bool {
+            var opened = stat()
+            guard fstat(file.fileDescriptor, &opened) == 0 else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+            var named = stat()
+            guard lstat(current.path(percentEncoded: false), &named) == 0 else {
+                if errno == ENOENT { return false }
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+            return opened.st_dev == named.st_dev && opened.st_ino == named.st_ino
         }
 
         /// A process can exit after writing only part of the final record.

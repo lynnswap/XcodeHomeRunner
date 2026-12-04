@@ -455,7 +455,8 @@ The execution Mac records GitHub scale-set activity in
 `logs/github-job-timeline.jsonl`. Each line is a JSON object with a UTC
 timestamp. The host keeps up to 16 MiB in the current file and a second
 16 MiB file, `github-job-timeline.previous.jsonl`, in the same directory.
-Read the previous file first when the wait crosses a rotation.
+Read the previous file first when the wait crosses a rotation. Copy the logs
+if you need to archive them while the host is writing.
 
 1. Start with GitHub's job creation and start times, the requested labels, and
    the workflow run ID. Find the run's `offerReceived`, `assignmentReceived`,
