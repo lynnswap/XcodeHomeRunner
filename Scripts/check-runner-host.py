@@ -358,7 +358,7 @@ with tempfile.TemporaryDirectory(prefix='RunnerHost pause ') as temporary:
             watched.close()
 
 # GitHub jobs use the Xcode recorded with their labels even when discovery would now select another toolchain.
-for remove_xcode in (False, True):
+for remove_xcode in (None, 'before-acquire', 'during-jit'):
     with tempfile.TemporaryDirectory(prefix='RunnerHost Xcode ') as temporary:
         root = Path(temporary)
         home = root/'home'
@@ -397,12 +397,18 @@ fi''',
                 wait_for(lambda:(runner/'subscribed').exists(), 'Xcode runner did not connect')
                 routing = runner/'routing-labels'
                 assert json.loads(routing.read_text()) == registration['labels']
-                if remove_xcode:
+                if remove_xcode == 'before-acquire':
                     (tools/'xcodebuild').unlink()
+                elif remove_xcode == 'during-jit':
+                    (runner/'remove-xcode-at-jit').write_text(str(tools/'xcodebuild'))
                 (runner/'no-work').unlink()
                 if remove_xcode:
                     wait_for(lambda:json.loads(routing.read_text()) == ['fixture'], 'Unavailable Xcode labels were retained')
-                    assert not (runner/'acquired').exists(), 'An offer for the unavailable runtime was acquired'
+                    if remove_xcode == 'before-acquire':
+                        assert not (runner/'acquired').exists(), 'An offer for the unavailable runtime was acquired'
+                    else:
+                        assert (runner/'removed-jit-runner').exists(), 'The unused JIT runner was retained'
+                        assert not (runner/'pid.json').exists(), 'A worker started after Xcode disappeared during JIT setup'
                     (runner/'required-label').write_text('fixture')
                 wait_for(lambda:(runner/'pid.json').exists(), 'The eligible job did not start')
                 if not remove_xcode:

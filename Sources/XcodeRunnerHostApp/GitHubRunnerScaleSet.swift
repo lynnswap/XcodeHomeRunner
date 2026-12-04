@@ -130,6 +130,7 @@ package struct GitHubRunnerScaleSet: Sendable {
     ) async throws -> Self {
         let credentials = try await credentials(repository: grant.repository, registrationToken: grant.registrationToken, transport: transport)
         let sets = credentials.url.appending(path: "_apis/runtime/runnerscalesets")
+        let runners = credentials.url.appending(path: "_apis/distributedtask/pools/0/agents")
         let auth = "Bearer " + credentials.token
         let definition = Definition(name: name, labels: labels.map { Label(name: $0) })
         let desiredLabels = Set(labels.map { $0.lowercased() })
@@ -149,8 +150,15 @@ package struct GitHubRunnerScaleSet: Sendable {
                 needsReplacement = updated.routingLabels != desiredLabels
             }
             if needsReplacement {
-                let activity: ScaleSetActivity = try await json(url.appending(queryItems: [.init(name: "includeStatistics", value: "true")]),
-                    authorization: auth, transport: transport)
+                let statisticsURL = url.appending(queryItems: [.init(name: "includeStatistics", value: "true")])
+                var activity: ScaleSetActivity = try await json(statisticsURL, authorization: auth, transport: transport)
+                if removesXcodeLabels, activity.statistics.totalRegisteredRunners > 0, activity.statistics.totalRunningJobs == 0,
+                   let orphan = try await findRunner(name, scaleSet: found.id, at: runners, credentials: credentials, transport: transport) {
+                    // The local ownership lock outlives the worker. Its previous unused JIT registration
+                    // can survive a host crash, and stale labels prevent creating another worker to reclaim it.
+                    try await removeRunner(orphan.id, at: runners, token: credentials.token, transport: transport)
+                    activity = try await json(statisticsURL, authorization: auth, transport: transport)
+                }
                 // Available offers are unclaimed. Stale Xcode offers cannot be drained by running them.
                 if !activity.statistics.hasClaimsOrRunners && (activity.statistics.totalAvailableJobs == 0 || removesXcodeLabels) {
                     try await delete(url, token: credentials.token, transport: transport)
@@ -205,7 +213,7 @@ package struct GitHubRunnerScaleSet: Sendable {
         }
         return Self(id: id, needsLabelRefresh: needsLabelRefresh, hasStaleXcodeLabels: hasStaleXcodeLabels,
                     sessionFile: sessionFile, session: session, endpoint: endpoint,
-                    runnersURL: credentials.url.appending(path: "_apis/distributedtask/pools/0/agents"),
+                    runnersURL: runners,
                     admin: admin, queue: queue, transport: transport)
     }
 
@@ -528,24 +536,32 @@ package struct GitHubRunnerScaleSet: Sendable {
         do { return try await admin.perform { credentials in try await Self.json(url, method: "POST", authorization: "Bearer " + credentials.token, body: body, transport: transport) } }
         catch GitHubError.response(status: 409, message: _) {
             // The host's ownership lock outlives its helpers. A previous process can leave an unused JIT registration.
-            let list: Listing<Runner> = try await admin.perform { credentials in
-                try await Self.json(Self.versioned(runnersURL).appending(queryItems: [.init(name: "agentName", value: name)]),
-                    authorization: "Bearer " + credentials.token, transport: transport)
+            let orphan = try await admin.perform { credentials in
+                try await Self.findRunner(name, scaleSet: id, at: runnersURL, credentials: credentials, transport: transport)
             }
-            guard let runner = list.value.first(where: { $0.runnerScaleSetId == id }) else {
+            guard let orphan else {
                 throw HostSettingsError("Another runner already uses the GitHub job runner name \(name).")
             }
-            try await removeRunner(runner.id)
+            try await removeRunner(orphan.id)
             return try await admin.perform { credentials in try await Self.json(url, method: "POST", authorization: "Bearer " + credentials.token, body: body, transport: transport) }
         }
     }
 
     func removeRunner(_ id: Int) async throws {
-        do {
-            try await admin.perform { credentials in
-                try await Self.delete(Self.versioned(runnersURL.appending(path: String(id))), token: credentials.token, transport: transport)
-            }
+        try await admin.perform { credentials in
+            try await Self.removeRunner(id, at: runnersURL, token: credentials.token, transport: transport)
         }
+    }
+
+    private static func findRunner(_ name: String, scaleSet: Int, at runners: URL, credentials: Credentials,
+                                   transport: GitHubClient.Transport) async throws -> Runner? {
+        let list: Listing<Runner> = try await json(versioned(runners).appending(queryItems: [.init(name: "agentName", value: name)]),
+            authorization: "Bearer " + credentials.token, transport: transport)
+        return list.value.first { $0.runnerScaleSetId == scaleSet }
+    }
+
+    private static func removeRunner(_ id: Int, at runners: URL, token: String, transport: GitHubClient.Transport) async throws {
+        do { try await delete(versioned(runners.appending(path: String(id))), token: token, transport: transport) }
         catch GitHubError.response(status: 404, message: _) { }
     }
 

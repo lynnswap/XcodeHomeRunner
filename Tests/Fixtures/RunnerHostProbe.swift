@@ -153,6 +153,12 @@ private actor Actions {
                     return (Data(), HTTPURLResponse(url: url, statusCode: 401, httpVersion: nil, headerFields: nil)!)
                 }
                 try Data().write(to: folder.appending(path: "provisioned"))
+                let retireXcode = folder.appending(path: "remove-xcode-at-jit")
+                if FileManager.default.fileExists(atPath: retireXcode.path) {
+                    let tool = try String(contentsOf: retireXcode, encoding: .utf8)
+                    try FileManager.default.removeItem(atPath: tool)
+                    try FileManager.default.removeItem(at: retireXcode)
+                }
                 response = ["encodedJITConfig": folder.path, "runner": ["id": id]]
             case ("DELETE", "3") where parts.contains("messages"):
                 if let folder { try Data().write(to: folder.appending(path: "acknowledged-stale-demand")) }
@@ -162,8 +168,11 @@ private actor Actions {
                 if let folder { try Data().write(to: folder.appending(path: "acknowledged")) }
                 response = [:]
                 status = 204
-            case ("DELETE", _) where parts.contains("messages") || parts.contains("sessions")
-                || Array(parts.dropLast().suffix(5)) == ["_apis", "distributedtask", "pools", "0", "agents"]:
+            case ("DELETE", _) where Array(parts.dropLast().suffix(5)) == ["_apis", "distributedtask", "pools", "0", "agents"]:
+                if let folder { try Data().write(to: folder.appending(path: "removed-jit-runner")) }
+                response = [:]
+                status = 204
+            case ("DELETE", _) where parts.contains("messages") || parts.contains("sessions"):
                 response = [:]
                 status = 204
             default: throw URLError(.unsupportedURL)

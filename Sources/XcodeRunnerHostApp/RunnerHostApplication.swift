@@ -813,6 +813,13 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
                 let advertisedXcodeLabels = Set(labels.filter(RunnerEnvironment.requiresSelectedXcode))
                 let registeredXcodeLabels = Set(registration.labels.filter(RunnerEnvironment.requiresSelectedXcode))
                 let pinnedDeveloperDirectory = advertisedXcodeLabels.isEmpty ? nil : xcode?.developerDirectory
+                let validateXcode: @MainActor @Sendable () async throws -> Void = {
+                    let current = try await self.githubXcode(for: registration)
+                    if registeredXcodeLabels.intersection(current?.routingLabels ?? []) != advertisedXcodeLabels
+                        || (pinnedDeveloperDirectory != nil && current?.developerDirectory != pinnedDeveloperDirectory) {
+                        throw GitHubXcodeChanged()
+                    }
+                }
                 let set: GitHubRunnerScaleSet
                 do {
                     // Unlinking must drain an in-flight creation before looking up and deleting its scale set.
@@ -837,11 +844,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
                         guard !self.installation.isPaused(), try !directory.isRemoved(),
                               try directory.unregisteringRepository() == nil else { throw CancellationError() }
                         _ = try await self.authorization(registration.repositoryID, access)
-                        let current = try await self.githubXcode(for: registration)
-                        if registeredXcodeLabels.intersection(current?.routingLabels ?? []) != advertisedXcodeLabels
-                            || (pinnedDeveloperDirectory != nil && current?.developerDirectory != pinnedDeveloperDirectory) {
-                            throw GitHubXcodeChanged()
-                        }
+                        try await validateXcode()
                         try Task.checkCancellation()
                     }, begin: {
                         guard try directory.jobRegistration() == registration else { throw CancellationError() }
@@ -854,8 +857,10 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
                         let configuration = try await set.configuration(name: name, workFolder: workFolder)
                         registered(configuration.runner.id)
                         do {
-                            try await self.serve(directory.url, configuration: configuration.encodedJITConfig, slot: slot,
-                                                 pinnedDeveloperDirectory: pinnedDeveloperDirectory)
+                            let runtime = try await Self.jobRuntime(in: directory.url, pinsXcode: pinnedDeveloperDirectory != nil)
+                            if pinnedDeveloperDirectory != nil { try await validateXcode() }
+                            try await self.launchJob(runtime, name: directory.name, configuration: configuration.encodedJITConfig,
+                                                     slot: slot, pinnedDeveloperDirectory: pinnedDeveloperDirectory)
                         }
                         catch {
                             let original = error
@@ -886,12 +891,6 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
             }
         }
         runners[directory.url]?.state = .stopped
-    }
-
-    private func serve(_ directory: URL, configuration: String, slot: Int32, pinnedDeveloperDirectory: String?) async throws {
-        let runtime = try await Self.jobRuntime(in: directory, pinsXcode: pinnedDeveloperDirectory != nil)
-        try await launchJob(runtime, name: directory.lastPathComponent, configuration: configuration, slot: slot,
-                            pinnedDeveloperDirectory: pinnedDeveloperDirectory)
     }
 
     /// The official run script keeps its self-updates here. JIT credentials must never replace the registration
