@@ -371,16 +371,12 @@ private final class RemoteOperationTerminalOutput: Sendable {
         // The diagnostic is the result of a failed text command. Give it the pipe directly
         // and discard progress that has yet to be written.
         stopped.store(true, ordering: .relaxed)
-        try? write(Data("Error: \(message)\n".utf8), to: .standardError)
+        try? FileHandle.standardError.write(contentsOf: Data("Error: \(message)\n".utf8))
     }
 
     func writeStdout(_ data: Data) throws {
-        try write(data, to: .standardOutput)
-    }
-
-    private func write(_ data: Data, to handle: FileHandle) throws {
         do {
-            try handle.write(contentsOf: data)
+            try FileHandle.standardOutput.write(contentsOf: data)
         } catch {
             // Use the original SIGPIPE disposition when the result reader closes its pipe.
             if let underlying = (error as NSError).userInfo[NSUnderlyingErrorKey] as? NSError,
