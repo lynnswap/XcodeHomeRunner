@@ -326,17 +326,34 @@ final class RemoteOperationProgress: Sendable {
     }
 }
 
-/// Writes terminal progress without making the job wait for the stderr reader.
-private final class RemoteOperationProgressOutput: Sendable {
+/// Keeps the CLI's job output independent of the stderr reader.
+private final class RemoteOperationTerminalOutput: Sendable {
     private let queue = DispatchQueue(label: "xcode-runner.progress")
     private let writes = DispatchGroup()
     private let available = DispatchSemaphore(value: 8)
+    // This process serves one CLI invocation. With a handler, a closed progress pipe returns a
+    // write error. Executing a subprocess resets the caught signal to its default disposition.
+    private let previousPipeHandler = signal(SIGPIPE) { _ in }
 
-    func write(_ message: String) {
-        guard available.wait(timeout: .now()) == .success else { return }
+    func writeStderr(_ message: String, isError: Bool = false) {
+        guard isError || available.wait(timeout: .now()) == .success else { return }
         queue.async(group: writes) {
-            defer { self.available.signal() }
+            defer { if !isError { self.available.signal() } }
             try? FileHandle.standardError.write(contentsOf: Data("\(message)\n".utf8))
+        }
+    }
+
+    func writeStdout(_ data: Data) throws {
+        do {
+            try FileHandle.standardOutput.write(contentsOf: data)
+        } catch {
+            // Use the original SIGPIPE disposition when the result reader closes its pipe.
+            if let underlying = (error as NSError).userInfo[NSUnderlyingErrorKey] as? NSError,
+               underlying.domain == NSPOSIXErrorDomain, underlying.code == Int(EPIPE) {
+                signal(SIGPIPE, previousPipeHandler)
+                raise(SIGPIPE)
+            }
+            throw error
         }
     }
 
@@ -521,29 +538,27 @@ enum RemoteOperationClient {
     @MainActor static func run(
         _ command: [String], installation: HostInstallation, outputDirectory: URL
     ) async -> Int32 {
+        let terminal = RemoteOperationTerminalOutput()
+        defer { terminal.finish() }
         do {
             guard let host = try pairedHost(installation: installation) else {
                 throw RemoteOperationFailure("Pair a host in XcodeHomeRunner to run this checkout, or pass --local.")
             }
             let checkout = try await Checkout.containing(.currentDirectory())
-            // This process serves one CLI invocation. A handler lets a closed progress pipe report a write
-            // error, and exec restores the default signal disposition for subprocesses.
-            signal(SIGPIPE) { _ in }
-            let progress = RemoteOperationProgressOutput()
-            defer { progress.finish() }
             return try await run(
-                command, in: checkout, host: host, outputDirectory: outputDirectory, endpoint: find, progress: progress.write
-            ) { try FileHandle.standardOutput.write(contentsOf: $0) }
+                command, in: checkout, host: host, outputDirectory: outputDirectory, endpoint: find,
+                progress: { terminal.writeStderr($0) }, output: terminal.writeStdout
+            )
         } catch {
             // The shell's status for a command that an interrupt ended.
             if Task.isCancelled { return 130 }
             if command.first == "workflow", command.last == "json" {
                 let message = String(error.localizedDescription.suffix(2048))
                 if let data = try? JSONEncoder().encode(["status": "error", "message": message]) {
-                    try? FileHandle.standardOutput.write(contentsOf: data + Data([10]))
+                    try? terminal.writeStdout(data + Data([10]))
                 }
             } else {
-                try? FileHandle.standardError.write(contentsOf: Data("Error: \(error.localizedDescription)\n".utf8))
+                terminal.writeStderr("Error: \(error.localizedDescription)", isError: true)
             }
             return EXIT_FAILURE
         }
