@@ -35,6 +35,11 @@ struct GitHubReport: Codable, Equatable, Sendable {
         let verificationURI: URL
     }
 
+    enum PackageAccess: Codable, Equatable, Sendable {
+        case available([String])
+        case unreadable(String)
+    }
+
     let accountLogin: String?
     let hasRestored: Bool
     let isConnecting: Bool
@@ -52,6 +57,9 @@ struct GitHubReport: Codable, Equatable, Sendable {
     /// Whether GitHub listed a repository that the app is installed on.
     let hasListedRepositories: Bool
     let savedRepositoryIDs: Set<Int>
+    /// Hosts that predate the package access pane omit this field.
+    var packageAccess: PackageAccess?
+    var packageDeliveryErrors: [String]?
     let runnerStatuses: [RepositoryRunnerReport]
     let errorMessage: String?
     /// The page where the person chooses the GitHub App's repositories: the settings of the app's installation for

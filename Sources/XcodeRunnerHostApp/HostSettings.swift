@@ -387,11 +387,13 @@ enum RunnerSetting {
 
 @MainActor @Observable
 final class HostSettingsDraft {
-    enum Field { case jobOptions, repositories }
+    enum Field { case jobOptions, repositories, packageAccess }
 
     let save = SettingsSave<Field>()
     var jobOptions: HostJobOptions.Edits = [:]
     var jobOptionsError: String?
+    var packageAccessEdits: [PackageAccessEdit] = []
+    var packageAccessError: String?
 
     func saveJobOptions(using write: (HostJobOptions.Edits) async throws -> Void) async {
         let edits = jobOptions
@@ -400,6 +402,19 @@ final class HostSettingsDraft {
             if jobOptions == edits { jobOptions = [:] }
             jobOptionsError = nil
         } catch { jobOptionsError = error.localizedDescription }
+    }
+
+    func savePackageAccess(using write: ([PackageAccessEdit]) async throws -> Void) async {
+        let edits = packageAccessEdits
+        do {
+            try await write(edits)
+            if packageAccessEdits == edits { packageAccessEdits = [] }
+            packageAccessError = nil
+        } catch {
+            // Replaying an unacknowledged edit could undo a newer grant or revocation made on the host.
+            if error is UnconfirmedPackageAccessSave, packageAccessEdits == edits { packageAccessEdits = [] }
+            packageAccessError = error.localizedDescription
+        }
     }
 }
 

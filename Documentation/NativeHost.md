@@ -188,13 +188,14 @@ Open **Settings…** on the host or its paired dashboard.
 1. Under **GitHub**, choose **Connect GitHub…**. GitHub's device page opens,
    and the pane shows a code. Enter the code on that page and authorize the app.
 2. For a personal account, choose **Add Repositories on GitHub…** under
-   **Repositories** to install the app or change its repository selection.
+   **Actions Repositories** to install the app or change its repository selection.
    For a new organization, choose **Add Organization…** under **GitHub**,
    select the organization and its repositories, and install the app or
    request installation from an organization owner.
 3. Once the installation is approved and complete, return to the window and
-   choose the reload button beside **Repositories**.
-4. Switch on the repositories to manage and choose **Save** in the toolbar.
+   choose the reload button beside **Actions Repositories**.
+4. Switch on the repositories whose Actions jobs the runners should accept
+   and choose **Save** in the toolbar.
 
 Enter the device code shown by your own app. Runner management requires
 repository administration access and the [XcodeHomeRunner GitHub
@@ -312,9 +313,16 @@ Xcode. **System selection** uses `xcode-select`.
 ### Private SwiftPM dependencies
 
 Install the XcodeHomeRunner GitHub App on the dependency repositories and grant
-**Contents: read**. Sign in to GitHub on the managing host, then allow
-each dependency that jobs on this host and its runners may read. From a
-paired dashboard, run the embedded CLI. It addresses the paired host.
+**Contents: read**. Sign in to GitHub on the managing host. Open **Settings…**
+on that host or its paired dashboard, then use **Add Repository…** under
+**Private Package Access** to allow a dependency. Enter `OWNER/REPO` as it
+appears in the dependency’s GitHub HTTPS URL and choose **Save**. To revoke a
+grant, choose **Remove** beside the repository and save. If a runner cannot
+apply the update, Settings reports the delivery failure and shows the
+grants saved on the host. Offline runners synchronize when they reconnect.
+
+The embedded CLI edits the same grants. From a paired dashboard it addresses
+the managing host.
 
 ```sh
 xcode-runner host settings package-access add my-org/DesignKit
@@ -333,11 +341,12 @@ current grant for each request and keeps its GitHub credentials on that Mac.
 Removing a grant takes effect on the next fetch through the host. Jobs that
 already downloaded a dependency can still read their copy.
 
-The CLI reads existing entries in the managing host’s
-`github-package-repositories.json`. When updating a group of Macs, update
-the host and runners and add any dependencies previously allowed only on an
-individual runner to the managing host. Select repositories for Actions runner
-registration separately under **Repositories**.
+Settings and the CLI read existing entries in the managing host’s
+`github-package-repositories.json`. When upgrading from a version that kept
+grants on individual runners, update the host and runners, then add any
+runner-only grants to the managing host. For a dependency-only repository,
+add a grant under **Private Package Access**. Use **Actions Repositories**
+for repositories that send jobs to the runners.
 
 ## Commands for the host
 

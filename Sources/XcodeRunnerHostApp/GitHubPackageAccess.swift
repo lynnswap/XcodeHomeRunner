@@ -123,6 +123,36 @@ enum PackageAccessChange: Codable, Sendable {
     case list
     case add(String)
     case remove(String)
+    case edit([PackageAccessEdit])
+}
+
+enum PackageAccessEdit: Codable, Equatable, Sendable {
+    case add(String)
+    case remove(String)
+
+    var repository: String {
+        switch self {
+        case .add(let name), .remove(let name): name
+        }
+    }
+
+    func applying(to names: inout [String]) {
+        names.removeAll { $0.caseInsensitiveCompare(repository) == .orderedSame }
+        if case .add(let name) = self { names.append(name) }
+    }
+}
+
+struct PackageAccessSave: Codable, Sendable {
+    let access: GitHubReport.PackageAccess
+    let deliveryErrors: [String]
+}
+
+struct UnconfirmedPackageAccessSave: LocalizedError {
+    let reason: String
+
+    var errorDescription: String? {
+        "Could not confirm the package access save. \(reason) Check the host’s saved grants before trying again."
+    }
 }
 
 /// One HTTP exchange in Git's read-only smart HTTP protocol. Bodies travel in chunks on the pairing connection.
