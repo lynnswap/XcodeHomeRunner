@@ -243,7 +243,7 @@ struct XcodeRunnerKitTests {
         }
         request.environment = ["OUTCOME": outcome.rawValue, "XCODE_XCCONFIG_FILE": ""]
         if outcome == .cacheDisabledByArgument {
-            request.arguments = ["SWIFT_ENABLE_COMPILE_CACHE=NO"]
+            request.arguments = ["SWIFT_ENABLE_COMPILE_CACHE=YES", "SWIFT_ENABLE_COMPILE_CACHE = NO"]
         }
         if outcome == .cacheDisabledBySetting {
             request.arguments = ["SWIFT_ENABLE_COMPILE_CACHE=YES"]
@@ -253,7 +253,7 @@ struct XcodeRunnerKitTests {
             request.buildSettings["COMPILATION_CACHE_ENABLE_CACHING"] = "NO"
         }
         if outcome == .recovered {
-            request.buildSettings["SWIFT_ENABLE_COMPILE_CACHE"] = "YES"
+            request.arguments = ["SWIFT_ENABLE_COMPILE_CACHE=NO", "SWIFT_ENABLE_COMPILE_CACHE = YES"]
             request.buildSettings["CLANG_ENABLE_COMPILE_CACHE"] = "YES"
         }
         if outcome == .externalConfiguration {

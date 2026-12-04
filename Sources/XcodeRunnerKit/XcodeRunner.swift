@@ -215,13 +215,17 @@ public struct XcodeRunner: Sendable {
                 "-derivedDataPath", commandDerivedData.path(percentEncoded: false),
                 "-resultBundlePath", bundleURL.path(percentEncoded: false),
             ] + packageArguments + assignments(cacheSettings) + request.arguments + assignments(request.buildSettings)
-            let swiftCacheAssignment = CompilationCache.enableSwiftSetting + "="
-            let swiftCacheOverride = arguments.last { $0.hasPrefix(swiftCacheAssignment) }
+            let swiftCacheOverride = arguments.reversed().lazy.compactMap { argument -> String? in
+                let assignment = argument.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+                guard assignment.count == 2,
+                      assignment[0].trimmingCharacters(in: .whitespaces) == CompilationCache.enableSwiftSetting else { return nil }
+                return assignment[1].trimmingCharacters(in: .whitespaces)
+            }.first
             let configurationVariable = "XCODE_XCCONFIG_FILE"
             let configurationOverride = environment[configurationVariable] ?? ProcessInfo.processInfo.environment[configurationVariable]
             let hasConfigurationOverride = arguments.contains("-xcconfig") || (configurationOverride?.isEmpty == false)
             // A target can enable Swift caching even when the global default is NO.
-            let canReplayCachedDiagnostics = hasConfigurationOverride || swiftCacheOverride != swiftCacheAssignment + "NO"
+            let canReplayCachedDiagnostics = hasConfigurationOverride || swiftCacheOverride != "NO"
 
             var options = PlatformOptions()
             options.createSession = true
