@@ -267,6 +267,49 @@ struct PathRewriter {
     }
 }
 
+/// Reports one stage at a time while a dashboard waits for its job to start.
+final class RemoteOperationProgress: Sendable {
+    private struct Stage {
+        let message: String
+        let startedAt: ContinuousClock.Instant
+    }
+
+    private let stage = Mutex<Stage?>(nil)
+    private let write: @Sendable (String) -> Void
+
+    init(write: @escaping @Sendable (String) -> Void) {
+        self.write = write
+    }
+
+    func show(_ message: String) {
+        stage.withLock { current in
+            guard current?.message != message else { return }
+            current = Stage(message: message, startedAt: .now)
+            write(message)
+        }
+    }
+
+    func finish(_ message: String? = nil) {
+        stage.withLock { current in
+            current = nil
+            if let message { write(message) }
+        }
+    }
+
+    func reportElapsedTime() async {
+        let interval = Duration.seconds(5)
+        while (try? await Task.sleep(for: interval)) != nil {
+            let isWaiting = stage.withLock { current in
+                guard let current else { return false }
+                let elapsed = current.startedAt.duration(to: .now)
+                if elapsed >= interval { write("\(current.message) (\(elapsed.components.seconds)s elapsed)") }
+                return true
+            }
+            if !isWaiting { return }
+        }
+    }
+}
+
 /// Runs a build or test of a checkout on a host that this Mac shows.
 enum RemoteOperationClient {
     /// Finds the service that a host advertises for its pairing with this Mac.
@@ -341,7 +384,8 @@ enum RemoteOperationClient {
     /// - Returns: The command's exit status.
     static func run(
         _ action: String, arguments: [String], workflow: WorkflowInvocation? = nil, in checkout: Checkout, on host: PairedMac, at endpoint: NWEndpoint,
-        outputDirectory: URL, automatic: Bool = false, allowRuntimeDownload: Bool = false, version: Int = HostLink.version, output: @escaping @Sendable (Data) throws -> Void
+        outputDirectory: URL, automatic: Bool = false, allowRuntimeDownload: Bool = false, version: Int = HostLink.version,
+        progress: RemoteOperationProgress? = nil, output: @escaping @Sendable (Data) throws -> Void
     ) async throws -> Int32 {
         let operation = RemoteOperation(
             repository: checkout.repository, name: checkout.name, directory: checkout.directory, action: action, arguments: arguments, workflow: workflow
@@ -351,8 +395,11 @@ enum RemoteOperationClient {
         else if automatic { request = .dispatch(operation, allowRuntimeDownload: allowRuntimeDownload) }
         else { request = .start(operation) }
         return try await exchange(request, with: host, at: endpoint, version: version) { accepted, exchange in
-            guard case .operation(.accepted(let hostCheckout, let hostOutput)) = accepted else { throw unexpected(accepted) }
+            guard case .operation(.accepted(let hostCheckout, let hostOutput, let runner)) = accepted else { throw unexpected(accepted) }
+            progress?.show(runner.map { "Transferring checkout to \($0)" } ?? "Transferring checkout")
             try await send(checkout.files(excludingResultsIn: outputDirectory), of: checkout, workflow: workflow, through: exchange)
+            if let runner { progress?.show("Checkout sent. Waiting for \(runner) to start") }
+            else { progress?.finish() }
             var rewriter = PathRewriter([
                 (hostCheckout, checkout.root.path(percentEncoded: false)), (hostOutput, outputDirectory.path(percentEncoded: false)),
             ])
@@ -363,7 +410,9 @@ enum RemoteOperationClient {
             do {
                 events: while true {
                     switch try await exchange.receive() {
-                    case .operation(.output(let data)):
+                    case .operation(.output(_, let runner?)) where progress != nil:
+                        progress?.finish("Running on \(runner)")
+                    case .operation(.output(let data, _)):
                         let bytes = rewriter.rewrite(data)
                         if workflow?.output == .json {
                             diagnostic = (diagnostic + bytes).suffix(2048)
@@ -437,8 +486,10 @@ enum RemoteOperationClient {
                 throw RemoteOperationFailure("Pair a host in XcodeHomeRunner to run this checkout, or pass --local.")
             }
             let checkout = try await Checkout.containing(.currentDirectory())
-            return try await run(command, in: checkout, host: host, outputDirectory: outputDirectory,
-                                 endpoint: find) { try FileHandle.standardOutput.write(contentsOf: $0) }
+            return try await run(
+                command, in: checkout, host: host, outputDirectory: outputDirectory, endpoint: find,
+                progress: { try? FileHandle.standardError.write(contentsOf: Data("\($0)\n".utf8)) }
+            ) { try FileHandle.standardOutput.write(contentsOf: $0) }
         } catch {
             // The shell's status for a command that an interrupt ended.
             if Task.isCancelled { return 130 }
@@ -457,6 +508,23 @@ enum RemoteOperationClient {
     static func run(
         _ command: [String], in checkout: Checkout, host: PairedMac, outputDirectory: URL,
         endpoint: @Sendable (PairedMac) async throws -> NWEndpoint,
+        progress: @escaping @Sendable (String) -> Void = { _ in },
+        output: @escaping @Sendable (Data) throws -> Void
+    ) async throws -> Int32 {
+        let reporter = RemoteOperationProgress(write: progress)
+        reporter.show("Connecting to \(host.name)")
+        return try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask { await reporter.reportElapsedTime() }
+            defer { group.cancelAll() }
+            return try await run(command, in: checkout, host: host, outputDirectory: outputDirectory, endpoint: endpoint,
+                                 reporter: reporter, output: output)
+        }
+    }
+
+    private static func run(
+        _ command: [String], in checkout: Checkout, host: PairedMac, outputDirectory: URL,
+        endpoint: @Sendable (PairedMac) async throws -> NWEndpoint,
+        reporter: RemoteOperationProgress,
         output: @escaping @Sendable (Data) throws -> Void
     ) async throws -> Int32 {
         var allowRuntimeDownload = false
@@ -475,11 +543,12 @@ enum RemoteOperationClient {
             do {
                 return try await run(command[0], arguments: workflow == nil ? Array(command.dropFirst()) : [], workflow: workflow,
                                      in: checkout, on: host, at: address, outputDirectory: outputDirectory, automatic: true,
-                                     allowRuntimeDownload: allowRuntimeDownload, output: output)
+                                     allowRuntimeDownload: allowRuntimeDownload, progress: reporter, output: output)
             } catch HostAvailability.needsRuntimeDownload where !allowRuntimeDownload {
                 allowRuntimeDownload = true
             } catch HostAvailability.busy {
                 allowRuntimeDownload = false
+                reporter.show("Waiting for an eligible slot")
                 try await Task.sleep(for: .seconds(1))
             } catch HostAvailability.unavailable(let reason) {
                 throw RemoteOperationFailure("\(host.name): \(reason)")

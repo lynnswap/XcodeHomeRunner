@@ -536,7 +536,6 @@ final class HostSettingsModel: HostSettingsDisplay {
     ) {
         self.installation = installation
         self.isPaused = installation.isPaused()
-        self.operations = RemoteOperations(installation: installation, tool: operationTool)
         // Reading status leaves an unconfigured pool unchanged.
         self.pool = HostExecutionPool(directory: installation.poolDirectory)
         self.settingsService = HostSettingsService(installation: installation, pool: pool, installedXcodes: installedXcodes)
@@ -544,6 +543,7 @@ final class HostSettingsModel: HostSettingsDisplay {
             store: KeychainSecretStore.managingHost(hostRoot: installation.hostRoot), name: HostPane.macName
         )
         self.management = hostManagement
+        self.operations = RemoteOperations(installation: installation, tool: operationTool, runnerName: hostManagement.name)
         self.github = github ?? GitHubHostSettings(detectEnvironment: { installation in
             let owner = await hostManagement.manager?.id
             let defaults = try installation.jobOptionsRecord().options(managedBy: owner)

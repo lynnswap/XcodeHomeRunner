@@ -170,8 +170,9 @@ enum RemoteOperationEvent: Codable, Sendable {
     case busy
     case unavailable(String)
     /// The host takes the operation. Its output names the checkout and the operation's output by these folders.
-    case accepted(checkoutDirectory: String, outputDirectory: String)
-    case output(Data)
+    case accepted(checkoutDirectory: String, outputDirectory: String, runner: String? = nil)
+    /// A start announcement carries the runner separately so a dashboard can show it outside command output.
+    case output(Data, startedOn: String? = nil)
     /// The command's exit status. The log and result bundle follow.
     case exited(Int32)
     /// A piece of a tar archive of the log and result bundle.
@@ -375,7 +376,7 @@ enum HostLink {
     /// - A new value in a reply or a report is optional.
     /// - A state that a report names is a type that keeps a raw value it does not know, as `HostState` does. Enums
     ///   that reports carry gain no cases.
-    static let version = 18
+    static let version = 19
     /// The oldest version whose messages this version reads. A Mac that runs an earlier one is shown as running
     /// another version, and the Macs do not pair. Versions before 7 answered only their own version.
     ///
