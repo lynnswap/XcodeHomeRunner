@@ -351,8 +351,7 @@ private final class RemoteOperationTerminalOutput: Sendable {
     private static func hasRoomForProgress(_ length: Int, on descriptor: Int32) -> Bool {
         var info = stat()
         guard fstat(descriptor, &info) == 0 else { return false }
-        let type = info.st_mode & S_IFMT
-        guard type == S_IFIFO || type == S_IFSOCK else { return true }
+        guard info.st_mode & S_IFMT == S_IFIFO else { return true }
 
         // Leave room in the pipe for a text command's final diagnostic.
         // Do not change the flags of the descriptor shared with the shell.
