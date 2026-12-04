@@ -394,6 +394,9 @@ by the other Mac on each side.
 
 ## Settings from CLI and MCP
 
+`host settings get` reads settings on the Mac where you run the command.
+See [Inspect storage](CLI.md#inspect-storage) for local and paired storage checks.
+
 ```sh
 xcode-runner host settings get
 xcode-runner host settings update '{"scope":"pool","maximumConcurrentJobs":2}'

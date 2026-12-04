@@ -16,6 +16,8 @@ from execution_pool_probe import build_execution_pool_probe
 
 scripts = Path(__file__).resolve().parent
 executable = Path(sys.argv[1]).resolve()
+computer_name = subprocess.run(["/usr/sbin/scutil", "--get", "ComputerName"], capture_output=True, text=True)
+mac_name = computer_name.stdout.rstrip("\n") if computer_name.returncode == 0 else os.uname().nodename
 
 
 def configure(home, directory):
@@ -27,7 +29,24 @@ def configure(home, directory):
 def storage_status(home):
     result = subprocess.run([str(executable), "host", "storage", "status", "--json"],
                             env={**os.environ, "HOME": str(home)}, check=True, capture_output=True, text=True)
-    return json.loads(result.stdout)
+    layout = json.loads(result.stdout)
+    assert layout.pop("macName") == mac_name
+    return layout
+
+
+def check_storage_read(home, directory, message):
+    environment = {**os.environ, "HOME": str(home)}
+    status = subprocess.run([str(executable), "host", "storage", "status"],
+                            env=environment, check=True, capture_output=True, text=True)
+    assert status.stdout == message + "\n"
+    assert status.stderr == f"Local Mac: {mac_name}\n"
+    assert storage_status(home).get("storageDirectory") == directory
+    result = subprocess.run([str(executable), "host", "settings", "get", "--scope", "storage"],
+                            env=environment, check=True, capture_output=True, text=True)
+    snapshot = json.loads(result.stdout)
+    assert snapshot["macName"] == mac_name
+    setting, = snapshot["settings"]
+    assert setting["value"] == setting["activeValue"] == directory
 
 
 # Steps wait for the state they need. This limit only reports a process that hangs.
@@ -80,7 +99,10 @@ with tempfile.TemporaryDirectory(prefix="Host storage permissions ") as temporar
     storage = root / "Selected parent"
     storage.mkdir(mode=0o750)
     parent_mode = stat.S_IMODE(storage.stat().st_mode)
+    check_storage_read(home, None, "Host storage is not configured.")
     layout = json.loads(configure(home, storage).stdout)
+    directory = str(storage.resolve())
+    check_storage_read(home, directory, f"Job data: {directory}")
     assert stat.S_IMODE(storage.stat().st_mode) == parent_mode
     for name in ("Work", "CompilationCache", "Build"):
         assert stat.S_IMODE((storage / name).stat().st_mode) == 0o700

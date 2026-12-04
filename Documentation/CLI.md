@@ -99,6 +99,28 @@ Toolchain is missing, the runner downloads it and retries once. The log
 contains both attempts. For paired runs, use `--output-directory` to choose
 where the dashboard saves the artifacts.
 
+## Inspect storage
+
+These commands read storage on the Mac where you run them, even from a paired
+dashboard.
+
+```sh
+xcode-runner host storage status
+xcode-runner host storage status --json
+xcode-runner host settings get --scope storage
+```
+
+`host storage status` prints the Mac's name to standard error and the storage
+line to standard output. Both JSON results include a top-level `macName`, even
+when storage is unconfigured. `host settings get --scope storage` shows the
+saved directory as `value` and the active directory as `activeValue`.
+
+With the bundled CLI on a paired dashboard, read `activeStorageDirectory`
+from `xcode-runner host status` for the paired host. For a Mac managed by that
+host, run `xcode-runner host status --mac <id>` with an ID from `host runners`
+and read `settings.activeStorageDirectory`. On a Mac that runs its own service,
+use `host status --local` to query that service.
+
 ## Manage private package access
 
 Use `host settings package-access list`, `add OWNER/REPO`, and
