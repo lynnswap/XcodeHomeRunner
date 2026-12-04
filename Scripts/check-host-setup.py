@@ -110,6 +110,7 @@ with tempfile.TemporaryDirectory(prefix="Host storage permissions ") as temporar
     parent_mode = stat.S_IMODE(storage.stat().st_mode)
     unconfigured = "Host storage is not configured."
     check_storage_read(home, None, unconfigured)
+    assert storage_text(home, stderr=subprocess.STDOUT).stdout.splitlines()[0] == unconfigured
     reader, writer = os.pipe()
     with os.fdopen(reader, "rb") as pipe_reader, os.fdopen(writer, "wb") as pipe_writer:
         os.set_blocking(writer, False)

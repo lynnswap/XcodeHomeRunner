@@ -268,11 +268,12 @@ private func report(_ installation: HostInstallation, storage: HostInstallation.
         let data = try encoder.encode(HostStorageStatus(installation, storage: storage, macName: macName))
         return try FileHandle.standardOutput.write(contentsOf: data + Data("\n".utf8))
     }
-    if let storage {
-        print("Job data: \(storage.directory.path(percentEncoded: false))")
+    let line = if let storage {
+        "Job data: \(storage.directory.path(percentEncoded: false))"
     } else {
-        print("Host storage is not configured.")
+        "Host storage is not configured."
     }
+    try FileHandle.standardOutput.write(contentsOf: Data("\(line)\n".utf8))
     if let macName { reportLocalMac(macName) }
 }
 
