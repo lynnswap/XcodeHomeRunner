@@ -210,9 +210,13 @@ final class PrivatePackageFailure: Sendable {
             remoteRejected = detail.hasPrefix("remote: ") && isRelayRejection(detail)
             // Git prints the relay's rejection text before the HTTP error that names the repository.
             if remoteRejected { continue }
+            let repositoryNotFound = isRepositoryNotFound(detail)
+            // A route that was valid when Git started may return 404 after the relay reloads its grants.
+            let relayNotFound = repositoryNotFound && relayOrigins.contains { detail.hasPrefix("fatal: repository '\($0)") }
             let authenticationFailed = isAuthenticationFailure(detail)
                 || (previousRejection && isRelay502(detail, relayOrigins: relayOrigins))
-            guard authenticationFailed || isRepositoryNotFound(detail) else { continue }
+                || relayNotFound
+            guard authenticationFailed || repositoryNotFound else { continue }
             let remote = GitRemote(detail, relayOrigins: relayOrigins)
             if resolving, let current = candidate {
                 if case .unknownServer = remote {

@@ -228,6 +228,8 @@ let package = Package(name: "{name}", products: [.library(name: "{name}", target
     relay_metadata = Path(layout["hostRoot"]) / "github-packages.json"
     relay_metadata.write_text(json.dumps({"origin": loopback, "repositories": [repository]}))
     check_failure(build_with_dependency({**environment, "FIXTURE_GIT_FAILURE": loopback_error}, *derived), loopback_error, 1)
+    relay_not_found = f"fatal: repository '{url.replace('https://github.com/', loopback)}/' not found"
+    check_failure(build_with_dependency({**environment, "FIXTURE_GIT_FAILURE": relay_not_found}), relay_not_found, 1)
     check_failure(build_with_dependency({**environment, "FIXTURE_GIT_FAILURE": rpc_forbidden}), rpc_forbidden, 0, unknown_server=1)
 
     spare = make_dependency("SpareDependency")
