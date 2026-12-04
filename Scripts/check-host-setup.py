@@ -17,7 +17,12 @@ from execution_pool_probe import build_execution_pool_probe
 scripts = Path(__file__).resolve().parent
 executable = Path(sys.argv[1]).resolve()
 computer_name = subprocess.run(["/usr/sbin/scutil", "--get", "ComputerName"], capture_output=True, text=True)
-mac_name = computer_name.stdout.rstrip("\n") if computer_name.returncode == 0 else os.uname().nodename
+if computer_name.returncode == 0:
+    mac_name = computer_name.stdout.rstrip("\n")
+else:
+    mac_name = subprocess.check_output(
+        ["xcrun", "swift", "-e", "import Foundation; print(ProcessInfo.processInfo.hostName)"], text=True
+    ).rstrip("\n")
 
 
 def configure(home, directory):
