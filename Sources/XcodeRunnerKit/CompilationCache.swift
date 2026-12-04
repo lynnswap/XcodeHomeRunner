@@ -50,6 +50,8 @@ extension URL {
 /// Shares compiler outputs while keeping each job's build database isolated.
 public struct CompilationCache: Sendable {
     static let enableSetting = "COMPILATION_CACHE_ENABLE_CACHING"
+    static let enableSwiftSetting = "SWIFT_ENABLE_COMPILE_CACHE"
+    static let disabledSettings = [enableSetting: "NO", enableSwiftSetting: "NO", "CLANG_ENABLE_COMPILE_CACHE": "NO"]
 
     /// The shared CAS directory. A run creates it when it is missing.
     public var directory: URL

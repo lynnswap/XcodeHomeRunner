@@ -205,7 +205,7 @@ public struct XcodeRunner: Sendable {
                 commandDerivedData = try derived.compilerCanonicalURL()
                 cacheSettings = cache.buildSettings(sourceDirectory: commandSource.workingDirectory, derivedDataDirectory: commandDerivedData)
             }
-            // xcodebuild uses the last assignment: shared-cache defaults, host and job arguments, then --setting.
+            // Among command-line assignments, xcodebuild uses the last one.
             func assignments(_ settings: [String: String]) -> [String] {
                 settings.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }
             }
@@ -215,8 +215,16 @@ public struct XcodeRunner: Sendable {
                 "-derivedDataPath", commandDerivedData.path(percentEncoded: false),
                 "-resultBundlePath", bundleURL.path(percentEncoded: false),
             ] + packageArguments + assignments(cacheSettings) + request.arguments + assignments(request.buildSettings)
-            let cacheAssignment = CompilationCache.enableSetting + "="
-            let enablesCaching = arguments.last { $0.hasPrefix(cacheAssignment) } == cacheAssignment + "YES"
+            func lastValue(for setting: String) -> Substring? {
+                let prefix = setting + "="
+                return arguments.last { $0.hasPrefix(prefix) }?.dropFirst(prefix.count)
+            }
+            let cacheSetting = lastValue(for: CompilationCache.enableSwiftSetting) ?? lastValue(for: CompilationCache.enableSetting)
+            let configurationVariable = "XCODE_XCCONFIG_FILE"
+            let configurationOverride = environment[configurationVariable] ?? ProcessInfo.processInfo.environment[configurationVariable]
+            let hasConfigurationOverride = arguments.contains("-xcconfig") || (configurationOverride?.isEmpty == false)
+            // A project can enable the cache even without a command-line assignment.
+            let canReplayCachedDiagnostics = hasConfigurationOverride || cacheSetting != "NO"
 
             var options = PlatformOptions()
             options.createSession = true
@@ -270,10 +278,31 @@ public struct XcodeRunner: Sendable {
                 }
                 guard case .exited(let code) = status, code != 0, action != .testWithoutBuilding else { break }
                 let diagnostics = execution.closureResult
-                if enablesCaching && !retriedWithoutCaching && diagnostics.cachedDiagnosticsCrash {
+                if canReplayCachedDiagnostics && !retriedWithoutCaching && diagnostics.cachedDiagnosticsCrash {
+                    let uncachedSettings = assignments(CompilationCache.disabledSettings)
+                    if hasConfigurationOverride {
+                        // Both -xcconfig and XCODE_XCCONFIG_FILE take precedence over command-line settings.
+                        let override = directory.appending(path: "CompilationCacheRetry.xcconfig")
+                        var configuration = ""
+                        if let configurationOverride, !configurationOverride.isEmpty {
+                            let workingDirectory = URL(
+                                filePath: commandSource.workingDirectory.path(percentEncoded: false), directoryHint: .isDirectory
+                            )
+                            let original = URL(filePath: configurationOverride, relativeTo: workingDirectory).path(percentEncoded: false)
+                            // An xcconfig include cannot quote these characters inside a path.
+                            guard !original.contains(where: { $0 == "\"" || $0.isNewline }) else {
+                                try writeOutput(Data("\nXcodeRunner: Cannot retry with compilation caching disabled because the XCODE_XCCONFIG_FILE path cannot be included.\n".utf8))
+                                break
+                            }
+                            configuration = "#include? \"\(original)\"\n"
+                        }
+                        configuration += uncachedSettings.joined(separator: "\n") + "\n"
+                        try configuration.write(to: override, atomically: true, encoding: .utf8)
+                        environment[configurationVariable] = override.path(percentEncoded: false)
+                    }
                     try preserveResultBundle(as: "Results-before-cache-retry.xcresult")
                     try writeOutput(Data("\nXcodeRunner: Retrying with compilation caching disabled after the Swift cached diagnostics crash.\n".utf8))
-                    arguments.append(cacheAssignment + "NO")
+                    arguments += uncachedSettings
                     retriedWithoutCaching = true
                 } else if diagnostics.needsMetalToolchain && !downloadedMetalToolchain {
                     let components = XcodeComponentTool(executableURL: executableURL, environment: environment)

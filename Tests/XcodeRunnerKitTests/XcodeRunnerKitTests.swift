@@ -189,10 +189,10 @@ struct XcodeRunnerKitTests {
     }
 
     enum CachedBuildOutcome: String, CaseIterable, Sendable {
-        case recovered, retryFailed, cacheDisabledByArgument, cacheDisabledBySetting, testWithoutBuilding
+        case recovered, externalConfiguration, retryFailed, cacheDisabledByArgument, cacheDisabledBySetting, testWithoutBuilding
         case otherServiceCrash, otherCompilerFailure
 
-        var retries: Bool { self == .recovered || self == .retryFailed }
+        var retries: Bool { self == .recovered || self == .externalConfiguration || self == .retryFailed }
     }
 
     @Test(arguments: CachedBuildOutcome.allCases)
@@ -203,17 +203,26 @@ struct XcodeRunnerKitTests {
         let executable = try script(#"""
         set -eu
         action="$1"
-        cache=unset
+        cache=project
+        swift_cache=project
+        clang_cache=project
         while [ "$#" -gt 0 ]; do
             case "$1" in
                 -resultBundlePath) shift; bundle="$1" ;;
                 COMPILATION_CACHE_ENABLE_CACHING=*) cache="${1#*=}" ;;
+                SWIFT_ENABLE_COMPILE_CACHE=*) swift_cache="${1#*=}" ;;
+                CLANG_ENABLE_COMPILE_CACHE=*) clang_cache="${1#*=}" ;;
             esac
             shift
         done
         mkdir "$bundle"
         echo "$action cache=$cache"
-        if [ "$cache" = NO ] && [ "$OUTCOME" = recovered ]; then
+        if [ "$cache" = NO ] && [ "$OUTCOME" = externalConfiguration ]; then
+            grep -Fx "#include? \"$BUILD_CONFIGURATION\"" "$XCODE_XCCONFIG_FILE" >/dev/null
+            grep -Fx 'SWIFT_ENABLE_COMPILE_CACHE=NO' "$XCODE_XCCONFIG_FILE" >/dev/null
+        fi
+        if [ "$cache" = NO ] && { [ "$OUTCOME" = recovered ] || [ "$OUTCOME" = externalConfiguration ]; }; then
+            [ "$swift_cache" = NO ] && [ "$clang_cache" = NO ] || exit 66
             echo '** TEST SUCCEEDED **'
             exit 0
         fi
@@ -228,7 +237,9 @@ struct XcodeRunnerKitTests {
         exit 65
         """#, at: root)
         var request = XcodeBuildRequest(source: .package(root), scheme: "Probe", outputDirectory: root.appending(path: "output"))
-        request.compilationCache = CompilationCache(directory: root.appending(path: "CAS"))
+        if outcome != .retryFailed {
+            request.compilationCache = CompilationCache(directory: root.appending(path: "CAS"))
+        }
         request.environment["OUTCOME"] = outcome.rawValue
         if outcome == .cacheDisabledByArgument {
             request.arguments = ["COMPILATION_CACHE_ENABLE_CACHING=NO"]
@@ -237,8 +248,21 @@ struct XcodeRunnerKitTests {
             request.arguments = ["COMPILATION_CACHE_ENABLE_CACHING=YES"]
             request.buildSettings["COMPILATION_CACHE_ENABLE_CACHING"] = "NO"
         }
-        let action: XcodeBuildAction = outcome == .testWithoutBuilding ? .testWithoutBuilding
-            : outcome == .retryFailed ? .build : .test
+        if outcome == .recovered {
+            request.buildSettings["SWIFT_ENABLE_COMPILE_CACHE"] = "YES"
+            request.buildSettings["CLANG_ENABLE_COMPILE_CACHE"] = "YES"
+        }
+        if outcome == .externalConfiguration {
+            let configuration = root.appending(path: "Local settings.xcconfig")
+            try "SWIFT_ENABLE_COMPILE_CACHE = YES\n".write(to: configuration, atomically: true, encoding: .utf8)
+            request.environment["XCODE_XCCONFIG_FILE"] = configuration.lastPathComponent
+            request.environment["BUILD_CONFIGURATION"] = try configuration.compilerCanonicalURL().path(percentEncoded: false)
+        }
+        let action: XcodeBuildAction = switch outcome {
+        case .testWithoutBuilding: .testWithoutBuilding
+        case .retryFailed: .build
+        default: .test
+        }
         let streamed = root.appending(path: "streamed")
         try Data().write(to: streamed)
         let handle = try FileHandle(forWritingTo: streamed)
@@ -252,13 +276,21 @@ struct XcodeRunnerKitTests {
         } catch let failure as XcodeBuildFailure {
             result = try #require(failure.result)
         }
-        let expectedExit: Int32 = outcome == .recovered ? 0 : outcome == .retryFailed ? 70 : 65
+        let expectedExit: Int32 = switch outcome {
+        case .recovered, .externalConfiguration: 0
+        case .retryFailed: 70
+        default: 65
+        }
         #expect(result.status == .exited(expectedExit))
         let log = try String(contentsOf: result.logURL, encoding: .utf8)
         #expect(log == (try String(contentsOf: streamed, encoding: .utf8)))
         let attempts = log.split(separator: "\n").filter { $0.hasPrefix("\(action.rawValue) cache=") }
-        let cacheWasDisabled = outcome == .cacheDisabledByArgument || outcome == .cacheDisabledBySetting
-        let expectedAttempts = ["\(action.rawValue) cache=\(cacheWasDisabled ? "NO" : "YES")"]
+        let firstCache: String = switch outcome {
+        case .cacheDisabledByArgument, .cacheDisabledBySetting: "NO"
+        case .retryFailed: "project"
+        default: "YES"
+        }
+        let expectedAttempts = ["\(action.rawValue) cache=\(firstCache)"]
             + (outcome.retries ? ["\(action.rawValue) cache=NO"] : [])
         #expect(attempts.map(String.init) == expectedAttempts)
         let firstBundle = result.jobDirectory.appending(path: "Results-before-cache-retry.xcresult")
