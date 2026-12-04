@@ -273,8 +273,12 @@ private func report(_ installation: HostInstallation, storage: HostInstallation.
     } else {
         "Host storage is not configured."
     }
-    try FileHandle.standardOutput.write(contentsOf: Data("\(line)\n".utf8))
-    if let macName { reportLocalMac(macName) }
+    print(line)
+    if let macName {
+        // Keep the storage line first when the caller combines stdout and stderr.
+        fflush(nil)
+        reportLocalMac(macName)
+    }
 }
 
 private func reportLocalMac(_ name: String) {
