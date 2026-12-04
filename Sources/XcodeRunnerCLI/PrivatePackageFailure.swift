@@ -12,10 +12,12 @@ final class PrivatePackageFailure: Sendable {
     }
     private let output = Mutex(Output())
     private let hostRoot: URL
+    private let quiet: Bool
     private let startingRelayOrigin: String?
 
-    init(hostRoot: URL) {
+    init(hostRoot: URL, quiet: Bool) {
         self.hostRoot = hostRoot
+        self.quiet = quiet
         startingRelayOrigin = Self.relayOrigin(at: hostRoot)
     }
 
@@ -51,6 +53,9 @@ final class PrivatePackageFailure: Sendable {
         if failures.unidentifiedAuthenticationFailure {
             messages.append("XcodeRunner: Git reported an authentication failure during package updates without identifying the repository. Could not verify its private package grant. Check the GitHub dependencies under Private Package Access on the managing host or its paired dashboard.")
         }
+        if quiet, failures.omittedUpdateDetails, messages.isEmpty {
+            messages.append("XcodeRunner: Xcode did not include enough detail to identify the package update error. Rerun without -quiet to see the Git error.")
+        }
         guard !messages.isEmpty else { return }
         let data = Data(("\n" + messages.joined(separator: "\n") + "\n").utf8)
         // Diagnostics are best effort. A settings or file error must not replace the build failure.
@@ -79,6 +84,7 @@ final class PrivatePackageFailure: Sendable {
     private struct Failures {
         var repositories: [String: Failure] = [:]
         var unidentifiedAuthenticationFailure = false
+        var omittedUpdateDetails = false
 
         mutating func record(_ failure: Failure) {
             let key = failure.repository.lowercased()
@@ -103,11 +109,13 @@ final class PrivatePackageFailure: Sendable {
         var failures = Failures()
         var updating: Set<String> = []
         var readingUpdateErrors = false
+        var remoteRejected = false
         var updateFailures = Failures()
         for try await line in file.bytes.lines {
             if line == "Command line invocation:" || line == "Resolve Package Graph" {
                 resolving = false
                 readingUpdateErrors = false
+                remoteRejected = false
                 candidate = nil
                 failures = Failures()
                 updating.removeAll()
@@ -117,12 +125,14 @@ final class PrivatePackageFailure: Sendable {
             if line.hasPrefix(resolutionError) {
                 resolving = true
                 readingUpdateErrors = false
+                remoteRejected = false
                 candidate = nil
                 failures = Failures()
                 continue
             }
             if line.hasPrefix("Updating from ") {
                 updating.insert(String(line.dropFirst("Updating from ".count)))
+                remoteRejected = false
                 continue
             }
             let indentation = line.prefix(while: \.isWhitespace).count
@@ -133,25 +143,34 @@ final class PrivatePackageFailure: Sendable {
                 if resolving {
                     for failure in updateFailures.repositories.values { failures.record(failure) }
                     failures.unidentifiedAuthenticationFailure = updateFailures.unidentifiedAuthenticationFailure
+                    failures.omittedUpdateDetails = updating.isEmpty
                 } else {
                     readingUpdateErrors = true
                 }
                 candidate = nil
+                remoteRejected = false
                 continue
             }
             if indentation == 0 {
                 resolving = false
                 readingUpdateErrors = false
                 candidate = nil
+                remoteRejected = false
                 continue
             }
             if resolving, let header = detail.wholeMatch(of: #/Failed to (?:clone|fetch) repository (\S+):/#) {
                 candidate = repository(in: header.1).map { ($0, indentation) }
+                remoteRejected = false
                 continue
             }
             if let current = candidate, indentation <= current.indentation { candidate = nil }
             guard resolving || readingUpdateErrors else { continue }
+            let previousRejection = remoteRejected
+            remoteRejected = detail.hasPrefix("remote: ") && isRelayRejection(detail)
+            // Git prints the relay's rejection text before the HTTP error that names the repository.
+            if remoteRejected { continue }
             let authenticationFailed = isAuthenticationFailure(detail)
+                || (previousRejection && isRelay502(detail, relayOrigins: relayOrigins))
             guard authenticationFailed || isRepositoryNotFound(detail) else { continue }
             let remote = GitRemote(detail, relayOrigins: relayOrigins)
             if resolving, let current = candidate {
@@ -229,6 +248,13 @@ final class PrivatePackageFailure: Sendable {
     private static func isRelayRejection(_ line: Substring) -> Bool {
         line.hasSuffix(": The host has not allowed this package repository.")
             || line.hasSuffix(": Sign in to GitHub on the managing host to fetch private packages.")
+    }
+
+    private static func isRelay502(_ line: Substring, relayOrigins: [String]) -> Bool {
+        guard let match = line.wholeMatch(of: #/fatal: unable to access '(http:\/\/[^']+)': The requested URL returned error: 502/#) else {
+            return false
+        }
+        return relayOrigins.contains { match.1.hasPrefix($0) }
     }
 
     private static func isRepositoryNotFound(_ line: Substring) -> Bool {

@@ -182,7 +182,7 @@ struct BuildOptions: ParsableArguments {
             }
         }
         let configuredRunner = runner
-        let packageFailure = host.map { PrivatePackageFailure(hostRoot: $0.hostRoot) }
+        let packageFailure = host.map { PrivatePackageFailure(hostRoot: $0.hostRoot, quiet: request.arguments.contains("-quiet")) }
         let task = Task {
             do {
                 return try await configuredRunner.run(action, request: request) { data in

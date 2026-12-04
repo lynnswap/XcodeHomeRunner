@@ -161,19 +161,20 @@ let package = Package(name: "Probe", products: [.library(name: "Probe", targets:
     guide = f"Could not verify the private package grant for {repository}."
     forbidden = f"fatal: unable to access '{url}/': The requested URL returned error: 403"
 
-    def build_with_dependency(environment, *arguments):
+    def build_with_dependency(environment, *arguments, quiet=False):
         return subprocess.run(
             [str(executable), "build", "--package", str(package), "--scheme", "Probe", "--pool-directory", str(pool), *arguments,
-             "--", "-scmProvider", "system", "-disablePackageRepositoryCache"],
+             "--", "-scmProvider", "system", "-disablePackageRepositoryCache", *(["-quiet"] if quiet else [])],
             env=environment, capture_output=True, text=True, timeout=HANG_LIMIT)
 
-    def check_failure(result, error, expected, unidentified=0):
+    def check_failure(result, error, expected, unidentified=0, quiet_hint=0):
         assert result.returncode == os.EX_IOERR, (result.returncode, result.stdout, result.stderr)
         log = Path(next(line[5:] for line in result.stderr.splitlines() if line.startswith("Log: "))).read_text()
         for output in (result.stdout, log):
             assert error in output and output.count(guide) == expected, output
             assert "has no private package grant" not in output, output
             assert output.count("without identifying the repository") == unidentified, output
+            assert output.count("Rerun without -quiet") == quiet_hint, output
 
     for error, expected in [("fatal: could not read Username for 'https://github.com': terminal prompts disabled", 1),
                             (forbidden, 1),
@@ -229,6 +230,12 @@ let package = Package(name: "{name}", products: [.library(name: "{name}", target
     ambiguous = build_with_dependency({**environment, **spare_rewrite, "FIXTURE_GIT_FAILURE": authentication}, *derived)
     assert f"Updating from {url}" in ambiguous.stdout and f"Updating from {spare_url}" in ambiguous.stdout, ambiguous.stdout
     check_failure(ambiguous, authentication, 0, unidentified=1)
+    relay_status = loopback_error.replace("403", "502")
+    rejection = "remote: The host has not allowed this package repository.\n" + relay_status
+    rejected = build_with_dependency({**environment, **spare_rewrite, "FIXTURE_GIT_FAILURE": rejection}, *derived)
+    check_failure(rejected, relay_status, 1)
+    quiet = build_with_dependency({**environment, **spare_rewrite, "FIXTURE_GIT_FAILURE": forbidden}, *derived, quiet=True)
+    check_failure(quiet, "fetch updates from remote repositories:", 0, quiet_hint=1)
 
 
 with tempfile.TemporaryDirectory(prefix="Hosted CLI unavailable storage ") as temporary:
