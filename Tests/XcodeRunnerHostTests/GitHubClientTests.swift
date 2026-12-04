@@ -9,6 +9,7 @@ actor GitHubTestTransport {
         let body: String
         var status = 200
         var headers: [String: String] = [:]
+        var beforeReply: (@Sendable () async -> Void)?
     }
 
     private var replies: [Reply]
@@ -16,7 +17,7 @@ actor GitHubTestTransport {
 
     init(_ replies: [Reply]) { self.replies = replies }
 
-    func send(_ request: URLRequest) throws -> (Data, URLResponse) {
+    func send(_ request: URLRequest) async throws -> (Data, URLResponse) {
         requests.append(request)
         let reply = try #require(replies.first, "Unexpected HTTP request: \(request.url?.absoluteString ?? "nil")")
         replies.removeFirst()
@@ -25,6 +26,7 @@ actor GitHubTestTransport {
         let response = try #require(HTTPURLResponse(
             url: url, statusCode: reply.status, httpVersion: nil, headerFields: reply.headers
         ))
+        await reply.beforeReply?()
         return (Data(reply.body.utf8), response)
     }
 
@@ -32,6 +34,47 @@ actor GitHubTestTransport {
 }
 
 struct GitHubClientTests {
+    @MainActor @Test func recordsAnOfferEvenWhenTheCapacityWatcherReissuesItsPoll() async throws {
+        let capacity = GitHubJobCapacity()
+        capacity.update(listening: [1: ["runner"]], freeSlots: 1)
+        let sets = "/_apis/runtime/runnerscalesets"
+        let offer = #"[{"messageType":"JobAvailable","runnerRequestId":47}]"#
+        let message = String(decoding: try JSONEncoder().encode(offer), as: UTF8.self)
+        let transport = GitHubTestTransport([
+            .init(path: "/actions/runner-registration", body: #"{"url":"https://example.com","token":"admin"}"#),
+            .init(path: sets, body: #"{"value":[{"id":1,"labels":[{"name":"fixture","type":"System"}]}]}"#),
+            .init(path: sets + "/1/sessions",
+                  body: #"{"sessionId":"00000000-0000-0000-0000-000000000001","messageQueueUrl":"https://example.com/queue","messageQueueAccessToken":"queue","statistics":{"totalAssignedJobs":0}}"#),
+            .init(path: "/queue", body: #"{"messageId":3,"body":\#(message)}"#, beforeReply: {
+                await capacity.update(listening: [1: ["runner"]], freeSlots: 0)
+                // A response can already be in flight when cancellation reaches the transport.
+                try? await Task.sleep(for: .seconds(5))
+            }),
+        ])
+        let directory = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let grant = GitHubRunnerScaleSet.Grant(repository: "example/project", registrationToken: "test")
+        let set = try await GitHubRunnerScaleSet.connect(grant: grant, name: "runner", labels: ["fixture"], owner: "runner",
+            sessionFile: directory.appending(path: "session.json"), renewGrant: { grant }, transport: { try await transport.send($0) })
+        let timeline = GitHubJobTimeline(logsDirectory: directory)
+        await #expect(throws: CancellationError.self) {
+            try await set.listen(pool: HostExecutionPool(directory: directory),
+                trace: .init(timeline: timeline, repositoryID: 1, workload: .simulator),
+                hasCapacity: { capacity.offered.contains("runner") }, workerIsRunning: { false },
+                whileAuthorized: { _ in throw CancellationError() },
+                begin: { Issue.record("A discarded response started admission") }, finish: {},
+                run: { _, _, _ in Issue.record("A discarded response launched a runner") })
+        }
+        await timeline.flush()
+        let entries = try timelineEntries(at: directory.appending(path: "github-job-timeline.jsonl"))
+        let sent = try #require(entries.first { $0["event"] as? String == "pollSent" })
+        let received = try #require(entries.first { $0["event"] as? String == "offerReceived" })
+        #expect(received["runnerRequestID"] as? Int == 47)
+        #expect(received["pollID"] as? String == sent["pollID"] as? String)
+        #expect(!entries.contains { $0["event"] as? String == "admissionQueued" })
+    }
+
     enum LabelChange: CaseIterable {
         case idle, busy, staleXcodeOffer, staleXcodeAssignment, staleXcodeOrphan
     }
@@ -133,6 +176,14 @@ struct GitHubClientTests {
         await restarted.flush()
         #expect(try timelineEntries(at: previous).map { $0["runnerRequestID"] as? Int } == [3, 4])
         #expect(try timelineEntries(at: current).map { $0["runnerRequestID"] as? Int } == [5])
+        let archived = directory.appending(path: "archive.jsonl")
+        try files.moveItem(at: current, to: archived)
+        var sixth = entry
+        sixth.runnerRequestID = 6
+        restarted.record(sixth)
+        await restarted.flush()
+        #expect(try timelineEntries(at: archived).map { $0["runnerRequestID"] as? Int } == [5])
+        #expect(try timelineEntries(at: current).map { $0["runnerRequestID"] as? Int } == [6])
     }
 
     private func timelineEntries(at url: URL) throws -> [[String: Any]] {

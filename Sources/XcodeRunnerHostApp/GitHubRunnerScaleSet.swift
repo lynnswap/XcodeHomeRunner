@@ -75,6 +75,12 @@ package struct GitHubRunnerScaleSet: Sendable {
         let statistics: Statistics?
     }
 
+    private struct PolledMessage: Sendable {
+        let id: Int
+        let events: [Offer]
+        let statistics: Statistics?
+    }
+
     private struct Label: Codable { let name: String; var type = "System" }
     private struct ScaleSet: Decodable {
         let id: Int
@@ -109,6 +115,7 @@ package struct GitHubRunnerScaleSet: Sendable {
         struct Reference: Decodable { let id: Int }
     }
     private let id: Int
+    private let name: String
     private let labels: [String]
     private let needsLabelRefresh: Bool
     private let hasStaleXcodeLabels: Bool
@@ -246,7 +253,8 @@ package struct GitHubRunnerScaleSet: Sendable {
             }
         }
         let observedLabels = existing == nil ? scaleSet.labels : updatedLabels ?? scaleSet.labels
-        return Self(id: id, labels: observedLabels.map(\.name).sorted(), needsLabelRefresh: needsLabelRefresh, hasStaleXcodeLabels: hasStaleXcodeLabels,
+        return Self(id: id, name: name, labels: observedLabels.map(\.name).sorted(),
+                    needsLabelRefresh: needsLabelRefresh, hasStaleXcodeLabels: hasStaleXcodeLabels,
                     sessionFile: sessionFile, session: session, endpoint: endpoint,
                     runnersURL: runners,
                     admin: admin, queue: queue, transport: transport)
@@ -285,7 +293,7 @@ package struct GitHubRunnerScaleSet: Sendable {
         run: @escaping @MainActor @Sendable (Int32, @MainActor @Sendable (Int) -> Void, @MainActor @Sendable () -> Void) async throws -> Void
     ) async throws {
         var trace = context
-        trace.listener = .init(scaleSetID: id, sessionID: session.sessionId, labels: labels)
+        trace.listener = .init(scaleSetID: id, name: name, sessionID: session.sessionId, labels: labels)
         trace.record(.sessionOpened) {
             $0.assignedJobs = session.statistics?.totalAssignedJobs
             $0.availableJobs = session.statistics?.totalAvailableJobs
@@ -319,16 +327,13 @@ package struct GitHubRunnerScaleSet: Sendable {
                             retryUntil = nil
                             continue
                         }
-                        let body = message.body ?? ""
-                        let events = body.isEmpty ? [] : try JSONDecoder().decode([Offer].self, from: Data(body.utf8))
-                        for event in events { Self.record(event, messageID: message.messageId, trace: trace) }
                         if jobs.holdsSlot, !jobs.started, try workerIsRunning() { jobs.workerStarted() }
                         if let assigned = message.statistics?.totalAssignedJobs { jobs.observeDemand(assigned) }
                         // A recovered assignment may be described only by an aggregate count. Launching any
                         // worker here could pick up a job that matched an unavailable Xcode or runtime.
-                        if !hasStaleXcodeLabels { try await jobs.receive(events, statistics: message.statistics) }
-                        try await acknowledge(message.messageId)
-                        last = message.messageId
+                        if !hasStaleXcodeLabels { try await jobs.receive(message.events, statistics: message.statistics) }
+                        try await acknowledge(message.id)
+                        last = message.id
                         retryUntil = nil
                     } catch {
                         try Task.checkCancellation()
@@ -550,9 +555,9 @@ package struct GitHubRunnerScaleSet: Sendable {
 
     @MainActor private func next(after last: Int?, capacity: @escaping @MainActor @Sendable () -> GitHubJobTimeline.Capacity,
                                  trace: GitHubJobTimeline.Context,
-                                 ended: @escaping @MainActor @Sendable () -> Bool) async throws -> Message? {
+                                 ended: @escaping @MainActor @Sendable () -> Bool) async throws -> PolledMessage? {
         let advertised = capacity()
-        return try await withThrowingTaskGroup(of: Message?.self) { group in
+        return try await withThrowingTaskGroup(of: PolledMessage?.self) { group in
             group.addTask { try await poll(after: last, capacity: advertised, trace: trace) }
             group.addTask {
                 await Self.waitForPollChange { capacity().slots != advertised.slots || ended() }
@@ -568,12 +573,12 @@ package struct GitHubRunnerScaleSet: Sendable {
         for await value in Observations(changed) where value { return }
     }
 
-    private func poll(after last: Int?, capacity: GitHubJobTimeline.Capacity, trace: GitHubJobTimeline.Context) async throws -> Message? {
+    private func poll(after last: Int?, capacity: GitHubJobTimeline.Capacity, trace: GitHubJobTimeline.Context) async throws -> PolledMessage? {
         try await queue.perform { session in try await poll(session, after: last, capacity: capacity, trace: trace) }
     }
 
     private func poll(_ session: Session, after last: Int?, capacity: GitHubJobTimeline.Capacity,
-                      trace: GitHubJobTimeline.Context) async throws -> Message? {
+                      trace: GitHubJobTimeline.Context) async throws -> PolledMessage? {
         var url = session.messageQueueUrl
         if let last { url = url.appending(queryItems: [.init(name: "lastMessageId", value: String(last))]) }
         var request = URLRequest(url: url, timeoutInterval: 120)
@@ -598,7 +603,12 @@ package struct GitHubRunnerScaleSet: Sendable {
                 $0.assignedJobs = message?.statistics?.totalAssignedJobs
                 $0.availableJobs = message?.statistics?.totalAvailableJobs
             }
-            return message
+            guard let message else { return nil }
+            let body = message.body ?? ""
+            let events = body.isEmpty ? [] : try JSONDecoder().decode([Offer].self, from: Data(body.utf8))
+            // The capacity watcher can win the task group even after GitHub has sent this message.
+            for event in events { Self.record(event, messageID: message.messageId, pollID: pollID, trace: trace) }
+            return PolledMessage(id: message.messageId, events: events, statistics: message.statistics)
         } catch {
             if case GitHubError.response(let code, _) = error { status = code }
             trace.record(.pollInterrupted) {
@@ -610,7 +620,7 @@ package struct GitHubRunnerScaleSet: Sendable {
         }
     }
 
-    private static func record(_ offer: Offer, messageID: Int, trace: GitHubJobTimeline.Context) {
+    private static func record(_ offer: Offer, messageID: Int, pollID: UUID, trace: GitHubJobTimeline.Context) {
         let event: GitHubJobTimeline.Event
         switch offer.messageType {
         case "JobAvailable": event = .offerReceived
@@ -621,6 +631,7 @@ package struct GitHubRunnerScaleSet: Sendable {
         }
         trace.record(event) {
             $0.messageID = messageID
+            $0.pollID = pollID
             $0.runnerRequestID = offer.runnerRequestId
             $0.runnerID = offer.runnerId
             $0.workflowRunID = offer.details?.workflowRunId

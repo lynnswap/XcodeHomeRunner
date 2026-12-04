@@ -42,6 +42,7 @@ final class GitHubJobTimeline: Sendable {
 
     struct Listener: Encodable, Sendable {
         let scaleSetID: Int
+        let name: String
         let sessionID: UUID
         let labels: [String]
     }
@@ -112,14 +113,12 @@ final class GitHubJobTimeline: Sendable {
         }
     }
 
-    /// Its file handle, encoder, and rotation state are used only on the timeline queue.
+    /// The encoder, file appends, and rotation are used only on the timeline queue.
     private final class Writer: @unchecked Sendable {
         private let current: URL
         private let previous: URL
         private let maximumBytes: UInt64
         private let encoder = JSONEncoder()
-        private var file: FileHandle?
-        private var bytes: UInt64 = 0
         private var reportedError = false
 
         init(directory: URL, maximumBytes: UInt64) {
@@ -138,22 +137,20 @@ final class GitHubJobTimeline: Sendable {
                 line.append(0x0a)
                 let size = UInt64(line.count)
                 guard size <= maximumBytes else { throw CocoaError(.fileWriteOutOfSpace) }
-                var destination = try file ?? openFile()
+                var (destination, bytes) = try openFile()
                 if bytes > maximumBytes - size {
                     guard rename(current.path(percentEncoded: false), previous.path(percentEncoded: false)) == 0 else {
                         throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
                     }
-                    destination = try openFile()
+                    (destination, bytes) = try openFile()
                 }
                 do { try destination.write(contentsOf: line) }
                 catch {
                     try? destination.truncate(atOffset: bytes)
                     throw error
                 }
-                bytes += size
                 reportedError = false
             } catch {
-                file = nil
                 if !reportedError {
                     let timestamp = entry.timestamp.ISO8601Format(.init(includingFractionalSeconds: true))
                     let message = "\(timestamp) Could not write the GitHub job timeline. Some events may be missing.\n"
@@ -163,20 +160,23 @@ final class GitHubJobTimeline: Sendable {
             }
         }
 
-        private func openFile() throws -> FileHandle {
+        private func openFile() throws -> (FileHandle, UInt64) {
+            // Open each time so archiving or removing the active file never strands later records.
             let descriptor = open(current.path(percentEncoded: false), O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0o600)
             guard descriptor >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
             let opened = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
             let end = try opened.seekToEnd()
-            bytes = try Self.endOfLastLine(in: opened, before: end)
+            let bytes = try Self.endOfLastLine(in: opened, before: end)
             if bytes < end { try opened.truncate(atOffset: bytes) }
-            file = opened
-            return opened
+            return (opened, bytes)
         }
 
         /// A process can exit after writing only part of the final record.
         private static func endOfLastLine(in file: FileHandle, before end: UInt64) throws -> UInt64 {
-            var offset = end
+            guard end > 0 else { return 0 }
+            var offset = end - 1
+            try file.seek(toOffset: offset)
+            if try file.read(upToCount: 1)?.first == 0x0a { return end }
             while offset > 0 {
                 let length = Int(min(offset, 4096))
                 offset -= UInt64(length)

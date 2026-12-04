@@ -497,8 +497,7 @@ with tempfile.TemporaryDirectory(prefix='RunnerHost admission ') as temporary:
             assert offer['listener']['labels'] == ['fixture'] and offer['requestedLabels'] == ['fixture']
             assert offer['workflowRunID'] == 47 and offer['queueTime'] == '2026-01-01T12:00:00.123Z'
             assert offer['scaleSetAssignTime'] == '2026-01-01T12:01:00.000Z'
-            response = next(record for record in records if record['event'] == 'pollResponded'
-                            and record['listener'] == offer['listener'] and record.get('messageID') == offer['messageID'])
+            response = next(record for record in records if record['event'] == 'pollResponded' and record['pollID'] == offer['pollID'])
             poll = next(record for record in records if record['event'] == 'pollSent' and record['pollID'] == response['pollID'])
             assert poll['capacity'] == 0 and poll['capacityReason'] == 'notSelected'
             assert poll['timestamp'] <= response['timestamp'] <= offer['timestamp']

@@ -467,8 +467,9 @@ Read the previous file first when the wait crosses a rotation.
    `runnerLaunched` and use that runner ID to match pickup. Several jobs can
    share a workflow run ID. The scale-set request ID and job UUID are separate
    from the job ID in the Actions REST API.
-2. Before the first offer or assignment, compare the requested labels with
-   `listener.labels` and look for `pollSent` records with positive `capacity`.
+2. Before the first offer or assignment, check `listener.labels` or the
+   scale-set `listener.name` used in `runs-on`, and look for `pollSent` records
+   with positive `capacity`.
    Match `pollResponded` by `pollID` for a successful HTTP response. A cancelled,
    failed, or outstanding poll leaves delivery uncertain. For zero capacity,
    `capacityReason` distinguishes a label refresh from a scale set the pool did
@@ -477,9 +478,11 @@ Read the previous file first when the wait crosses a rotation.
    for GitHub. If eligible slots are already offered to other sets, the listener
    can wait for its turn. Positive capacity marked `holdingSlot` belongs to a
    job already in admission.
-3. Compare `admissionQueued` and `slotAcquired` for local admission wait. For an
-   offer the host also records the acquire request and whether GitHub granted
-   it. `runnerLaunched` marks the start of the local runner supervisor.
+3. Compare `admissionQueued` and `slotAcquired` for local admission wait. GitHub
+   can redeliver a message if a capacity change made the listener reissue its
+   poll before starting admission. For an offer the host also records the
+   acquire request and whether GitHub granted it. `runnerLaunched` marks the
+   start of the local runner supervisor.
    `workerObserved` or `jobStarted`, when present, records when the host first
    observed the worker or received GitHub's start message.
 
