@@ -81,11 +81,15 @@ struct HostInstallationTests {
         try files.removeItem(at: queue)
         maintenance.stage("101")
         let staged = try #require(try files.contentsOfDirectory(at: queue, includingPropertiesForKeys: nil).first)
-        let entry = staged.appending(path: "data")
+        let folder = staged.appending(path: "nested")
+        try files.createDirectory(at: folder.appending(path: "empty"), withIntermediateDirectories: true)
+        let entry = folder.appending(path: "data")
         try Data().write(to: entry)
         let unrelated = root.appending(path: "unrelated")
-        try Data().write(to: unrelated)
-        try files.createSymbolicLink(at: staged.appending(path: "link"), withDestinationURL: unrelated)
+        try files.createDirectory(at: unrelated, withIntermediateDirectories: false)
+        let retained = unrelated.appending(path: "retained")
+        try Data("retained".utf8).write(to: retained)
+        try files.createSymbolicLink(at: folder.appending(path: "link"), withDestinationURL: unrelated)
         try #require(chflags(entry.path, UInt32(UF_IMMUTABLE)) == 0)
         defer { _ = chflags(entry.path, 0) }
         try maintenance.deleteStaged()
@@ -94,7 +98,7 @@ struct HostInstallationTests {
         try #require(chflags(entry.path, 0) == 0)
         try maintenance.deleteStaged()
         #expect(try files.contentsOfDirectory(atPath: queue.path).isEmpty)
-        #expect(files.fileExists(atPath: unrelated.path))
+        #expect(try String(contentsOf: retained, encoding: .utf8) == "retained")
     }
 
     @Test func hostedJobsUseEnabledDefaultsAndKeepExplicitOverrides() throws {

@@ -262,7 +262,7 @@ package struct CompilationCacheMaintenance: Sendable {
                         do {
                             guard let location = try root.open(namespace),
                                   let queue = try location.open(Self.queueName, allowNonDirectory: false) else { continue }
-                            delete(in: queue, namespace: namespace, names: try queue.directories())
+                            try delete(in: queue, namespace: namespace)
                         } catch {
                             report("Deletion in \(namespace) failed (1 error): \(error.localizedDescription).")
                         }
@@ -274,23 +274,18 @@ package struct CompilationCacheMaintenance: Sendable {
         }
     }
 
-    private func delete(in queue: Directory, namespace: String, names: [String]) {
+    private func delete(in queue: Directory, namespace: String) throws {
+        let device = try Directory.info(queue.fd).st_dev
         var deleted = 0
         var failures: [String] = []
-        for name in names where UUID(uuidString: name)?.uuidString == name {
-            let code = withWatchdog("Deletion in \(namespace) has taken over five minutes (1 generation, \(name)).") {
-                // A single CAS generation can contain millions of files in a flat directory.
-                if removefileat(queue.fd, name, nil, UInt32(REMOVEFILE_RECURSIVE_SLIM)) != 0, errno != ENOENT {
-                    return errno
+        for name in try queue.directories() where UUID(uuidString: name)?.uuidString == name {
+            do {
+                try withWatchdog("Deletion in \(namespace) has taken over five minutes (1 generation, \(name)).") {
+                    try name.withCString { try Directory.removeTree($0, in: queue.fd, device: device) }
                 }
-                // The slim walker can leave an empty directory that it never had to enter.
-                if unlinkat(queue.fd, name, AT_REMOVEDIR) != 0, errno != ENOENT { return errno }
-                return 0
-            }
-            if code == 0 {
                 deleted += 1
-            } else {
-                failures.append(fileError(name, code: code).localizedDescription)
+            } catch {
+                failures.append("\(name): \(error.localizedDescription)")
             }
         }
         if deleted > 0 { report("Deleted \(deleted) obsolete generation(s) in \(namespace).") }
@@ -299,13 +294,13 @@ package struct CompilationCacheMaintenance: Sendable {
         }
     }
 
-    private func withWatchdog<Result>(_ message: String, _ body: () -> Result) -> Result {
+    private func withWatchdog<Result>(_ message: String, _ body: () throws -> Result) rethrows -> Result {
         let timer = DispatchSource.makeTimerSource(queue: .global())
         timer.schedule(deadline: .now() + .seconds(300))
         timer.setEventHandler { report(message) }
         timer.resume()
         defer { timer.cancel() }
-        return body()
+        return try body()
     }
 
     /// Storage is prepared before the new host starts maintenance. Also fence a CLI
@@ -362,32 +357,86 @@ package struct CompilationCacheMaintenance: Sendable {
         }
 
         func directories() throws -> [String] {
-            // Use a fresh descriptor so each scan starts at the beginning.
-            let descriptor = openat(fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
-            guard descriptor >= 0 else { throw fileError("directory") }
-            guard let stream = fdopendir(descriptor) else {
-                let error = fileError("directory")
-                close(descriptor)
-                throw error
-            }
-            defer { closedir(stream) }
             var names: [String] = []
-            while true {
-                errno = 0
-                guard let entry = readdir(stream) else {
-                    if errno != 0 { throw fileError("directory") }
-                    return names
-                }
-                let length = Int(entry.pointee.d_namlen)
-                let name = withUnsafePointer(to: &entry.pointee.d_name) {
-                    String(validating: UnsafeRawBufferPointer(start: $0, count: length), as: UTF8.self)
-                }
-                guard let name, name != ".", name != ".." else { continue }
+            try Self.withEntries(in: fd) { name, _ in
+                guard let name = String(validatingCString: name) else { return }
                 var info = stat()
                 if fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0 {
                     if info.st_mode & S_IFMT == S_IFDIR { names.append(name) }
                 } else if errno != ENOENT {
                     throw fileError("directory entry")
+                }
+            }
+            return names
+        }
+
+        static func info(_ descriptor: Int32) throws -> stat {
+            var info = stat()
+            guard fstat(descriptor, &info) == 0 else { throw fileError("directory") }
+            return info
+        }
+
+        // Keep every lookup relative to an open parent and stream entries so a
+        // flat generation with millions of files uses bounded memory.
+        static func removeTree(_ name: UnsafePointer<CChar>, in parent: Int32, device: dev_t) throws {
+            let descriptor = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            guard descriptor >= 0 else {
+                if errno == ENOENT { return }
+                throw fileError("staged directory")
+            }
+            defer { close(descriptor) }
+            let opened = try info(descriptor)
+            guard opened.st_dev == device else { throw fileError("staged directory", code: EXDEV) }
+            try withEntries(in: descriptor) { child, type in
+                if try isDirectory(child, type: type, in: descriptor) {
+                    try removeTree(child, in: descriptor, device: device)
+                } else if unlinkat(descriptor, child, 0) != 0, errno != ENOENT {
+                    throw fileError("staged entry")
+                }
+            }
+            var current = stat()
+            if fstatat(parent, name, &current, AT_SYMLINK_NOFOLLOW) != 0 {
+                if errno == ENOENT { return }
+                throw fileError("staged directory")
+            }
+            guard current.st_dev == opened.st_dev, current.st_ino == opened.st_ino else {
+                throw fileError("staged directory", code: ESTALE)
+            }
+            if unlinkat(parent, name, AT_REMOVEDIR) != 0, errno != ENOENT {
+                throw fileError("staged directory")
+            }
+        }
+
+        private static func isDirectory(_ name: UnsafePointer<CChar>, type: UInt8, in parent: Int32) throws -> Bool {
+            if type != DT_UNKNOWN { return type == DT_DIR }
+            var info = stat()
+            if fstatat(parent, name, &info, AT_SYMLINK_NOFOLLOW) == 0 {
+                return info.st_mode & S_IFMT == S_IFDIR
+            }
+            if errno == ENOENT { return false }
+            throw fileError("staged entry")
+        }
+
+        private static func withEntries(in descriptor: Int32, _ visit: (UnsafePointer<CChar>, UInt8) throws -> Void) throws {
+            // Use a fresh descriptor so each scan starts at the beginning.
+            let scan = openat(descriptor, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+            guard scan >= 0 else { throw fileError("directory") }
+            guard let stream = fdopendir(scan) else {
+                let error = fileError("directory")
+                close(scan)
+                throw error
+            }
+            defer { closedir(stream) }
+            while true {
+                errno = 0
+                guard let entry = readdir(stream) else {
+                    if errno != 0 { throw fileError("directory") }
+                    return
+                }
+                try withUnsafeBytes(of: &entry.pointee.d_name) { bytes in
+                    guard let name = bytes.bindMemory(to: CChar.self).baseAddress,
+                          strcmp(name, ".") != 0, strcmp(name, "..") != 0 else { return }
+                    try visit(name, entry.pointee.d_type)
                 }
             }
         }
