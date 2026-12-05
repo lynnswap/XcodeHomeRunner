@@ -110,6 +110,8 @@ enum RunnerRequest: Codable, Sendable {
 enum RemoteOperationRequest: Codable, Sendable {
     /// A paired dashboard or managing host holds this connection while routing a submission.
     case holdSubmission(UUID)
+    /// Hold a submission whose client sends keepalives until a runner accepts it.
+    case monitorSubmission(UUID, hold: UUID)
     case start(RemoteOperation)
     /// Reserve a free execution slot before the dashboard sends its checkout.
     case startIfAvailable(RemoteOperation, allowRuntimeDownload: Bool)
@@ -128,7 +130,7 @@ enum RemoteOperationRequest: Codable, Sendable {
     /// A piece of a tar archive of the checkout's files.
     case files(Data)
     case filesEnd
-    /// Check that the accepted operation can still reach its dashboard.
+    /// Check that a waiting submission or accepted operation can still reach its dashboard.
     case keepalive
     /// The dashboard has every event up to `finished`.
     case received
@@ -157,6 +159,8 @@ struct RemoteOperation: Codable, Equatable, Sendable {
     }
     var submission: Submission? = nil
     var supportsKeepalive: Bool? = nil
+    /// Set after this hop acknowledges a monitored submission. An attempt may only use that live hold.
+    var submissionHold: UUID? = nil
     var githubRepository: String? = nil
     /// Set only by the managing host when forwarding to a worker.
     var cacheRepositoryID: Int? = nil
@@ -181,6 +185,8 @@ enum WorkflowOutput: String, Codable, Sendable {
 
 enum RemoteOperationEvent: Codable, Sendable {
     case dispatching
+    /// The previous attempt for this held submission is still in progress.
+    case dispatchInProgress
     case needsRuntimeDownload
     case busy
     case unavailable(String)
@@ -291,6 +297,13 @@ enum HostLinkError: LocalizedError, Equatable {
     case refused(String)
     case unexpectedReply
 
+    var isConnectionFailure: Bool {
+        switch self {
+        case .timedOut, .unreachable: true
+        default: false
+        }
+    }
+
     init(_ error: NWError) {
         // A Mac that stops listening while the connection is made closes it in the handshake without an alert. A Mac
         // without the key answers with one.
@@ -393,7 +406,7 @@ enum HostLink {
     /// - A new value in a reply or a report is optional.
     /// - A state that a report names is a type that keeps a raw value it does not know, as `HostState` does. Enums
     ///   that reports carry gain no cases.
-    static let version = 24
+    static let version = 25
     /// The oldest version whose messages this version reads. A Mac that runs an earlier one is shown as running
     /// another version, and the Macs do not pair. Versions before 7 answered only their own version.
     ///

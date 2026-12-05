@@ -426,6 +426,9 @@ public struct HostExecutionPool: Sendable {
         fileprivate let waiter: Waiter
         fileprivate let ownership: FileHandle
         package var identifier: String { waiter.url.lastPathComponent }
+
+        /// Withdraw this waiter even if an admission attempt still holds a copy of its handle.
+        package func withdraw() throws { try HostExecutionPool.removeWaiter(waiter.url) }
     }
 
     package func enqueue(requestedAt: Date) async throws -> WaitingJob {
