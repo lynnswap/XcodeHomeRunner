@@ -240,9 +240,11 @@ keep the request in the queue while the next attempt is being prepared. GitHub c
 runner picks up within a scale set and can requeue an expired assignment.
 
 For private repositories the GitHub App owner must request read access to
-Actions, and the installation owner must approve it. When half of the shared
-REST quota remains, discovery waits for the reset so the host can still authorize
-workers. Until a queue can be read,
+Actions, and the installation owner must approve it. **Settings > Actions
+Repositories** shows which repositories the host cannot read. The host retries
+denied reads every 15 minutes while monitoring the repositories. When 10% of the
+shared REST quota remains, discovery waits for the reset so the host can still
+authorize workers. Until a queue can be read,
 the host rotates free slots among listeners. Under local load one listener at a
 time gets a turn to discover work. An older managing host also uses this path
 with an updated runner. Update the managing host first, then each runner and the
@@ -495,6 +497,12 @@ timestamp. The host keeps up to 16 MiB in the current file and a second
 16 MiB file, `github-job-timeline.previous.jsonl`, in the same directory.
 Read the previous file first when the wait crosses a rotation. Copy the logs
 if you need to archive them while the host is writing.
+
+To measure REST queue discovery, count `queueRead` entries on the managing
+host. Each records one request with a `queueReadResult` of `fetched`,
+`unchanged`, or `failed`. Authenticated `304` responses (`unchanged`) are
+exempt from the primary rate limit. Failed entries with no `httpStatus` did
+not receive an HTTP response.
 
 1. Start with GitHub's job creation and start times, the requested labels, and
    the workflow run ID. Find the run's `offerReceived`, `assignmentReceived`,

@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import Synchronization
 import Testing
 import XcodeRunnerHostSupport
 import XcodeRunnerKit
@@ -525,39 +526,48 @@ struct RunnerProvisionerTests {
         let account = GitHubAccount(id: 1, login: "owner")
         try store.write(JSONEncoder().encode(GitHubCredentials(clientID: "fixture-app", account: account,
             accessToken: "fixture-token", refreshToken: nil, expiresAt: nil, refreshExpiresAt: nil)))
+        let start = ContinuousClock.now
+        let clock = Mutex(start)
         let path = "/repositories/\(firstRepository.id)/actions/runs"
-        let transport = GitHubTestTransport([
-            .init(path: "/user/installations", body: #"{"installations":[]}"#),
-            .init(path: path, body: #"{"message":"Resource not accessible by integration"}"#, status: status)
-        ] + Array(repeating: .init(path: path, body: #"{"workflow_runs":[]}"#), count: 5))
+        let installations = GitHubTestTransport.Reply(path: "/user/installations", body: #"{"installations":[]}"#)
+        let empty = GitHubTestTransport.Reply(path: path, body: #"{"workflow_runs":[]}"#)
+        let transport = GitHubTestTransport([installations,
+            .init(path: path, body: #"{"message":"Resource not accessible by integration"}"#, status: status),
+            installations
+        ] + Array(repeating: empty, count: 4) + [
+            .init(path: path, body: empty.body, beforeReply: { clock.withLock { $0 = $0.advanced(by: .seconds(95)) } })
+        ])
         let client = await transport.client
-        var now = ContinuousClock.now
         let model = GitHubHostSettings(installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory),
             client: client, authentication: GitHubAuthentication(clientID: "fixture-app", client: client, store: store),
-            queueNow: { now })
+            queueNow: { clock.withLock { $0 } })
         await model.restore()
         let timeline = GitHubJobTimeline(logsDirectory: root)
         model.queueTimeline = timeline
         for elapsed in [0, 90, 14 * 60 + 59] {
-            let start = now
-            now = now.advanced(by: .seconds(elapsed))
+            clock.withLock { $0 = start.advanced(by: .seconds(elapsed)) }
             do {
                 _ = try await model.authorizeRunner(repositoryID: firstRepository.id, access: .queuedJobs)
                 Issue.record("Expected the cached permission denial")
             } catch GitHubError.queueAccessDenied(let actual) { #expect(actual == status) }
-            now = start
         }
         #expect(await transport.requests.filter { $0.url?.path == path }.count == 1)
-        #expect(model.report.errorMessage?.contains("Actions: read") == true)
-        #expect(model.report.errorMessage?.contains(firstRepository.fullName) == true)
-        now = now.advanced(by: .seconds(15 * 60))
+        guard case .github(let report) = await model.answer(.reloadRepositories) else {
+            Issue.record("Expected a repository report")
+            return
+        }
+        #expect(report.errorMessage == nil)
+        #expect(!report.hasRegistrationError)
+        #expect(report.queueAccessWarning?.contains("Actions: read") == true)
+        #expect(report.queueAccessWarning?.contains(firstRepository.fullName) == true)
+        clock.withLock { $0 = start.advanced(by: .seconds(15 * 60)) }
         guard case .queuedJobs(let jobs, let nextRefresh) = try await model.authorizeRunner(repositoryID: firstRepository.id, access: .queuedJobs) else {
             Issue.record("Expected to recover queue access")
             return
         }
         #expect(jobs.isEmpty)
-        #expect(nextRefresh == 90)
-        #expect(model.report.errorMessage == nil)
+        #expect(nextRefresh == 10)
+        #expect(model.report.queueAccessWarning == nil)
         #expect(await transport.requests.filter { $0.url?.path == path }.count == 6)
         #expect(await transport.requests.last?.value(forHTTPHeaderField: "Authorization") == "Bearer fixture-token")
         await timeline.flush()

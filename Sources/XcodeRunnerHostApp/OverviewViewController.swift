@@ -155,6 +155,7 @@ struct OverviewView: View {
                     .foregroundStyle(.secondary)
             }
             if isSignedIn, let error = github.errorMessage { ErrorText(error) }
+            if let warning = github.queueAccessWarning { ErrorText(warning) }
             if isSignedIn, github.supportsRegistrationRetry != true, github.hasRegistrationError {
                 Text("This host checks runner registrations periodically. Update XcodeHomeRunner on the host to retry immediately.")
                     .font(.callout).foregroundStyle(.secondary)

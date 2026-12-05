@@ -54,6 +54,7 @@ struct GitHubReport: Codable, Equatable, Sendable {
     let savedRepositoryIDs: Set<Int>
     let runnerStatuses: [RepositoryRunnerReport]
     let errorMessage: String?
+    let queueAccessWarning: String?
     /// The page where the person chooses the GitHub App's repositories: the settings of the app's installation for
     /// the person's account, or the page that installs the app.
     let installationURL: URL

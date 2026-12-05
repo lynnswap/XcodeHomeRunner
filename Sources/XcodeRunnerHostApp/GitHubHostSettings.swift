@@ -241,8 +241,7 @@ final class GitHubHostSettings {
     var report: GitHubReport {
         let denied = configuration.repositories.filter { queueAccessDenied.contains($0.id) }.map(\.fullName)
         let queueWarning = denied.isEmpty ? nil :
-            "Oldest-first scheduling is unavailable for queued GitHub jobs in \(denied.joined(separator: ", ")). Grant Actions: read to the GitHub App and approve the change on the installation."
-        let errors = [errorMessage, queueWarning].compactMap { $0 }
+            "Oldest-first scheduling is unavailable for queued GitHub jobs in \(denied.joined(separator: ", ")). Check that the GitHub App has Actions: read and that the installation has approved it."
         return GitHubReport(
             accountLogin: account?.login, hasRestored: hasRestored, isConnecting: isConnecting,
             signInCode: deviceAuthorization.map { .init(userCode: $0.userCode, verificationURI: $0.verificationURI) },
@@ -252,7 +251,7 @@ final class GitHubHostSettings {
             selectableRepositories: selectableRepositories, hasListedRepositories: !repositories.isEmpty,
             savedRepositoryIDs: savedRepositoryIDs,
             runnerStatuses: runnerStatuses.map(RepositoryRunnerReport.init),
-            errorMessage: errors.isEmpty ? nil : errors.joined(separator: "\n"),
+            errorMessage: errorMessage, queueAccessWarning: queueWarning,
             installationURL: installationURL, addOrganizationURL: app.installationURL,
             managerName: management?.manager?.name, managesMacs: pairedMacs?.macs.isEmpty == false
         )
@@ -702,18 +701,18 @@ extension GitHubHostSettings {
             read = QueueRead(started: now, task: task)
             queueReads[repositoryID] = read
         }
-        let expires = read.started.advanced(by: .seconds(max(90, configuration.repositories.count * 10)))
         do {
             let snapshot = try await read.task.value
             guard account?.id == accountID, let current = queueReads[repositoryID], current.task == read.task else {
                 throw GitHubError.authenticationChanged
             }
+            let expires = current.expires ?? nextQueueRefresh(startedAt: read.started)
             if current.expires == nil {
                 queueSnapshots[repositoryID] = snapshot
                 queueAccessDenied.remove(repositoryID)
                 queueReads[repositoryID]?.expires = expires
             }
-            let remaining = max(.zero, queueNow().duration(to: current.expires ?? expires))
+            let remaining = max(.zero, queueNow().duration(to: expires))
             let (seconds, attoseconds) = remaining.components
             return .queuedJobs(snapshot.jobs, refreshAfter: Double(seconds) + Double(attoseconds) / 1e18)
         } catch {
@@ -727,11 +726,16 @@ extension GitHubHostSettings {
                     queueAccessDenied.insert(repositoryID)
                     queueReads[repositoryID]?.expires = queueNow().advanced(by: .seconds(15 * 60))
                 default:
-                    queueReads[repositoryID]?.expires = expires
+                    queueReads[repositoryID]?.expires = nextQueueRefresh(startedAt: read.started)
                 }
             }
             throw error
         }
+    }
+
+    private func nextQueueRefresh(startedAt: ContinuousClock.Instant) -> ContinuousClock.Instant {
+        let interval = max(90, configuration.repositories.count * 10)
+        return max(startedAt.advanced(by: .seconds(interval)), queueNow().advanced(by: .seconds(10)))
     }
 
     /// The paired runner receives only the Git response. GitHub authorizes the host on each request.
