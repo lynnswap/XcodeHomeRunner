@@ -199,6 +199,7 @@ struct BuildOptions: ParsableArguments {
             runner.prepareHostedCompilationCache = { await maintenance.stageBeforeBuild(cache.directory) }
         }
         runner.removesImplicitDerivedData = action == .test || action == .testWithoutBuilding
+        runner.stagesHostedMacTestProducts = host != nil
         let operationLease: FileHandle?
         if host != nil, let path = ProcessInfo.processInfo.environment["XCODE_RUNNER_REMOTE_OPERATION_LEASE"] {
             let descriptor = open(path, O_RDONLY | O_SHLOCK | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW)

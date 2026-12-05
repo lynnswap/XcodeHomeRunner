@@ -4,6 +4,15 @@ import Testing
 
 @Suite(.timeLimit(.minutes(1)))
 struct HostExecutionPoolTests {
+    @Test func testProductsMayNeedMacStorageInAMixedWorkload() {
+        let additional = ["-destination", "platform=macOS,arch=arm64"]
+        #expect(RunnerWorkload(destination: "platform=iOS Simulator", additionalArguments: additional) == .simulator)
+        #expect(RunnerWorkload.mayIncludeMacDestination("platform=iOS Simulator", additionalArguments: additional))
+        #expect(RunnerWorkload.mayIncludeMacDestination(nil, additionalArguments: additional))
+        #expect(RunnerWorkload.mayIncludeMacDestination("id=mac-test-destination", additionalArguments: []))
+        #expect(!RunnerWorkload.mayIncludeMacDestination("platform=iOS Simulator", additionalArguments: []))
+    }
+
     @Test func jobsRequireExplicitConfiguration() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
