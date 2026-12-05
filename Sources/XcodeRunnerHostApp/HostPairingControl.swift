@@ -91,21 +91,10 @@ extension HostSettingsModel {
         case .read:
             break
         case .allow(let role):
-            guard management.pairingWindow == nil else {
-                throw HostSettingsError("\(HostPane.macName) already waits for a Mac to pair. Cancel that wait first.")
+            if role == .manager, !canAllowManagement {
+                throw HostSettingsError("\(HostPane.macName) manages other Macs. Remove them to let another Mac manage this one.")
             }
-            switch role {
-            case .manager:
-                guard management.manager == nil else {
-                    throw HostSettingsError("\(HostPane.macName) is managed by \(management.manager?.name ?? "another Mac"). Stop that management first.")
-                }
-                guard canAllowManagement else {
-                    throw HostSettingsError("\(HostPane.macName) manages other Macs. Remove them to let another Mac manage this one.")
-                }
-                management.allowManagement()
-            case .dashboard:
-                management.allowDashboard()
-            }
+            try management.waitToPair(as: role)
         case .confirm(let code):
             guard let asking = management.pairingWindow?.request, let shown = asking.code else {
                 throw HostSettingsError("No Mac asks to pair with \(HostPane.macName), or the Macs have not exchanged keys yet.")

@@ -1,6 +1,7 @@
 import Foundation
 import Network
 import Observation
+import XcodeRunnerHostSupport
 
 /// This Mac's pairings with the host that manages it and with the dashboards that show it, and the connections they
 /// make.
@@ -101,7 +102,7 @@ final class HostManagement {
     func restorePairingsIfNeeded() throws {
         guard !hasReadPairings else { return }
         try readPairings()
-        settings?.refreshJobOptions()
+        managementChanged()
         start()
     }
 
@@ -281,17 +282,24 @@ final class HostManagement {
     }
 
     /// Waits for a managing host to ask to pair.
-    func allowManagement() { waitToPair(as: .manager) }
+    func allowManagement() { allow(.manager) }
 
     /// Waits for a dashboard to ask to pair.
-    func allowDashboard() { waitToPair(as: .dashboard) }
+    func allowDashboard() { allow(.dashboard) }
 
-    private func waitToPair(as role: PairingRole) {
-        guard pairingWindow == nil else { return }
+    private func allow(_ role: PairingRole) {
+        do { try waitToPair(as: role) }
+        catch { pairingMessage = error.localizedDescription }
+    }
+
+    func waitToPair(as role: PairingRole) throws(HostSettingsError) {
+        guard pairingWindow == nil else {
+            throw HostSettingsError("\(HostPane.macName) already waits for a Mac to pair. Cancel that wait first.")
+        }
         do { try restorePairingsIfNeeded() }
-        catch {
-            pairingMessage = "Could not read this Mac's pairing: \(error.localizedDescription)"
-            return
+        catch { throw HostSettingsError("Could not read this Mac's pairing: \(error.localizedDescription)") }
+        if role == .manager, let manager {
+            throw HostSettingsError("\(HostPane.macName) is managed by \(manager.name). Stop that management first.")
         }
         // A window that closed when the Macs paired or the person refused may still be sending its last reply.
         pairingTask?.task.cancel()
