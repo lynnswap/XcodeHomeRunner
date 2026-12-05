@@ -1663,6 +1663,8 @@ struct HostPairingTests {
 
     @Test(arguments: [("https://github.com/Owner/Project.git", "Owner/Project"),
                       ("ssh://git@github.com/owner/project", "owner/project"),
+                      ("git+ssh://git@github.com/owner/project.git", "owner/project"),
+                      ("ssh+git://git@ssh.github.com:443/owner/project.git", "owner/project"),
                       ("https://example.com/owner/project", nil),
                       ("https://github.com/parent/owner/project", nil)] as [(String, String?)])
     func cacheRepositoryComesFromGitHubOrigin(_ origin: String, expected: String?) {

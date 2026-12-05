@@ -46,13 +46,11 @@ struct Checkout: Equatable, Sendable {
         let remote = remote.trimmingCharacters(in: .whitespacesAndNewlines)
         let path: String
         if let url = URLComponents(string: remote), let host = url.host?.lowercased() {
-            switch (url.scheme?.lowercased(), host) {
-            case ("https", "github.com"), ("http", "github.com"),
-                 ("ssh", "github.com"), ("ssh", "ssh.github.com"):
-                path = url.path
-            default:
-                return nil
-            }
+            let scheme = url.scheme?.lowercased() ?? ""
+            let sshSchemes = ["ssh", "git+ssh", "ssh+git"]
+            guard (host == "github.com" && (["https", "http", "git"] + sshSchemes).contains(scheme))
+                || (host == "ssh.github.com" && sshSchemes.contains(scheme)) else { return nil }
+            path = url.path
         } else {
             let parts = remote.split(separator: ":", maxSplits: 1)
             guard parts.count == 2,
