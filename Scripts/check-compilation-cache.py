@@ -123,12 +123,27 @@ let package = Package(name: "FixtureDependency",
                 "missNotes": log.lower().count("replay cache miss"),
                 "hits": lines.count("Cache hit"), "misses": lines.count("Cache miss")}
 
+    def seed_obsolete(repository):
+        obsolete = storage / "CompilationCache" / repository / "builtin" / "corrupt.0.v1.7"
+        obsolete.mkdir()
+        (obsolete / "cleanup-probe").write_text("obsolete")
+        return obsolete
+
+    def check_staged(obsolete):
+        queue = obsolete.parents[1] / ".obsolete-generations"
+        assert not obsolete.exists(), obsolete
+        assert [marker.read_text() for marker in queue.glob("*/cleanup-probe")] == ["obsolete"], queue
+
     actions = run("actions-explicit", work / "actions" / "checkout", "101", "actions", legacy=True)
+    dashboard_obsolete = seed_obsolete("101")
     dashboard = run("dashboard-test", work / "Remote" / "clone1" / "1" / "Checkout", "101", "direct",
                     test_mode="checkout")
+    check_staged(dashboard_obsolete)
     direct = run("dashboard-first", work / "Remote" / "clone2" / "2" / "AnotherCheckout", "202", "direct")
+    actions_obsolete = seed_obsolete("202")
     actions_checkout = work / "actions2" / "checkout"
     reverse = run("actions-default", actions_checkout, "202", "actions", test_mode="checkout")
+    check_staged(actions_obsolete)
     separate_worktree = work / "RunnerTemp" / "worktree"
     separate_worktree.parent.mkdir()
     for arguments in (["add", "BuildProbe/Package.swift", "BuildProbe/Package.resolved", "BuildProbe/Sources", "BuildProbe/Tests"],
