@@ -387,12 +387,13 @@ struct BuildOptions: ParsableArguments {
         return .managedSimulator(configuration)
     }
 
-    private static func checkoutRoot(for source: XcodeBuildSource, in workspace: URL) async throws -> URL {
-        // actions/checkout can place the repository below GITHUB_WORKSPACE.
+    private static func checkoutRoot(for source: XcodeBuildSource, in workspace: URL) async throws -> URL? {
+        // The build may use a checkout below GITHUB_WORKSPACE or a separate worktree.
         let workspacePath = workspace.resolvingSymlinksInPath().pathComponents
         var directory = source.workingDirectory
-        // A workflow may build a directory assembled without Git metadata.
-        var checkout = workspace
+        let isInWorkspace = directory.resolvingSymlinksInPath().pathComponents.starts(with: workspacePath)
+        // A workflow can copy sources into its workspace without Git metadata.
+        var checkout = isInWorkspace ? workspace : nil
         while true {
             let result = try? await Subprocess.run(
                 .path("/usr/bin/git"),
@@ -406,13 +407,13 @@ struct BuildOptions: ParsableArguments {
             guard let path = paths.first, path.hasPrefix("/") else { break }
             let root = URL(filePath: String(path))
             let rootPath = root.resolvingSymlinksInPath().pathComponents
-            guard rootPath.starts(with: workspacePath) else { break }
+            if isInWorkspace, !rootPath.starts(with: workspacePath) { break }
             checkout = root
             guard paths.count == 2, paths[1].hasPrefix("/") else { break }
             let parent = URL(filePath: String(paths[1]))
             let parentPath = parent.resolvingSymlinksInPath().pathComponents
-            guard parentPath.starts(with: workspacePath),
-                  rootPath.starts(with: parentPath), parentPath.count < rootPath.count else { break }
+            guard rootPath.starts(with: parentPath), parentPath.count < rootPath.count else { break }
+            if isInWorkspace, !parentPath.starts(with: workspacePath) { break }
             directory = parent
         }
         return checkout

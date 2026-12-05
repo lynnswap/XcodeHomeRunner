@@ -70,16 +70,19 @@ let package = Package(name: "FixtureDependency",
                 "XCODE_RUNNER_DASHBOARD_CACHE_NAMESPACE", "XCODE_RUNNER_DASHBOARD_CHECKOUT", "XCODE_RUNNER_PACKAGE_WORKSPACES"):
         environment.pop(key, None)
 
-    def run(name, checkout, repository, kind, legacy=False, test_mode=None):
-        shutil.copytree(package, checkout / "BuildProbe", ignore=shutil.ignore_patterns(".build", ".swiftpm"))
+    def run(name, checkout, repository, kind, legacy=False, test_mode=None, actions_workspace=None):
+        if not checkout.exists():
+            shutil.copytree(package, checkout / "BuildProbe", ignore=shutil.ignore_patterns(".build", ".swiftpm"))
         env = environment.copy()
         options = []
         xcode_options = ["-disablePackageRepositoryCache", "-onlyUsePackageVersionsFromResolvedFile",
                          "-parallel-testing-enabled", "NO", "-jobs", "2"]
         if kind == "actions":
             # actions/checkout with a path places the Git root below GITHUB_WORKSPACE.
-            subprocess.run(["git", "init", "-q"], cwd=checkout, check=True, capture_output=True)
-            env.update(GITHUB_WORKSPACE=str(checkout.parent), GITHUB_REPOSITORY_ID=repository, GITHUB_ACTIONS="true", CI="true")
+            if actions_workspace is None:
+                subprocess.run(["git", "init", "-q"], cwd=checkout, check=True, capture_output=True)
+            env.update(GITHUB_WORKSPACE=str(actions_workspace or checkout.parent), GITHUB_REPOSITORY_ID=repository,
+                       GITHUB_ACTIONS="true", CI="true")
             if legacy:
                 packages = root / name / "SourcePackages"
                 options += ["--derived-data", str(root / name / "DerivedData")]
@@ -101,7 +104,8 @@ let package = Package(name: "FixtureDependency",
         if test_mode:
             options += ["--environment", "TEST_RUNNER_PROBE_MODE=" + test_mode]
         if test_mode == "checkout":
-            options += ["--test-source-root-variable", "PROBE_CHECKOUT"]
+            options += ["--test-source-root-variable", "PROBE_CHECKOUT",
+                        "--environment", "TEST_RUNNER_PROBE_EXPECTED_CHECKOUT=" + str(checkout)]
         if test_mode == "source":
             options += ["--no-map-source-directory"]
         result = subprocess.run([tool, "test" if test_mode else "build-for-testing",
@@ -123,16 +127,25 @@ let package = Package(name: "FixtureDependency",
     dashboard = run("dashboard-test", work / "Remote" / "clone1" / "1" / "Checkout", "101", "direct",
                     test_mode="checkout")
     direct = run("dashboard-first", work / "Remote" / "clone2" / "2" / "AnotherCheckout", "202", "direct")
-    reverse = run("actions-default", work / "actions2" / "checkout", "202", "actions", test_mode="checkout")
+    actions_checkout = work / "actions2" / "checkout"
+    reverse = run("actions-default", actions_checkout, "202", "actions", test_mode="checkout")
+    separate_worktree = work / "RunnerTemp" / "worktree"
+    separate_worktree.parent.mkdir()
+    for arguments in (["add", "BuildProbe/Package.swift", "BuildProbe/Package.resolved", "BuildProbe/Sources", "BuildProbe/Tests"],
+                      ["commit", "-qm", "Fixture"], ["worktree", "add", "--detach", str(separate_worktree)]):
+        subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.com", *arguments],
+                       cwd=actions_checkout, check=True, capture_output=True)
+    outside = run("actions-external-worktree", separate_worktree, "202", "actions", test_mode="checkout",
+                  actions_workspace=actions_checkout)
     workflow = run("workflow", work / "Remote" / "clone3" / "3" / "WorkflowCheckout", "101", "workflow")
     relocated = run("dashboard-relocated", work / "Remote" / "clone4" / "4" / "RelocatedCheckout", "101", "direct")
     opted_out = run("dashboard-unmapped", work / "Remote" / "clone5" / "5" / "UnmappedCheckout", "101", "direct",
                     test_mode="source")
     workflow_opted_out = run("workflow-unmapped", work / "Remote" / "clone6" / "6" / "WorkflowCheckout", "101", "workflow",
                              test_mode="source")
-    runs = [actions, dashboard, direct, reverse, workflow, relocated, opted_out, workflow_opted_out]
+    runs = [actions, dashboard, direct, reverse, outside, workflow, relocated, opted_out, workflow_opted_out]
     assert actions["missNotes"] > 0 and direct["missNotes"] > 0, runs
-    assert all(r["hitNotes"] > 0 and r["missNotes"] == 0 for r in (dashboard, reverse, workflow, relocated)), runs
+    assert all(r["hitNotes"] > 0 and r["missNotes"] == 0 for r in (dashboard, reverse, outside, workflow, relocated)), runs
     assert opted_out["missNotes"] > 0, runs
     return runs
 

@@ -145,7 +145,7 @@ xcode-runner test --package . --scheme MyLibrary \
 The CLI passes `TEST_RUNNER_MY_SOURCE_ROOT` to Xcode, which forwards it to
 the tests as `MY_SOURCE_ROOT`. The value names the repository root on the
 runner, including dashboard jobs submitted from a subdirectory and Actions
-jobs that check out below `GITHUB_WORKSPACE`. For code that needs real
+jobs that build a separate Git worktree. For code that needs real
 paths to repository or package sources, pass `--no-map-source-directory`
 and omit any explicit `--prefix-mapping` for those paths. Compiler results
 that name source files can then be reused at the same checkout path.

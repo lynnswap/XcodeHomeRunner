@@ -16,7 +16,10 @@ import Testing
     if mode == "source" { #expect(FileManager.default.fileExists(atPath: #filePath)) }
     if mode == "checkout" {
         let root = try #require(ProcessInfo.processInfo.environment["PROBE_CHECKOUT"])
-        let source = URL(filePath: root).appending(path: "BuildProbe/Tests/BuildProbeTests/BuildProbeTests.swift")
+        let expected = try #require(ProcessInfo.processInfo.environment["PROBE_EXPECTED_CHECKOUT"])
+        let checkout = URL(filePath: root).resolvingSymlinksInPath()
+        #expect(checkout.pathComponents == URL(filePath: expected).resolvingSymlinksInPath().pathComponents)
+        let source = checkout.appending(path: "BuildProbe/Tests/BuildProbeTests/BuildProbeTests.swift")
         #expect(FileManager.default.fileExists(atPath: source.path))
         #expect(#filePath.hasPrefix("/^xcodeRunnerRepository/"))
     }
