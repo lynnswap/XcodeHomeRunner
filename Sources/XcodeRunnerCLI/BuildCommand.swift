@@ -195,12 +195,8 @@ struct BuildOptions: ParsableArguments {
             developerDirectory: developerDirectory.map(Self.url) ?? (inheritsXcode ? nil : host?.developerDirectory)
         )
         if let host, let cache {
-            let root = host.storage.compilationCacheDirectory
-            if cache.directory.deletingLastPathComponent().standardizedFileURL.pathComponents == root.standardizedFileURL.pathComponents {
-                let maintenance = CompilationCacheMaintenance(directory: root)
-                let namespace = cache.directory.lastPathComponent
-                runner.prepareHostedCompilationCache = { await maintenance.stageBeforeBuild(namespace) }
-            }
+            let maintenance = CompilationCacheMaintenance(directory: host.storage.compilationCacheDirectory)
+            runner.prepareHostedCompilationCache = { await maintenance.stageBeforeBuild(cache.directory) }
         }
         runner.removesImplicitDerivedData = action == .test || action == .testWithoutBuilding
         let operationLease: FileHandle?

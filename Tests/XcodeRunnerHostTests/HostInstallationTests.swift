@@ -37,7 +37,7 @@ struct HostInstallationTests {
             try await Task.sleep(for: .milliseconds(50))
             try #require(flock(recovery, LOCK_UN) == 0)
         }
-        await maintenance.stageBeforeBuild("remote")
+        await maintenance.stageBeforeBuild(root.appending(path: "remote"))
         try await release.value
         #expect(!files.fileExists(atPath: root.appending(path: "remote/builtin/corrupt.0.v1.7").path))
 
@@ -74,7 +74,7 @@ struct HostInstallationTests {
         try Data().write(to: queue)
         let messages = Mutex<[String]>([])
         let maintenance = CompilationCacheMaintenance(directory: root) { line in messages.withLock { $0.append(line) } }
-        await maintenance.stageBeforeBuild("101")
+        await maintenance.stageBeforeBuild(root.appending(path: "101"))
         #expect(messages.withLock { $0.contains { $0.contains("Staging in 101 failed (1 error") } })
         #expect(files.fileExists(atPath: obsolete.path))
 

@@ -23,14 +23,20 @@ package struct CompilationCacheMaintenance: Sendable {
         logger.notice("\(message, privacy: .public)")
     }
 
-    package func stageBeforeBuild(_ namespace: String) async {
+    package func stageBeforeBuild(_ cache: URL) async {
+        let namespace = cache.lastPathComponent
         guard Self.isManagedNamespace(namespace) else { return }
         let (completion, continuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
         let work = Task {
             while !Task.isCancelled {
                 let completed = await withCheckedContinuation { attempt in
                     DispatchQueue.global(qos: .userInitiated).async {
-                        attempt.resume(returning: stage(namespace, reportContention: false))
+                        let root = resolvedDirectory
+                        guard Self.physicalDirectory(cache.deletingLastPathComponent()).path == root.path else {
+                            attempt.resume(returning: true)
+                            return
+                        }
+                        attempt.resume(returning: stage(namespace, in: root, reportContention: false))
                     }
                 }
                 if completed {
@@ -66,7 +72,14 @@ package struct CompilationCacheMaintenance: Sendable {
 
     // Hosts can have a cache root linked to another volume. Links inside that
     // configured root are unrelated to the cache layout and are not traversed.
-    private var resolvedDirectory: URL { directory.resolvingSymlinksInPath() }
+    private var resolvedDirectory: URL { Self.physicalDirectory(directory) }
+
+    private static func physicalDirectory(_ directory: URL) -> URL {
+        // FSEvents sends physical paths, including /private for system aliases.
+        guard let path = realpath(directory.path, nil) else { return directory.standardizedFileURL }
+        defer { free(path) }
+        return URL(filePath: String(cString: path), directoryHint: .isDirectory)
+    }
 
     private func namespaces(in directory: URL) throws -> [String] {
         guard let root = try Directory.open(directory.path) else { return [] }
@@ -139,9 +152,17 @@ package struct CompilationCacheMaintenance: Sendable {
                             enqueue(.rescan)
                         } else if path.hasPrefix(prefix) {
                             let parts = path.dropFirst(prefix.count).split(separator: "/", maxSplits: 3)
-                            guard let name = parts.first else { return }
-                            if parts.count == 1 || (parts.count == 2 && parts[1] == "builtin") {
-                                enqueue(.changed(String(name)))
+                            guard let part = parts.first else { return }
+                            let name = String(part)
+                            guard Self.isManagedNamespace(name) else { return }
+                            if parts.count == 1 {
+                                enqueue(.changed(name))
+                            } else if parts[1] == "builtin" {
+                                // Directory-level events can name either the CAS root or
+                                // the generation that was just renamed.
+                                if parts.count == 2 || (parts.count == 3 && Self.isGeneration(String(parts[2]))) {
+                                    enqueue(.changed(name))
+                                }
                             }
                         }
                     }
@@ -180,6 +201,10 @@ package struct CompilationCacheMaintenance: Sendable {
     @discardableResult
     package func stage(_ namespace: String, reportContention: Bool = true) -> Bool {
         guard Self.isManagedNamespace(namespace) else { return true }
+        return stage(namespace, in: resolvedDirectory, reportContention: reportContention)
+    }
+
+    private func stage(_ namespace: String, in directory: URL, reportContention: Bool) -> Bool {
         var staged = 0
         var failures: [String] = []
         defer {
@@ -189,7 +214,7 @@ package struct CompilationCacheMaintenance: Sendable {
             }
         }
         do {
-            guard let root = try Directory.open(resolvedDirectory.path),
+            guard let root = try Directory.open(directory.path),
                   let location = try root.open(namespace),
                   let builtin = try location.open("builtin"),
                   !Self.obsolete(try builtin.directories()).isEmpty else { return true }
@@ -296,12 +321,18 @@ package struct CompilationCacheMaintenance: Sendable {
         let generations = names.compactMap { name in
             generationNumber(name).map { (number: $0, name: name) }
         }.sorted { $0.number < $1.number }
-        return generations.dropLast(2).map(\.name) + names.filter { name in
-            let parts = name.split(separator: ".", maxSplits: 2, omittingEmptySubsequences: false)
-            guard parts.count == 3, parts[0] == "corrupt",
-                  let attempt = UInt(parts[1]), attempt < 100, parts[1] == String(attempt) else { return false }
-            return generationNumber(String(parts[2])) != nil
-        }
+        return generations.dropLast(2).map(\.name) + names.filter(isCorruptGeneration)
+    }
+
+    private static func isGeneration(_ name: String) -> Bool {
+        generationNumber(name) != nil || isCorruptGeneration(name)
+    }
+
+    private static func isCorruptGeneration(_ name: String) -> Bool {
+        let parts = name.split(separator: ".", maxSplits: 2, omittingEmptySubsequences: false)
+        guard parts.count == 3, parts[0] == "corrupt",
+              let attempt = UInt(parts[1]), attempt < 100, parts[1] == String(attempt) else { return false }
+        return generationNumber(String(parts[2])) != nil
     }
 
     private static func generationNumber(_ name: String) -> UInt64? {

@@ -253,7 +253,7 @@ struct HostStorageMigrationTests {
         let obsolete = physicalCache.appending(path: "101/builtin/corrupt.0.v1.1")
         try FileManager.default.createDirectory(at: obsolete, withIntermediateDirectories: true)
         let maintenance = CompilationCacheMaintenance(directory: source.compilationCacheDirectory) { _ in }
-        await maintenance.stageBeforeBuild("101")
+        await maintenance.stageBeforeBuild(physicalCache.appending(path: "101"))
         #expect(!FileManager.default.fileExists(atPath: obsolete.path))
         let queue = physicalCache.appending(path: "101/.obsolete-generations")
         #expect(try FileManager.default.contentsOfDirectory(atPath: queue.path).count == 1)
