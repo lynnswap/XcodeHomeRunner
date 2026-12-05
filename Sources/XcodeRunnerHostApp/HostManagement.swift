@@ -233,7 +233,11 @@ final class HostManagement {
                             try await reply(.refused("\(self.name) is paused and takes no new jobs."))
                             return
                         }
-                        do { try await settings.operations.run(operation, for: pairing.id, workload: operation.workload, next: next, reply: reply) }
+                        do {
+                            let cacheRepositoryID = await settings.github.compilationCacheRepositoryID(for: operation.githubRepository)
+                            try await settings.operations.run(operation, for: pairing.id, workload: operation.workload,
+                                                              cacheRepositoryID: cacheRepositoryID, next: next, reply: reply)
+                        }
                         catch HostAvailability.unavailable(let reason) { try await reply(.refused(reason)) }
                     case .operation(.workflow(let operation, let dispatch)):
                         guard operation.workflow != nil, operation.action == "workflow", role == (dispatch ? .dashboard : .manager),

@@ -140,8 +140,7 @@ struct RemoteOperation: Codable, Equatable, Sendable {
     static let keepaliveInterval = Duration.seconds(5)
     static let keepaliveTimeout = Duration.seconds(60)
 
-    /// Identifies the checkout's repository on the dashboard. The host unpacks every checkout of a repository at the
-    /// same path, because compiler cache entries name source files by their paths.
+    /// Identifies the checkout's local Git repository for workspace allocation on the host.
     let repository: String
     /// The name of the folder that the host unpacks the checkout into.
     let name: String
@@ -158,6 +157,9 @@ struct RemoteOperation: Codable, Equatable, Sendable {
     }
     var submission: Submission? = nil
     var supportsKeepalive: Bool? = nil
+    var githubRepository: String? = nil
+    /// Set only by the managing host when forwarding to a worker.
+    var cacheRepositoryID: Int? = nil
 }
 
 struct WorkflowInvocation: Codable, Equatable, Sendable {

@@ -196,7 +196,7 @@ final class RemoteOperations {
     ///   - reply: Sends an event or a refusal to the dashboard.
     func run(
         _ operation: RemoteOperation, for dashboard: HostPairing.ID, workload: RunnerWorkload, slot: Int32? = nil,
-        labels: [String] = [], workflowXcode: String? = nil,
+        labels: [String] = [], workflowXcode: String? = nil, cacheRepositoryID: Int? = nil,
         next: @escaping @Sendable () async throws -> HostLinkRequest,
         reply: @escaping @Sendable (HostLinkReply) async throws -> Void
     ) async throws {
@@ -229,6 +229,7 @@ final class RemoteOperations {
         }
         let folder = folders.checkout.url
         let checkout = folder.appending(path: operation.name)
+        hostEnvironment["XCODE_RUNNER_DASHBOARD_CACHE_NAMESPACE"] = cacheRepositoryID.map(String.init) ?? "remote-" + key
         let output = folders.output.url
         let executable: URL
         let arguments: [String]
@@ -238,6 +239,7 @@ final class RemoteOperations {
                          workflow.event, workflow.repository, workflow.sha, workflow.ref, workflow.base, workflow.output.rawValue, runnerName] + labels
         } else {
             executable = tool
+            hostEnvironment["XCODE_RUNNER_DASHBOARD_CHECKOUT"] = checkout.path(percentEncoded: false)
             // Git working copies may borrow objects by absolute path. A storage move needs a new workspace.
             let project = operation.arguments.prefix { $0 != "--" }.first {
                 $0.hasPrefix("--workspace=") || $0.hasPrefix("--project=") || $0.hasPrefix("--package=")
@@ -246,9 +248,7 @@ final class RemoteOperations {
             let packageKey = SHA256.hash(data: Data(identity.utf8)).map { String(format: "%02x", $0) }.joined()
             hostEnvironment["XCODE_RUNNER_PACKAGE_WORKSPACES"] = storage.directory
                 .appending(path: "RemotePackages/" + packageKey).path(percentEncoded: false)
-            let cache = storage.compilationCacheDirectory.appending(path: "remote")
-            arguments = [operation.action, "--output-directory=\(output.path(percentEncoded: false))",
-                         "--compilation-cache=\(cache.path(percentEncoded: false))"]
+            arguments = [operation.action, "--output-directory=\(output.path(percentEncoded: false))"]
                 + (slot.map { ["--reserved-slot=\($0)"] } ?? []) + operation.arguments
         }
         let descriptor = folders.lease.fileDescriptor
@@ -1152,6 +1152,13 @@ extension HostSettingsModel {
         var labels: [String] = []
         var workload = operation.workload
         var workflowXcode: String?
+        // Only a manager can supply an ID on the wire. A dashboard supplies the checkout's name.
+        let cacheRepositoryID: Int?
+        if !includingManagedMacs, let forwardedID = operation.cacheRepositoryID {
+            cacheRepositoryID = forwardedID
+        } else {
+            cacheRepositoryID = await github.compilationCacheRepositoryID(for: operation.githubRepository)
+        }
         let reservation: HostExecutionPool.Reservation?
         do {
             guard !isPaused else { throw RemoteOperationFailure("Paused.") }
@@ -1194,7 +1201,8 @@ extension HostSettingsModel {
                 try await reservation.withDescriptor { descriptor in
                     guard await !self.isPaused else { throw HostAvailability.unavailable("Paused.") }
                     try await self.operations.run(operation, for: dashboard, workload: selectedWorkload, slot: descriptor,
-                                                  labels: matchedLabels, workflowXcode: selectedWorkflowXcode, next: next, reply: { answer in
+                                                  labels: matchedLabels, workflowXcode: selectedWorkflowXcode, cacheRepositoryID: cacheRepositoryID,
+                                                  next: next, reply: { answer in
                         if case .operation(.accepted) = answer { await self.operations.endDispatch(key) }
                         try await reply(answer)
                     })
@@ -1209,7 +1217,8 @@ extension HostSettingsModel {
             let forwarded = RemoteOperation(
                 repository: "\(dashboard.uuidString)/\(operation.repository)", name: operation.name,
                 directory: operation.directory, action: operation.action, arguments: operation.arguments,
-                workflow: operation.workflow, submission: operation.submission, supportsKeepalive: operation.supportsKeepalive
+                workflow: operation.workflow, submission: operation.submission, supportsKeepalive: operation.supportsKeepalive,
+                githubRepository: operation.githubRepository, cacheRepositoryID: cacheRepositoryID
             )
             operations.forgetRemovedPeers(key, keeping: managedMacs.macs)
             for mac in managedMacs.macs {

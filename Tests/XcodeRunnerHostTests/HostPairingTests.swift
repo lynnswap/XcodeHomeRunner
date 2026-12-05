@@ -1219,6 +1219,8 @@ struct HostPairingTests {
             chflags uchg "$output/Job/CleanupBlocked" || exit 1
         fi
         echo "arguments: $*"
+        echo "cache namespace: $XCODE_RUNNER_DASHBOARD_CACHE_NAMESPACE"
+        echo "checkout root: $XCODE_RUNNER_DASHBOARD_CHECKOUT"
         echo "directory: $PWD"
         echo "folder: $(basename "$(dirname "$PWD")")"
         echo "files: $(find .. \( -type f -o -type l \) | sort | tr '\n' ' ')"
@@ -1263,11 +1265,16 @@ struct HostPairingTests {
     /// A host that a dashboard paired with, and a checkout on the dashboard with a file for each state that Git
     /// knows.
     private func hostAndCheckout(
-        at root: URL
+        at root: URL, githubRepository: GitHubRepository? = nil
     ) async throws -> (host: HostSettingsModel, storage: HostInstallation.Storage, shown: PairedMac, endpoint: NWEndpoint, checkout: URL) {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let installation = HostInstallation(homeDirectory: root.appending(path: "Home"))
+        if let githubRepository {
+            try GitHubHostConfiguration(repositories: [githubRepository])
+                .save(to: installation.hostRoot.appending(path: "github-host.json"))
+        }
         let host = managedMac(at: root, operationTool: try operationTool(at: root))
-        let storage = try HostInstallation(homeDirectory: root.appending(path: "Home")).initializeStorage()
+        let storage = try installation.initializeStorage()
         host.storageDidBecomeAvailable(storage)
         let dashboard = PairedMacs(store: MemorySecretStore(), name: "Dashboard", role: .dashboard, browses: false)
         let shown = try await pair(dashboard, with: host.management)
@@ -1276,6 +1283,9 @@ struct HostPairingTests {
         let checkout = root.appending(path: "Project")
         try FileManager.default.createDirectory(at: checkout.appending(path: "App"), withIntermediateDirectories: true)
         try git("init", "--quiet", in: checkout)
+        if let githubRepository {
+            try git("remote", "add", "origin", "git@github.com:\(githubRepository.fullName.lowercased()).git", in: checkout)
+        }
         for name in ["App/committed", "App/changed", "App/deleted", ".gitignore"] {
             try Data((name == ".gitignore" ? "ignored\n" : "committed\n").utf8).write(to: checkout.appending(path: name))
         }
@@ -1527,10 +1537,13 @@ struct HostPairingTests {
         }
     }
 
-    @Test func aDashboardRunsABuildOfItsCheckoutOnAHost() async throws {
+    @Test(arguments: [false, true])
+    func aDashboardRunsABuildOfItsCheckoutOnAHost(knownRepository: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let (host, storage, shown, endpoint, directory) = try await hostAndCheckout(at: root)
+        let repository = GitHubRepository(id: 101, fullName: "Owner/Project", isPrivate: false)
+        let (host, storage, shown, endpoint, directory) = try await hostAndCheckout(at: root,
+            githubRepository: knownRepository ? repository : nil)
         host.hostState = .running
         try await host.pool.configure(maximumConcurrentJobs: 3)
         await host.refreshPoolStatus()
@@ -1563,8 +1576,13 @@ struct HostPairingTests {
         let local = checkout.root.path(percentEncoded: false)
         #expect(lines.contains("directory: \(local)/App/Empty"))
         #expect(lines.contains("Log: \(outputDirectory.path(percentEncoded: false))/Job/xcodebuild.log"))
-        let cache = storage.compilationCacheDirectory.appending(path: "remote").path(percentEncoded: false)
-        #expect(lines.contains("arguments: build --output-directory=\(outputDirectory.path(percentEncoded: false)) --compilation-cache=\(cache) --scheme=App -- -quiet"))
+        #expect(lines.contains("arguments: build --output-directory=\(outputDirectory.path(percentEncoded: false)) --scheme=App -- -quiet"))
+        #expect(lines.contains("checkout root: \(local)"))
+        if knownRepository {
+            #expect(lines.contains("cache namespace: 101"))
+        } else {
+            #expect(lines.contains { $0.hasPrefix("cache namespace: remote-") })
+        }
         #expect(try String(contentsOf: outputDirectory.appending(path: "Job/xcodebuild.log"), encoding: .utf8) == "the log of \(local)/App/Empty\n")
         #expect(try String(contentsOf: outputDirectory.appending(path: "Job/Results.xcresult/Info.plist"), encoding: .utf8) == "the results\n")
         #expect(try FileManager.default.contentsOfDirectory(atPath: outputDirectory.path(percentEncoded: false)).sorted() == ["Job"])
@@ -1572,6 +1590,14 @@ struct HostPairingTests {
         try await waitUntil { remoteFolders(in: storage).isEmpty }
 
         await host.management.shutDown()
+    }
+
+    @Test(arguments: [("https://github.com/Owner/Project.git", "Owner/Project"),
+                      ("ssh://git@github.com/owner/project", "owner/project"),
+                      ("https://example.com/owner/project", nil),
+                      ("https://github.com/parent/owner/project", nil)] as [(String, String?)])
+    func cacheRepositoryComesFromGitHubOrigin(_ origin: String, expected: String?) {
+        #expect(Checkout.githubRepository(from: origin) == expected)
     }
 
     @Test func aDashboardKeepsResultsWhenHostCleanupFails() async throws {
@@ -1682,7 +1708,8 @@ struct HostPairingTests {
     @Test func aHostDispatchesAnUncommittedCheckoutToItsNextAvailableRunner() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let (host, storage, shown, endpoint, directory) = try await hostAndCheckout(at: root)
+        let repository = GitHubRepository(id: 101, fullName: "Owner/Project", isPrivate: false)
+        let (host, storage, shown, endpoint, directory) = try await hostAndCheckout(at: root, githubRepository: repository)
         let worker = managedMac(named: "Runner", at: root.appending(path: "Runner"), operationTool: try operationTool(at: root),
                                 operationKeepaliveTimeout: .seconds(9))
         worker.storageDidBecomeAvailable(try worker.installation.initializeStorage())
@@ -1724,6 +1751,7 @@ struct HostPairingTests {
         #expect(received.text.contains(worker.installation.homeDirectory.path(percentEncoded: false)))
         #expect(received.text.contains("files: ../changed ../committed ../link ../untracked "))
         #expect(received.text.contains("contents: changed"))
+        #expect(received.text.contains("cache namespace: 101"))
         #expect(try String(contentsOf: output.appending(path: "Job/Results.xcresult/Info.plist"), encoding: .utf8) == "the results\n")
         try await waitUntil { try await worker.pool.status()?.activeJobCount == 0 }
 

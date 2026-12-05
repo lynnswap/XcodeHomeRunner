@@ -62,6 +62,8 @@ def run(engine, checkout, output, file, event, repository, sha, ref, base, prese
         if not plan and 'XCODE_RUNNER_REMOTE_OPERATION_LEASE' in os.environ:
             # Workflow steps reopen the lease because the engine only passes standard I/O descriptors to them.
             args.extend(['--env', 'XCODE_RUNNER_REMOTE_OPERATION_LEASE=' + os.environ['XCODE_RUNNER_REMOTE_OPERATION_LEASE']])
+        if not plan and 'XCODE_RUNNER_DASHBOARD_CACHE_NAMESPACE' in os.environ:
+            args.extend(['--env', 'XCODE_RUNNER_DASHBOARD_CACHE_NAMESPACE=' + os.environ['XCODE_RUNNER_DASHBOARD_CACHE_NAMESPACE']])
         # act searches for its user settings in HOME and its project settings in its launch directory.
         lease = os.environ.get('XCODE_RUNNER_REMOTE_OPERATION_FD') if not plan else None
         child = subprocess.Popen(args, cwd=scratch, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,

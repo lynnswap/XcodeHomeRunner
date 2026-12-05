@@ -199,9 +199,6 @@ public struct XcodeRunner: Sendable {
             var commandSource = request.source
             var commandDerivedData = derived
             if var cache = request.compilationCache {
-                if let packageWorkspace {
-                    cache.prefixMappings.append(.init(source: packageWorkspace.directory, replacement: "/^xcodeRunnerDerivedData/SourcePackages"))
-                }
                 if let parent = cache.parentDirectory {
                     try Self.createDirectory(parent, ifMissing: true)
                 }
@@ -211,7 +208,17 @@ public struct XcodeRunner: Sendable {
                 }
                 commandSource = try request.source.canonicalized()
                 commandDerivedData = try derived.compilerCanonicalURL()
-                cacheSettings = cache.buildSettings(sourceDirectory: commandSource.workingDirectory, derivedDataDirectory: commandDerivedData)
+                let buildDirectory = Self.pathArgument("-derivedDataPath", in: request.arguments, from: commandSource.workingDirectory)
+                    ?? commandDerivedData
+                if let repository = cache.repositoryRoot {
+                    let packages = packageWorkspace?.directory
+                        ?? Self.pathArgument("-clonedSourcePackagesDirPath", in: request.arguments, from: commandSource.workingDirectory)
+                        ?? buildDirectory.appending(path: "SourcePackages")
+                    cache.mapHostedPaths(repository: repository, packages: packages)
+                } else if let packageWorkspace {
+                    cache.prefixMappings.append(.init(source: packageWorkspace.directory, replacement: "/^xcodeRunnerDerivedData/SourcePackages"))
+                }
+                cacheSettings = cache.buildSettings(sourceDirectory: commandSource.workingDirectory, derivedDataDirectory: buildDirectory)
             }
             // Among command-line assignments, xcodebuild uses the last one.
             func assignments(_ settings: [String: String]) -> [String] {
@@ -359,6 +366,19 @@ public struct XcodeRunner: Sendable {
     /// Running at execution time, after any wait for a pool slot, this fails the
     /// operation when a removable volume holding the parent has gone, instead of
     /// recreating its folders on the startup volume.
+    private static func pathArgument(_ option: String, in arguments: [String], from directory: URL) -> URL? {
+        for index in arguments.indices.reversed() {
+            let argument = arguments[index]
+            if argument == option, let value = arguments.dropFirst(index + 1).first {
+                return URL(filePath: value, relativeTo: directory).absoluteURL
+            }
+            if argument.hasPrefix(option + "=") {
+                return URL(filePath: String(argument.dropFirst(option.count + 1)), relativeTo: directory).absoluteURL
+            }
+        }
+        return nil
+    }
+
     fileprivate static func createDirectory(_ url: URL, ifMissing: Bool) throws {
         guard mkdir(url.path(percentEncoded: false), 0o700) != 0 else { return }
         let code = errno

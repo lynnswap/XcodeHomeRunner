@@ -19,6 +19,44 @@ struct Checkout: Equatable, Sendable {
     /// The repository's folder name.
     let name: String
 
+    func githubRepository() async throws -> String? {
+        let origin = try? await Self.git(["remote", "get-url", "origin"], in: root)
+        try Task.checkCancellation()
+        if let name = origin.flatMap(Self.githubRepository(from:)) { return name }
+        let remotes = try? await Self.git(["remote"], in: root)
+        try Task.checkCancellation()
+        var repositories: [String: String] = [:]
+        for remote in (remotes ?? "").split(separator: "\n") where remote != "origin" {
+            let url = try? await Self.git(["remote", "get-url", "--", String(remote)], in: root)
+            try Task.checkCancellation()
+            guard let name = url.flatMap(Self.githubRepository(from:)) else { continue }
+            repositories[name.lowercased()] = name
+        }
+        return repositories.count == 1 ? repositories.values.first : nil
+    }
+
+    static func githubRepository(from remote: String) -> String? {
+        let remote = remote.trimmingCharacters(in: .whitespacesAndNewlines)
+        let path: String
+        if let url = URLComponents(string: remote), let host = url.host?.lowercased() {
+            switch (url.scheme?.lowercased(), host) {
+            case ("https", "github.com"), ("http", "github.com"),
+                 ("ssh", "github.com"), ("ssh", "ssh.github.com"):
+                path = url.path
+            default:
+                return nil
+            }
+        } else {
+            let parts = remote.split(separator: ":", maxSplits: 1)
+            guard parts.count == 2,
+                  parts[0].lowercased() == "git@github.com" || parts[0].lowercased() == "github.com" else { return nil }
+            path = String(parts[1])
+        }
+        var name = path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if name.hasSuffix(".git") { name.removeLast(4) }
+        return PackageFetch.validRepository(name) ? name : nil
+    }
+
     /// Finds the checkout that contains `directory`.
     static func containing(_ directory: URL) async throws -> Checkout {
         let lines = try await git(
@@ -688,7 +726,8 @@ enum RemoteOperationClient {
         let operation = RemoteOperation(
             repository: checkout.repository, name: checkout.name, directory: checkout.directory, action: action,
             arguments: arguments, workflow: workflow, submission: submission,
-            supportsKeepalive: version >= RemoteOperation.keepaliveVersion ? true : nil
+            supportsKeepalive: version >= RemoteOperation.keepaliveVersion ? true : nil,
+            githubRepository: try await checkout.githubRepository()
         )
         let request: RemoteOperationRequest
         if action == "workflow" { request = .workflow(operation, dispatch: true) }

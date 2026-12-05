@@ -67,6 +67,8 @@ public struct CompilationCache: Sendable {
     /// Extra locations, such as a SwiftPM checkout directory outside the workspace.
     public var prefixMappings: [PrefixMapping] = []
     public var enablesDiagnosticRemarks = false
+    /// The hosted repository's checkout root, independent of which project or package the job builds.
+    package var repositoryRoot: URL?
     let parentDirectory: URL?
 
     /// Uses the supplied directory without creating missing ancestors.
@@ -90,6 +92,16 @@ public struct CompilationCache: Sendable {
         public init(source: URL, replacement: String) {
             self.source = source
             self.replacement = replacement
+        }
+    }
+
+    mutating func mapHostedPaths(repository: URL, packages: URL) {
+        for (source, replacement) in [(repository, "/^xcodeRunnerRepository"), (packages, "/^xcodeRunnerPackages")] {
+            let spellings = source.compilerVisiblePaths
+            guard !prefixMappings.contains(where: { mapping in
+                mapping.source.compilerVisiblePaths.contains(where: spellings.contains)
+            }) else { continue }
+            prefixMappings.append(PrefixMapping(source: source, replacement: replacement))
         }
     }
 
