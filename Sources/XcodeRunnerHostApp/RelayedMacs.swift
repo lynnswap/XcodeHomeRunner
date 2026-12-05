@@ -32,10 +32,6 @@ final class RelayedMacs: MacList {
     var pairedWith: MacReference { MacReference(name: hostName) }
     var listedMacs: [ListedMac] { report?.macs.map { ListedMac(id: $0.id, name: $0.name) } ?? [] }
     var message: String? { requestError ?? report?.message }
-    var generalNotices: [String] {
-        if let requestError { return [requestError] }
-        return report?.generalNotices ?? [report?.message].compactMap { $0 }
-    }
     /// Whether the host can pair with another Mac. A host that another Mac manages cannot.
     var canAddMacs: Bool { report?.canAddMacs == true }
     var waitingMacs: [WaitingMac] { report?.waitingMacs ?? [] }

@@ -95,8 +95,6 @@ struct ManagedMacsReport: Codable, Equatable, Sendable {
     /// Execution candidates, starting with the host itself. Older hosts only reported their pairings.
     var runnerMacs: [RunnerMacStatus]?
     let message: String?
-    /// Runner notices outside the dashboard’s Private Package Access section.
-    let generalNotices: [String]?
     /// Whether the host can pair with another Mac. A host that another Mac manages cannot.
     let canAddMacs: Bool
     let waitingMacs: [WaitingMac]
@@ -151,7 +149,6 @@ final class ManagedMacsRelay {
             },
             runnerMacs: [RunnerMacStatus(name: host.management.name, slots: host.runnerSlots)] + macs.listedMacs.map { macs.runnerStatus(of: $0) },
             message: notices.isEmpty ? nil : notices.joined(separator: "\n"),
-            generalNotices: pairingNotices + macs.settingsSyncErrors(includingPackageSyncErrors: false),
             canAddMacs: host.canAddMacs, waitingMacs: macs.waitingMacs,
             discoveryMessage: macs.discoveryMessage, pairingAttempt: attempt,
             codeConfirmation: isPairing ? macs.codeConfirmation : nil, isPairing: isPairing,

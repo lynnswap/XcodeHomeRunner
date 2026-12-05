@@ -49,29 +49,6 @@ struct HostSettingsBridgeTests {
         #expect(history.samples == [first, next])
     }
 
-    @Test func packageGrantLookupReadsTheInstallingHostsSavedGrants() async throws {
-        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let installation = HostInstallation(homeDirectory: root)
-        let settings = host(installation)
-        let (server, connection) = serve(settings)
-        defer {
-            connection.invalidate()
-            server.stop()
-        }
-
-        let request = HostSettingsBridgeRequest.packageGrants(
-            hostRoot: installation.hostRoot.path, repositories: ["owner/Library", "owner/Missing"]
-        )
-        let grants = installation.packageRepositories
-        try FileManager.default.createDirectory(at: installation.hostRoot, withIntermediateDirectories: true)
-        try JSONEncoder().encode(["Owner/library", "owner/Unrelated"]).write(to: grants)
-        #expect(try await self.request(request, over: connection).packageGrants == ["owner/Library": true, "owner/Missing": false])
-
-        try Data("invalid".utf8).write(to: grants, options: .atomic)
-        #expect(try await self.request(request, over: connection).packageGrants == nil)
-    }
-
     @Test func commandsReadAndChangeTheHostAsADashboardDoes() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -145,23 +122,15 @@ struct HostSettingsBridgeTests {
 
         var wire = try fields(HostSettingsReport(settings))
         wire.removeValue(forKey: "buildProvenance")
-        // An older peer sends its routing payload under _0.
-        let repositories = ["owner/Library"]
-        wire["packageRouting"] = ["applied": ["_0": repositories]]
         func decode(_ fields: [String: Any]) throws -> HostSettingsReport {
             try JSONDecoder().decode(HostSettingsReport.self, from: JSONSerialization.data(withJSONObject: fields))
         }
         let older = try decode(wire)
         let hostStatus = try fields(HostControl.Status.Output(older))
         #expect(hostStatus["buildProvenance"] is NSNull)
-        #expect(hostStatus["packageRouting"] as? [String: [String: [String]]] == ["applied": ["repositories": repositories]])
-        // A peer using the old keys can read the settings this version sends.
-        #expect(try fields(older)["packageRouting"] as? [String: [String: [String]]] == ["applied": ["_0": repositories]])
 
         let provenance = ["sourceCommit": String(repeating: "a", count: 40), "builtAt": "2026-01-01T00:00:00Z"]
         wire["buildProvenance"] = provenance
-        let message = "Package routing is unavailable"
-        wire["packageRouting"] = ["failed": ["_0": message]]
         let newer = try decode(wire)
 
         let id = UUID()
@@ -176,20 +145,18 @@ struct HostSettingsBridgeTests {
         #expect(runnerStatus["hostState"] as? String == older.hostState.rawValue)
         #expect((runnerStatus["runners"] as? [[String: String]])?.map { $0["name"] } == ["Example"])
         #expect((hostStatus["runners"] as? [[String: String]])?.map { $0["name"] } == ["Example"])
-        #expect(runnerStatus["packageRouting"] as? [String: [String: String]] == ["failed": ["message": message]])
         #expect(runnerStatus["settings"] == nil)
 
         let offline = ManagedMacsReport.Mac(id: id, name: "Runner", status: .notFound, settings: newer, readAt: readAt)
         let cached = try fields(HostControl.Status.Output(offline))
         #expect(cached["buildProvenance"] is NSNull)
         #expect(cached["readAt"] as? String == runnerStatus["readAt"] as? String)
-        #expect(cached["packageRouting"] as? [String: [String: String]] == ["failed": ["message": message]])
 
         let unavailable = ManagedMacsReport.Mac(id: id, name: "Runner", status: .notFound, settings: nil, readAt: nil)
         let missing = try fields(HostControl.Status.Output(unavailable))
         #expect(missing["status"] as? [String: [String: String]] == ["notFound": [:]])
         #expect(missing["buildProvenance"] is NSNull)
-        #expect(missing["readAt"] == nil && missing["hostState"] == nil && missing["runners"] == nil && missing["packageRouting"] == nil)
+        #expect(missing["readAt"] == nil && missing["hostState"] == nil && missing["runners"] == nil)
     }
 
     @Test func commandsConnectTheHostToGitHub() async throws {

@@ -175,211 +175,19 @@ struct HostPairingTests {
         await macs.shutDown()
     }
 
-    @Test func packageGrantFollowsTheRunnerWhenItsEndpointChanges() async throws {
+    @Test func dispatchSharesTheRunnerReadAndAppliesCurrentJobDefaults() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let manager = managedMac(at: root.appending(path: "Manager"))
         let worker = managedMac(at: root.appending(path: "Worker"))
         let macs = manager.managedMacs
         let mac = try await pair(macs, with: worker.management)
-        let requested = AsyncStream<Void>.makeStream()
-        let release = AsyncStream<Void>.makeStream()
-        let old = try await listener(key: mac.pairing.symmetricKey, identity: mac.id.uuidString) { request, reply, _ in
-            switch request {
-            case .syncPackageRepositories:
-                requested.continuation.yield(())
-                for await _ in release.stream {}
-                try await reply(.refused("Former endpoint"))
-            case .syncJobOptions:
-                Issue.record("The former endpoint received another write after the Mac moved.")
-                try await reply(.refused("Former endpoint"))
-            default: try await reply(await worker.answer(.read))
-            }
-        }
-        defer { old.task.cancel() }
-        await macs.checkStatus(of: mac.id, at: old.endpoint)
-        try manager.saveJobOptions([.environment: [.init(name: "LANG", value: "en")]])
-        let save = Task { await manager.github.changePackageAccess(.add("owner/Library")) }
-        var arrivals = requested.stream.makeAsyncIterator()
-        _ = await arrivals.next()
-
-        let replacement = try await listener(key: mac.pairing.symmetricKey, identity: mac.id.uuidString) { request, reply, _ in
-            release.continuation.finish()
-            switch request {
-            case .syncPackageRepositories: try await reply(.refused("Package configuration is read-only"))
-            case .syncJobOptions(let options):
-                try await worker.applyJobOptions(options, from: mac.id)
-                try await reply(await worker.answer(.read))
-            default: try await reply(await worker.answer(.read))
-            }
-        }
-        defer { replacement.task.cancel() }
-        await macs.checkStatus(of: mac.id, at: replacement.endpoint)
-        guard case .refused(let message) = await save.value else {
-            Issue.record("The save must report the replacement runner's failure.")
-            return
-        }
-        #expect(message.contains("Package access was saved."))
-        #expect(message.contains("Package configuration is read-only"))
-        await worker.management.shutDown()
-        await macs.shutDown()
-    }
-
-    @Test func packageRevocationIsSavedWhileAnEarlierDeliveryWaits() async throws {
-        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let manager = managedMac(at: root.appending(path: "Manager"))
-        let worker = managedMac(at: root.appending(path: "Worker"))
-        worker.github.enablePackageAccess(on: worker.installation)
-        let macs = manager.managedMacs
-        let mac = try await pair(macs, with: worker.management)
-        let requested = AsyncStream<Void>.makeStream()
-        let release = AsyncStream<Void>.makeStream()
-        let releaseJobOptions = AsyncStream<Void>.makeStream()
-        let runner = try await listener(key: mac.pairing.symmetricKey, identity: mac.id.uuidString) { request, reply, _ in
-            switch request {
-            case .syncPackageRepositories(let names):
-                if !names.isEmpty {
-                    requested.continuation.yield(())
-                    for await _ in release.stream {}
-                }
-                try await worker.github.routePackages(names, from: mac.id)
-            case .syncJobOptions(let options):
-                for await _ in releaseJobOptions.stream {}
-                try await worker.applyJobOptions(options, from: mac.id)
-            default: break
-            }
-            try await reply(await worker.answer(.read))
-        }
-        defer {
-            release.continuation.finish()
-            releaseJobOptions.continuation.finish()
-            runner.task.cancel()
-        }
-        await macs.checkStatus(of: mac.id, at: runner.endpoint)
-        let name = "owner/Library"
-        let add = Task { await manager.github.changePackageAccess(.edit([.add(name)])) }
-        var arrivals = requested.stream.makeAsyncIterator()
-        _ = await arrivals.next()
-        let overview = OverviewModel(settings: manager, addMac: {})
-        let option = HostJobOptions.Entry(name: "LANG", value: "en")
-        overview.editPackageAccess(.remove(name))
-        overview[jobOptions: .environment] = [option]
-        overview.save()
-        try await waitUntil { try manager.github.packageRepositories().isEmpty }
-        release.continuation.finish()
-        guard case .savedPackageAccess(let saved) = await add.value else {
-            throw HostSettingsError("The earlier save did not return the current grants.")
-        }
-        #expect(saved.access == .available([]))
-        releaseJobOptions.continuation.finish()
-        try await waitUntil { !overview.isSaving }
-        #expect(!overview.hasEdits)
-        #expect(worker.github.packageRouting == .applied([]))
-        #expect(worker.jobOptions?.environment == [option])
-        await worker.github.shutDown()
-        await worker.management.shutDown()
-        await macs.shutDown()
-    }
-
-    @Test func dashboardKeepsUnsentEditsAndDoesNotReplayUnconfirmedPackageSaves() async throws {
-        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let host = managedMac(named: "Host", at: root)
-        let dashboard = PairedMacs(store: MemorySecretStore(), name: "Dashboard", role: .dashboard, browses: false)
-        let shown = try await pair(dashboard, with: host.management)
-        try await waitUntil { host.management.ports[shown.id] != nil }
-        let hostEndpoint = try local(host.management.ports[shown.id])
-        let connection = try await listener(key: shown.pairing.symmetricKey, identity: shown.id.uuidString) { request, reply, _ in
-            switch request {
-            case .settings(.read): try await reply(await host.answer(.read))
-            case .github(let request): try await reply(await host.github.answer(request))
-            case .macs:
-                try await reply(.macs(await host.managedMacsRelay.report(for: shown.id, on: host)))
-            case .packageAccess(let change):
-                _ = await host.github.changePackageAccess(change)
-                throw HostLinkError.unreachable("The connection closed after the host wrote the grants.")
-            default: throw HostLinkError.unexpectedReply
-            }
-        }
-        defer { connection.task.cancel() }
-        await dashboard.checkStatus(of: shown.id, at: connection.endpoint)
-        let overview = OverviewModel(hosts: dashboard, host: shown, addMac: {})
-        let name = "owner/Library"
-        overview.editPackageAccess(.add(name))
-        overview.save()
-        try await waitUntil { !overview.isSaving }
-        #expect(try host.github.packageRepositories() == [name])
-        #expect(overview.packageAccessSaveError?.contains("Could not confirm") == true)
-
-        // The administrator revokes the grant before this dashboard sends any other changes.
-        guard case .packageRepositories([]) = await host.github.changePackageAccess(.remove(name)) else {
-            throw HostSettingsError("The host did not revoke the grant.")
-        }
-        await dashboard.checkStatus(of: shown.id, at: hostEndpoint)
-        #expect(overview.packageRepositories == [])
-        let option = HostJobOptions.Entry(name: "LANG", value: "en")
-        overview[jobOptions: .environment] = [option]
-        overview.save()
-        try await waitUntil { !overview.isSaving }
-        #expect(host.jobOptions?.environment == [option])
-        #expect(try host.github.packageRepositories().isEmpty)
-
-        // Discovery still shows the endpoint after it stops accepting connections.
-        await dashboard.checkStatus(of: shown.id, at: connection.endpoint)
-        connection.task.cancel()
-        _ = await connection.task.result
-        overview.editPackageAccess(.add(name))
-        overview.save()
-        try await waitUntil { !overview.isSaving }
-        #expect(overview.hasPackageAccessEdits)
-        #expect(overview.packageAccessSaveError != nil)
-        #expect(try host.github.packageRepositories().isEmpty)
-        await host.management.shutDown()
-        await dashboard.shutDown()
-    }
-
-    @Test(arguments: [false, true])
-    func dispatchReconcilesChangesMadeDuringEitherSettingsWrite(initialPackageReadFails: Bool) async throws {
-        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let manager = managedMac(at: root.appending(path: "Manager"))
-        let worker = managedMac(at: root.appending(path: "Worker"))
-        worker.github.enablePackageAccess(on: worker.installation)
-        let macs = manager.managedMacs
-        let mac = try await pair(macs, with: worker.management)
-        let grant = ["owner/Library"]
-        let first: HostJobOptions.Edits = [.environment: [.init(name: "LANG", value: "en")]]
-        let second: HostJobOptions.Edits = [.environment: [.init(name: "LANG", value: "fr")]]
-        try manager.saveJobOptions(first)
-        @Sendable @MainActor func answer(_ request: HostLinkRequest) async throws -> HostLinkReply {
-            switch request {
-            case .syncJobOptions(let options):
-                try worker.applyJobOptions(options, from: mac.id)
-                if options.environment == first[.environment] {
-                    try JSONEncoder().encode(grant).write(to: manager.installation.packageRepositories, options: .atomic)
-                }
-            case .syncPackageRepositories(let names):
-                try manager.saveJobOptions(second)
-                try await worker.github.routePackages(names, from: mac.id)
-            default: break
-            }
-            return await worker.answer(.read)
-        }
-        let refuseRead = Mutex(false)
-        let holdRead = Mutex(false)
         let concurrentReads = Mutex<Int?>(nil)
         let firstRead = AsyncStream<Void>.makeStream()
         let resumeRead = AsyncStream<Void>.makeStream()
-        let captured = AsyncStream<Void>.makeStream()
-        let release = AsyncStream<Void>.makeStream()
         let runner = try await listener(key: mac.pairing.symmetricKey, identity: mac.id.uuidString) { request, reply, _ in
-            if case .settings(.read) = request, refuseRead.withLock({ value in
-                let refuse = value
-                value = false
-                return refuse
-            }) { return try await reply(.refused("Package routing temporarily unavailable")) }
-            let snapshot = try await answer(request)
+            if case .syncJobOptions(let options) = request { try await worker.applyJobOptions(options, from: mac.id) }
+            let snapshot = await worker.answer(.read)
             if case .settings(.read) = request, concurrentReads.withLock({ value in
                 guard let count = value else { return false }
                 value = count + 1
@@ -388,36 +196,10 @@ struct HostPairingTests {
                 firstRead.continuation.yield(())
                 for await _ in resumeRead.stream {}
             }
-            if case .settings(.read) = request, holdRead.withLock({ value in
-                let hold = value
-                value = false
-                return hold
-            }) {
-                captured.continuation.yield(())
-                for await _ in release.stream {}
-            }
             try await reply(snapshot)
         }
         defer { runner.task.cancel() }
         await macs.checkStatus(of: mac.id, at: runner.endpoint)
-        #expect(worker.jobOptions?.environment == second[.environment])
-        #expect(worker.github.packageRouting == .applied(grant))
-
-        // While the job-defaults read is in transit, deliver a removal and save a new grant of the same repository.
-        let report = initialPackageReadFails ? nil : HostSettingsReport(worker)
-        refuseRead.withLock { $0 = initialPackageReadFails }
-        holdRead.withLock { $0 = true }
-        let dispatch = Task { try await macs.synchronizedSettings(of: mac, at: runner.endpoint, report: report) }
-        var snapshots = captured.stream.makeAsyncIterator()
-        _ = await snapshots.next()
-        _ = await manager.github.changePackageAccess(.remove(grant[0]))
-        #expect(worker.github.packageRouting == .applied([]))
-        try JSONEncoder().encode(grant).write(to: manager.installation.packageRepositories, options: .atomic)
-        release.continuation.finish()
-        _ = try await dispatch.value
-        #expect(worker.github.packageRouting == .applied(grant))
-
-        // Concurrent dispatches can share the same read when no write overlaps it.
         concurrentReads.withLock { $0 = 0 }
         let one = Task { try await macs.synchronizedSettings(of: mac, at: runner.endpoint) }
         var reads = firstRead.stream.makeAsyncIterator()
@@ -429,12 +211,12 @@ struct HostPairingTests {
         }
         var callers = started.stream.makeAsyncIterator()
         _ = await callers.next()
+        let options = [HostJobOptions.Entry(name: "LANG", value: "fr")]
+        try manager.saveJobOptions([.environment: options])
         resumeRead.continuation.finish()
         let reports = try await [one.value, two.value]
-        // The first read is shared. Each caller can then read defaults once.
-        #expect(concurrentReads.withLock { ($0 ?? 0) <= 3 })
-        #expect(reports.allSatisfy { $0.packageRouting == .applied(grant) })
-        await worker.github.shutDown()
+        #expect(concurrentReads.withLock { $0 } == 1)
+        #expect(reports.allSatisfy { $0.jobOptions?.environment == options })
         await worker.management.shutDown()
         await macs.shutDown()
     }
@@ -600,76 +382,31 @@ struct HostPairingTests {
         await macs.shutDown()
     }
 
-    @Test func managedRunnerFetchesOnlyPackagesGrantedByItsHost() async throws {
+    @Test func managedRunnerFetchesPackagesThroughItsHost() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let host = managedMac(named: "Host", at: root)
-        let runner = managedMac(at: root.appending(path: "Runner"))
+        let runnerRoot = root.appending(path: "Runner")
+        let store = MemorySecretStore()
+        let original = managedMac(store: store, at: runnerRoot)
+        original.github.enablePackageAccess(on: original.installation)
+        let mac = try await pair(host.managedMacs, with: original.management)
+        try await waitUntil { FileManager.default.fileExists(atPath: original.installation.packageGitConfiguration.path) }
+        await original.github.shutDown()
+        let saved = try #require(store.read())
+        await original.management.shutDown()
+        try store.write(Data())
+        let runner = managedMac(store: store, at: runnerRoot)
         runner.github.enablePackageAccess(on: runner.installation)
-        let mac = try await pair(host.managedMacs, with: runner.management)
-        try await waitUntil { runner.management.managementPort != nil }
-        let runnerEndpoint = try local(runner.management.managementPort)
-        await host.managedMacs.checkStatus(of: mac.id, at: runnerEndpoint)
-
-        let dashboard = PairedMacs(store: MemorySecretStore(), name: "Dashboard", role: .dashboard, browses: false)
-        let shown = try await pair(dashboard, with: host.management)
-        try await waitUntil { host.management.ports[shown.id] != nil }
-        let hostEndpoint = try local(host.management.ports[shown.id])
-        let name = "owner/Library"
-        let other = "owner/Other"
-        guard case .packageRepositories([name.lowercased()]) = await host.github.changePackageAccess(.add(name.lowercased()))
-        else { throw HostSettingsError("The CLI route did not save the initial grant.") }
-        await dashboard.checkStatus(of: shown.id, at: hostEndpoint)
-        let remote = OverviewModel(hosts: dashboard, host: shown, addMac: {})
-        let localSettings = OverviewModel(settings: host, addMac: {})
-        #expect(remote.packageRepositories == [name.lowercased()])
-
-        remote.editPackageAccess(.remove(name.lowercased()))
-        remote.revert()
-        #expect(remote.packageRepositories == [name.lowercased()])
-        #expect(!remote.hasEdits)
-        remote.editPackageAccess(.add(name))
-        guard case .packageRepositories = await host.github.changePackageAccess(.add(other)) else {
-            throw HostSettingsError("The CLI route did not save the concurrent grant.")
-        }
-
-        // The runner can read the route state but cannot write the next revision.
-        let routes = runner.installation.hostRoot.appending(path: "managed-package-repositories.json")
-        try FileManager.default.removeItem(at: routes)
-        try FileManager.default.createDirectory(at: routes, withIntermediateDirectories: false)
-        remote.save()
-        try await waitUntil { !remote.isSaving }
-        #expect(remote.packageAccessSaveError == nil)
-        #expect(remote.packageAccessDeliveryError?.contains("saved on Host") == true)
-        #expect(remote.packageAccessDeliveryError?.contains("Managed:") == true)
-        #expect(!remote.hasEdits)
-        #expect(remote.packageRepositories == [name, other])
-        #expect(localSettings.packageRepositories == [name, other])
-        #expect(try host.github.packageRepositories() == [name, other])
-        #expect(host.github.savedRepositoryIDs.isEmpty)
-        await dashboard.checkStatus(of: shown.id, at: hostEndpoint)
-        #expect(localSettings.notices.isEmpty)
-        #expect(remote.notices.isEmpty)
-
-        let grantFile = host.installation.packageRepositories
-        try Data("invalid".utf8).write(to: grantFile, options: .atomic)
-        await localSettings.reloadPackageAccess()
-        await dashboard.checkStatus(of: shown.id, at: hostEndpoint)
-        #expect(localSettings.packageRepositories == nil)
-        #expect(remote.packageRepositories == nil)
-        #expect(localSettings.packageAccessDeliveryError?.contains("Managed:") == true)
-        #expect(remote.packageAccessDeliveryError?.contains("Managed:") == true)
-        try JSONEncoder().encode([name, other]).write(to: grantFile, options: .atomic)
-        await localSettings.reloadPackageAccess()
-
-        try FileManager.default.removeItem(at: routes)
-        await host.managedMacs.checkStatus(of: mac.id, at: runnerEndpoint)
-        await dashboard.checkStatus(of: shown.id, at: hostEndpoint)
-        #expect(runner.github.packageRouting == .applied([name, other]))
-        #expect(localSettings.packageAccessDeliveryError == nil)
-        #expect(remote.packageAccessDeliveryError == nil)
-        #expect(try runner.github.packageRepositories().isEmpty)
-
+        await runner.github.preparePackageAccess()
+        #expect(!FileManager.default.fileExists(atPath: runner.installation.packageGitConfiguration.path))
+        #expect(throws: HostSettingsError.self) { try runner.answer(HostPairingRequest.allow(.dashboard)) }
+        try store.write(saved)
+        #expect(throws: HostSettingsError.self) { try runner.answer(HostPairingRequest.allow(.manager)) }
+        #expect(runner.management.manager?.id == mac.id)
+        #expect(runner.management.pairingWindow == nil)
+        try await waitUntil { FileManager.default.fileExists(atPath: runner.installation.packageGitConfiguration.path) }
+        let name = "OwNeR/LiBraRy"
         // Hold the last bytes until the runner has received the start of the Git response.
         let result = root.appending(path: "response")
         let relay = Process()
@@ -681,7 +418,7 @@ struct HostPairingTests {
                 def log_message(self, *args): pass
                 def do_POST(self):
                     body = self.rfile.read(int(self.headers['Content-Length']))
-                    valid = (self.path == '/owner/Library.git/git-upload-pack' and
+                    valid = (self.path == '/OwNeR/LiBraRy.git/git-upload-pack' and
                              self.headers['Authorization'] == 'Bearer test' and self.headers['Git-Protocol'] == 'version=2')
                     self.send_response(200 if valid else 403)
                     self.send_header('Content-Type', 'application/x-git-upload-pack-result')
@@ -706,6 +443,7 @@ struct HostPairingTests {
         let portText = String(decoding: portPipe.fileHandleForReading.availableData, as: UTF8.self)
         let port = try #require(UInt16(portText.trimmingCharacters(in: .whitespacesAndNewlines)))
         let config = host.installation.packageGitConfiguration.deletingPathExtension().appendingPathExtension("json")
+        try FileManager.default.createDirectory(at: host.installation.hostRoot, withIntermediateDirectories: true)
         try JSONSerialization.data(withJSONObject: ["port": Int(port), "authorization": "Bearer test"]).write(to: config)
 
         let (server, endpoint) = try await listener(key: mac.pairing.symmetricKey, identity: mac.id.uuidString) {
@@ -713,11 +451,6 @@ struct HostPairingTests {
             try await host.managedMacs.answerPackageRequest(request, from: mac.pairing, reply: reply, next: next)
         }
         defer { server.cancel() }
-        let grants = HostLinkRequest.packageGrants([name, "owner/Missing"])
-        guard case .packageGrants(let statuses) = try await HostLink.send(
-            grants, to: endpoint, key: mac.pairing.symmetricKey, identity: mac.id.uuidString
-        ) else { throw HostSettingsError("The managing host did not answer the grant lookup.") }
-        #expect(statuses == [name: true, "owner/Missing": false])
         let body = Data((0..<(96 * 1024)).map { UInt8(truncatingIfNeeded: $0) })
         let source = root.appending(path: "request")
         try body.write(to: source)
@@ -733,40 +466,10 @@ struct HostPairingTests {
         #expect(headers.status == 200)
         #expect(received.suffix(from: newline + 1) == body)
 
-        // A failed reload stops the relay. The manager must see that the runner needs its routes again.
-        try Data("invalid".utf8).write(to: routes)
-        await runner.github.preparePackageAccess()
-        guard case .failed = runner.github.packageRouting else {
-            Issue.record("An unreadable routing file must be reported to the manager.")
-            return
-        }
-
-        localSettings.editPackageAccess(.remove(name))
-        localSettings.save()
-        try await waitUntil { !localSettings.isSaving }
-        #expect(localSettings.packageRepositories == [other])
-        await runner.github.preparePackageAccess()
-        #expect(runner.github.packageRouting == .applied([other]))
-        let denied = await #expect(throws: HostSettingsError.self) {
-            try await fetch.transfer(to: endpoint, manager: mac.pairing, input: input, output: output)
-        }
-        #expect(denied?.message.contains("not allowed") == true)
-
-        // A reconnect still restores the package grants when the runner cannot read its independent job defaults.
-        try runner.applyJobOptions(HostJobOptions(), from: mac.id)
-        try Data("damaged".utf8).write(to: runner.installation.hostRoot.appending(path: "JobDefaults/options.json"))
-        runner.refreshJobOptions()
-        try JSONEncoder().encode([name]).write(to: host.installation.packageRepositories, options: .atomic)
-        await host.managedMacs.checkStatus(of: mac.id, at: try local(runner.management.managementPort))
-        #expect(runner.github.packageRouting == .applied([name]))
-        let reopened = OverviewModel(settings: host, addMac: {})
-        await reopened.watch()
-        #expect(reopened.packageRepositories == [name])
         await runner.github.shutDown()
         await runner.management.shutDown()
         await host.managedMacs.shutDown()
         await host.management.shutDown()
-        await dashboard.shutDown()
     }
 
     @Test func damagedJobDefaultsDoNotPreventEndingManagement() async throws {
@@ -1273,7 +976,6 @@ struct HostPairingTests {
         #expect(settings.github?.isSavingSelection == true)
         #expect(settings.githubError == nil)
         #expect(settings.github?.savedRepositoryIDs == [organizationRepository.id])
-        #expect(overview.packageRepositories == [])
         let record = host.installation.hostRoot.appending(path: "github-host.json")
         #expect(try GitHubHostConfiguration.load(from: record).repositories == [organizationRepository])
         // The host's own window shows the selection, as it does for any change it did not make.

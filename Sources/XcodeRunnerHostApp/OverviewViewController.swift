@@ -40,7 +40,6 @@ struct OverviewView: View {
                     }
                 }
                 .disabled(model.isWaitingForGitHub)
-                PackageAccessSection(model: model, github: github)
                 if github.managerName == nil {
                     if model.jobOptions != nil {
                         JobOptionsSection(model: model, kind: .buildSettings)
@@ -207,65 +206,6 @@ struct OverviewView: View {
     }
 
 
-}
-
-@MainActor
-private struct PackageAccessSection: View {
-    let model: OverviewModel
-    let github: GitHubReport
-    @State private var isAdding = false
-    @State private var repositoryInput = ""
-
-    private var repositoryName: String { repositoryInput.trimmingCharacters(in: .whitespacesAndNewlines) }
-
-    var body: some View {
-        Section {
-            if let manager = github.managerName {
-                Text("Edit private package access in Settings on \(manager) or its paired dashboard.")
-                    .foregroundStyle(.secondary)
-            } else if let repositories = model.packageRepositories {
-                if repositories.isEmpty {
-                    Text("No private package repositories are allowed.").foregroundStyle(.secondary)
-                }
-                ForEach(repositories, id: \.self) { name in
-                    LabeledContent(name) {
-                        Button("Remove", role: .destructive) { model.editPackageAccess(.remove(name)) }
-                            .accessibilityLabel("Remove \(name)")
-                    }
-                }
-                Button("Add Repository…") {
-                    repositoryInput = ""
-                    isAdding = true
-                }
-                .alert("Add Private Package Repository", isPresented: $isAdding) {
-                    TextField("OWNER/REPO", text: $repositoryInput)
-                    Button("Cancel", role: .cancel) {}
-                    Button("Add") { model.editPackageAccess(.add(repositoryName)) }
-                        .disabled(!PackageFetch.validRepository(repositoryName))
-                } message: {
-                    Text("Enter the owner and repository name as they appear in the dependency’s GitHub URL.")
-                }
-                if model.hasPackageAccessEdits && !model.isSavingPackageAccess {
-                    Text("Unsaved changes").foregroundStyle(.secondary)
-                }
-            } else if case .unreadable(let error) = github.packageAccess {
-                ErrorText("Could not read private package access: \(error)")
-                Button("Reload") { Task { await model.reloadPackageAccess() } }
-            } else {
-                Text("Update XcodeHomeRunner on the host to view and edit private package access.")
-                    .foregroundStyle(.secondary)
-            }
-            if let error = model.packageAccessSaveError { ErrorText(error) }
-            if let error = model.packageAccessDeliveryError { ErrorText(error) }
-        } header: {
-            Text("Private Package Access")
-        } footer: {
-            if github.managerName == nil {
-                Text("Jobs on this host and its runners can fetch packages from these repositories using the host’s GitHub sign-in. The GitHub App needs Contents: read on each repository.")
-            }
-        }
-        .disabled(model.isSavingPackageAccess || model.isWaitingForGitHub)
-    }
 }
 
 private struct JobOptionsSection: View {

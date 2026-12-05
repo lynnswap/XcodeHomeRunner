@@ -26,8 +26,6 @@ struct HostPairing: Codable, Equatable, Identifiable, Sendable {
 
 /// A request from a managing host or a dashboard to a Mac paired with it.
 enum HostLinkRequest: Codable, Sendable {
-    case packageAccess(PackageAccessChange)
-    case packageGrants([String])
     case fetchPackage(PackageFetch)
     case runnerAdmission(repositoryID: Int, access: GitHubRunnerAccess)
     case packageData(Data)
@@ -37,7 +35,6 @@ enum HostLinkRequest: Codable, Sendable {
     case activity(mac: HostPairing.ID?, after: RunnerMetricSample.SampleClock?)
     case settings(HostSettingsRequest)
     case syncJobOptions(HostJobOptions)
-    case syncPackageRepositories([String])
     case github(GitHubRequest)
     case macs(ManagedMacsRequest)
     case runners(RunnerRequest)
@@ -187,9 +184,6 @@ enum HostLinkReply: Codable, Sendable {
     case runnerGrant(GitHubRunnerScaleSet.Grant)
     case finishingGitHubJob
     case activity([RunnerMetricSample])
-    case packageRepositories([String])
-    case packageGrants([String: Bool])
-    case savedPackageAccess(PackageAccessSave)
     case packageResponse(PackageFetch.Response)
     case packageData(Data)
     case packageEnd
@@ -430,9 +424,9 @@ enum HostLink {
     ///   - timeout: How long the Mac has to reply.
     static func send(
         _ request: HostLinkRequest, to endpoint: NWEndpoint, key: SymmetricKey, identity: String,
-        version: Int = version, timeout: Duration = requestTimeout, onReady: @escaping @Sendable () -> Void = {}
+        version: Int = version, timeout: Duration = requestTimeout
     ) async throws -> HostLinkReply {
-        try await exchange(with: endpoint, key: key, identity: identity, version: version, onReady: onReady) { exchange in
+        try await exchange(with: endpoint, key: key, identity: identity, version: version) { exchange in
             try await within(timeout) {
                 try await exchange.send(request)
                 return try await exchange.receive()
@@ -454,11 +448,10 @@ enum HostLink {
     /// - Parameter version: The version of this Mac's messages.
     static func exchange<Result: Sendable>(
         with endpoint: NWEndpoint, key: SymmetricKey, identity: String, version: Int = version,
-        onReady: @escaping @Sendable () -> Void = {},
         _ body: @escaping @Sendable (Exchange) async throws -> Result
     ) async throws -> Result {
         let connection = NetworkConnection(to: endpoint, using: clientParameters(key: key, identity: identity))
-        return try await whileConnected(connection, onReady: onReady) { connection in
+        return try await whileConnected(connection) { connection in
             try await body(Exchange(
                 send: { request in
                     try Task.checkCancellation()
@@ -723,13 +716,11 @@ enum HostLink {
     /// Runs `body`, failing as soon as the connection fails or waits, as it does when the other Mac rejects the key.
     private static func whileConnected<ApplicationProtocol: SendableMetatype, Result: Sendable>(
         _ connection: NetworkConnection<ApplicationProtocol>,
-        onReady: @escaping @Sendable () -> Void = {},
         _ body: @escaping @Sendable (NetworkConnection<ApplicationProtocol>) async throws -> Result
     ) async throws -> Result {
         let failures = AsyncStream<NWError>.makeStream()
         connection.onStateUpdate { _, state in
             switch state {
-            case .ready: onReady()
             case .waiting(let error), .failed(let error): failures.continuation.yield(error)
             default: break
             }

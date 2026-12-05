@@ -51,11 +51,10 @@ final class OverviewModel: PaneSaving {
     /// be told. Removing one of the host's Macs returns to this pane, where its notice stays visible.
     var notices: [String] {
         if case .thisMac(let settings) = source {
-            return settings.managedMacs.settingsSyncErrors(includingPackageSyncErrors: false)
+            return settings.managedMacs.settingsSyncErrors()
         }
         guard case .host(let hosts, let host) = source else { return [] }
-        return [hosts.message, hosts.answer(of: host.id)?.settings.githubError].compactMap { $0 }
-            + hosts.macsManaged(by: host.id).generalNotices
+        return [hosts.message, hosts.answer(of: host.id)?.settings.githubError, hosts.macsManaged(by: host.id).message].compactMap { $0 }
     }
 
     // MARK: GitHub
@@ -143,42 +142,6 @@ final class OverviewModel: PaneSaving {
         }
     }
 
-    var packageRepositories: [String]? {
-        guard case .available(let names) = github?.packageAccess else { return nil }
-        var displayed = names
-        for edit in draft?.packageAccessEdits ?? [] { edit.applying(to: &displayed) }
-        return Set(displayed).sorted()
-    }
-
-    var packageAccessSaveError: String? { draft?.packageAccessError }
-    var packageAccessDeliveryError: String? {
-        guard let github, let errors = github.packageDeliveryErrors, !errors.isEmpty else { return nil }
-        let deliveryError = "Could not update package routes. \(errors.joined(separator: " "))"
-        if case .available = github.packageAccess { return "Package access is saved on \(mac.object). " + deliveryError }
-        return deliveryError
-    }
-    var hasPackageAccessEdits: Bool { draft?.packageAccessEdits.isEmpty == false }
-    var isSavingPackageAccess: Bool { draft?.save.pending.contains(.packageAccess) == true }
-
-    func editPackageAccess(_ edit: PackageAccessEdit) {
-        guard !isSavingPackageAccess, let draft, case .available(let saved) = github?.packageAccess else { return }
-        let name = edit.repository
-        draft.packageAccessEdits.removeAll { $0.repository.caseInsensitiveCompare(name) == .orderedSame }
-        switch edit {
-        case .add where !saved.contains(name), .remove where saved.contains(where: { $0.caseInsensitiveCompare(name) == .orderedSame }):
-            draft.packageAccessEdits.append(edit)
-        default: break
-        }
-        draft.packageAccessError = nil
-    }
-
-    func reloadPackageAccess() async {
-        switch source {
-        case .thisMac(let settings): settings.github.reloadPackageAccess()
-        case .host(let hosts, let host): await hosts.refresh(host.id)
-        }
-    }
-
     subscript(jobOptions kind: HostJobOptions.Kind) -> [HostJobOptions.Entry] {
         get { draft?.jobOptions[kind] ?? jobOptions?[kind] ?? [] }
         set {
@@ -201,17 +164,14 @@ final class OverviewModel: PaneSaving {
     }
 
     private var canSaveOptions: Bool { jobOptions != nil && draft?.jobOptions.isEmpty == false }
-    private var canSavePackageAccess: Bool {
-        hasPackageAccessEdits && packageRepositories != nil && !isWaitingForGitHub
-    }
-    var canSave: Bool { !isSaving && (canSaveOptions || canSaveSelection || canSavePackageAccess) }
+    var canSave: Bool { !isSaving && (canSaveOptions || canSaveSelection) }
 
     var isSavingJobOptions: Bool { draft?.save.pending.contains(.jobOptions) == true }
     var isSavingRepositories: Bool { draft?.save.pending.contains(.repositories) == true }
     var saveProgress: (completed: Int, total: Int)? { draft?.save.progress }
 
     var hasEdits: Bool {
-        if canSaveOptions || hasPackageAccessEdits { return true }
+        if canSaveOptions { return true }
         guard let github, github.accountLogin != nil, github.managerName == nil else { return false }
         return selection != github.savedRepositoryIDs
     }
@@ -220,15 +180,11 @@ final class OverviewModel: PaneSaving {
         if let github { selection = github.savedRepositoryIDs }
         draft?.jobOptions = [:]
         draft?.jobOptionsError = nil
-        draft?.packageAccessEdits = []
-        draft?.packageAccessError = nil
     }
 
     func save() {
         guard canSave, let draft else { return }
         var fields: [HostSettingsDraft.Field] = []
-        // Apply revocations before a runner can delay delivery of the other settings.
-        if canSavePackageAccess { fields.append(.packageAccess) }
         if canSaveOptions { fields.append(.jobOptions) }
         if canSaveSelection { fields.append(.repositories) }
         let editedSelection = selection == github?.savedRepositoryIDs ? nil : selection
@@ -246,10 +202,6 @@ final class OverviewModel: PaneSaving {
                 settings.github.applyRepositorySelection(editedSelection)
             case (.host(let hosts, let host), .repositories):
                 await hosts.applyRepositorySelection(editedSelection, of: host.id)
-            case (.thisMac(let settings), .packageAccess):
-                await draft.savePackageAccess { _ = try await settings.github.savePackageAccess($0) }
-            case (.host(let hosts, let host), .packageAccess):
-                await draft.savePackageAccess { try await hosts.savePackageAccess($0, of: host.id) }
             }
         }
     }
@@ -330,11 +282,7 @@ final class OverviewModel: PaneSaving {
         if case .thisMac(let settings) = source { settings.managedMacs.message } else { nil }
     }
 
-    /// Reads the local grants on entry and watches a remote host until the task is cancelled.
     func watch() async {
-        switch source {
-        case .thisMac(let settings): settings.github.reloadPackageAccess()
-        case .host(let hosts, let host): await hosts.watchSettings(of: host.id)
-        }
+        if case .host(let hosts, let host) = source { await hosts.watchSettings(of: host.id) }
     }
 }

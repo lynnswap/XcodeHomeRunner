@@ -13,89 +13,60 @@ actor GitHubPackageAccess {
     var isRunning: Bool { process?.isRunning == true }
     private var activeManager: UUID?
     private var input: FileHandle?
-    private var acknowledgment: FileHandle?
 
     init(installation: HostInstallation, authentication: GitHubAuthentication) {
         self.authentication = authentication
         self.installation = installation
     }
 
-    static func repositories(in file: URL) throws -> [String] {
-        do { return try JSONDecoder().decode([String].self, from: Data(contentsOf: file)) }
-        catch CocoaError.fileReadNoSuchFile { return [] }
-    }
-
-    struct Relay: Sendable {
-        let process: Process
-        let repositories: [String]
-
-        var routing: PackageRouting {
-            process.isRunning ? .applied(repositories) : .failed("The private package relay stopped.")
+    func start(manager: UUID? = nil) throws {
+        if isRunning, manager == activeManager { return }
+        stop()
+        guard let relay = Bundle.module.url(forResource: "github-package-access", withExtension: "py") else {
+            throw CocoaError(.fileNoSuchFile)
         }
-    }
-
-    @discardableResult
-    func update(manager: UUID? = nil, repositories: [String]? = nil) throws -> Relay? {
-        // Installation access may include repositories that the owner never intended CI jobs to read.
-        let allowed = try repositories ?? Self.repositories(in: installation.packageRepositories)
-        // GitHub evaluates repository access on every fetch, independently of listing installations.
-        let names = Set(allowed)
-        guard !names.isEmpty else { stop(); return nil }
-        if !isRunning || manager != activeManager {
-            stop()
-            guard let relay = Bundle.module.url(forResource: "github-package-access", withExtension: "py") else {
-                throw CocoaError(.fileNoSuchFile)
-            }
-            let child = Process()
-            child.executableURL = URL(filePath: "/usr/bin/python3")
-            child.arguments = ["-I", relay.path, config.path]
-            if let manager {
-                guard let app = Bundle.main.executableURL else { throw CocoaError(.executableNotLoadable) }
-                child.arguments? += [manager.uuidString, app.path(percentEncoded: false)]
-            }
-            child.currentDirectoryURL = URL(filePath: "/")
-            child.environment = ["PATH": "/usr/bin:/bin"]
-            let commands = Pipe()
-            guard fcntl(commands.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) == 0 else {
-                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
-            }
-            let replies = Pipe()
-            child.standardInput = commands
-            child.standardOutput = replies
-            let events = Pipe()
-            child.standardError = events
-            try child.run()
-            commands.fileHandleForReading.closeFile()
-            replies.fileHandleForWriting.closeFile()
-            events.fileHandleForWriting.closeFile()
-            process = child
-            activeManager = manager
-            input = commands.fileHandleForWriting
-            acknowledgment = replies.fileHandleForReading
-            requests = Task {
-                let reader = events.fileHandleForReading
-                defer { reader.closeFile() }
-                do {
-                    for try await event in reader.bytes.lines where manager == nil && event == "credential" {
-                        let token = (try? await authentication.accessToken()) ?? ""
-                        guard process === child, !Task.isCancelled else { return }
-                        try commands.fileHandleForWriting.write(contentsOf: JSONEncoder().encode(["credential": token]) + Data([10]))
-                    }
-                } catch {
-                    if process === child { stop() }
+        try FileManager.default.createDirectory(at: installation.hostRoot, withIntermediateDirectories: true)
+        let child = Process()
+        child.executableURL = URL(filePath: "/usr/bin/python3")
+        child.arguments = ["-I", relay.path, config.path]
+        if let manager {
+            guard let app = Bundle.main.executableURL else { throw CocoaError(.executableNotLoadable) }
+            child.arguments? += [manager.uuidString, app.path(percentEncoded: false)]
+        }
+        child.currentDirectoryURL = URL(filePath: "/")
+        child.environment = ["PATH": "/usr/bin:/bin"]
+        let commands = Pipe()
+        guard fcntl(commands.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        let replies = Pipe()
+        child.standardInput = commands
+        child.standardOutput = replies
+        let events = Pipe()
+        child.standardError = events
+        try child.run()
+        commands.fileHandleForReading.closeFile()
+        replies.fileHandleForWriting.closeFile()
+        events.fileHandleForWriting.closeFile()
+        process = child
+        activeManager = manager
+        input = commands.fileHandleForWriting
+        requests = Task {
+            let reader = events.fileHandleForReading
+            defer { reader.closeFile() }
+            do {
+                for try await event in reader.bytes.lines where manager == nil && event == "credential" {
+                    let token = (try? await authentication.accessToken()) ?? ""
+                    guard process === child, !Task.isCancelled else { return }
+                    try commands.fileHandleForWriting.write(contentsOf: JSONEncoder().encode(["credential": token]) + Data([10]))
                 }
+            } catch {
+                if process === child { stop() }
             }
         }
-        let access = ["repositories": names]
-        do {
-            try input?.write(contentsOf: JSONEncoder().encode(access) + Data([10]))
-            guard acknowledgment?.readData(ofLength: 6) == Data("ready\n".utf8), let process else {
-                throw HostSettingsError("GitHub package access did not start.")
-            }
-            return Relay(process: process, repositories: allowed)
-        } catch {
+        guard replies.fileHandleForReading.readData(ofLength: 6) == Data("ready\n".utf8) else {
             stop()
-            throw error
+            throw HostSettingsError("GitHub package access did not start.")
         }
     }
 
@@ -104,54 +75,11 @@ actor GitHubPackageAccess {
         requests = nil
         input?.closeFile()
         if isRunning { process?.terminate() }
-        acknowledgment?.closeFile()
         process = nil
         input = nil
-        acknowledgment = nil
         // An include for a missing file is ignored by Git.
         try? FileManager.default.removeItem(at: config)
         try? FileManager.default.removeItem(at: config.deletingPathExtension().appendingPathExtension("json"))
-    }
-}
-
-enum PackageRouting: Codable, Equatable, Sendable {
-    case applied([String])
-    case failed(String)
-}
-
-enum PackageAccessChange: Codable, Sendable {
-    case list
-    case add(String)
-    case remove(String)
-    case edit([PackageAccessEdit])
-}
-
-enum PackageAccessEdit: Codable, Equatable, Sendable {
-    case add(String)
-    case remove(String)
-
-    var repository: String {
-        switch self {
-        case .add(let name), .remove(let name): name
-        }
-    }
-
-    func applying(to names: inout [String]) {
-        names.removeAll { $0.caseInsensitiveCompare(repository) == .orderedSame }
-        if case .add(let name) = self { names.append(name) }
-    }
-}
-
-struct PackageAccessSave: Codable, Sendable {
-    let access: GitHubReport.PackageAccess
-    let deliveryErrors: [String]
-}
-
-struct UnconfirmedPackageAccessSave: LocalizedError {
-    let reason: String
-
-    var errorDescription: String? {
-        "Could not confirm the package access save. \(reason) Check the host’s saved grants before trying again."
     }
 }
 
