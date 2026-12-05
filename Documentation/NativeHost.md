@@ -240,7 +240,9 @@ keep the request in the queue while the next attempt is being prepared. GitHub c
 runner picks up within a scale set and can requeue an expired assignment.
 
 For private repositories the GitHub App owner must request read access to
-Actions, and the installation owner must approve it. Until a queue can be read,
+Actions, and the installation owner must approve it. When half of the shared
+REST quota remains, discovery waits for the reset so the host can still authorize
+workers. Until a queue can be read,
 the host rotates free slots among listeners. Under local load one listener at a
 time gets a turn to discover work. An older managing host also uses this path
 with an updated runner. Update the managing host first, then each runner and the

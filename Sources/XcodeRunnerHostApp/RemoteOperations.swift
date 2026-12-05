@@ -106,6 +106,16 @@ final class RemoteOperations {
         }
     }
 
+    fileprivate func releaseSubmission(_ key: PendingID?, on mac: UUID) {
+        if let key { pending[key]?.peers.removeValue(forKey: mac)?.close() }
+    }
+
+    fileprivate func forgetRemovedPeers(_ key: PendingID?, keeping macs: [PairedMac]) {
+        guard let key, let request = pending[key] else { return }
+        let current = Set(macs.map(\.id))
+        for id in request.peers.keys where !current.contains(id) { releaseSubmission(key, on: id) }
+    }
+
     fileprivate func retainSubmission(_ key: PendingID?, on mac: PairedMac, at endpoint: NWEndpoint) async {
         guard let key, let request = pending[key] else { return }
         let hold = request.peers[mac.id] ?? RemoteOperationClient.SubmissionHold()
@@ -954,8 +964,10 @@ extension HostSettingsModel {
                 repository: "\(dashboard.uuidString)/\(operation.repository)", name: operation.name,
                 directory: operation.directory, action: operation.action, arguments: operation.arguments, workflow: operation.workflow, submission: operation.submission
             )
+            operations.forgetRemovedPeers(key, keeping: managedMacs.macs)
             for mac in managedMacs.macs {
                 guard let endpoint = managedMacs.endpoint(for: mac) else {
+                    operations.releaseSubmission(key, on: mac.id)
                     reasons.append("\(mac.name) is offline.")
                     continue
                 }
@@ -969,10 +981,12 @@ extension HostSettingsModel {
                     )
                     return
                 } catch HostAvailability.needsRuntimeDownload {
+                    operations.releaseSubmission(key, on: mac.id)
                     needsDownload = true
                 } catch HostAvailability.busy {
                     busy = true
                 } catch HostAvailability.unavailable(let reason) {
+                    operations.releaseSubmission(key, on: mac.id)
                     reasons.append("\(mac.name): \(reason)")
                 }
             }

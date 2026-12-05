@@ -344,9 +344,9 @@ package struct GitHubRunnerScaleSet: Sendable {
                     try Task.checkCancellation()
                     do {
                         let capacity = { @MainActor @Sendable () -> GitHubJobTimeline.Capacity in
-                            if jobs.holdsSlot { return jobs.started ? .workerRunning : .holdingSlot }
+                            if jobs.started { return .workerRunning }
+                            if jobs.holdsSlot { return .holdingSlot }
                             if needsLabelRefresh { return .refreshingLabels }
-                            if jobs.current != nil { return .notSelected }
                             return hasCapacity() ? .selected : .notSelected
                         }
                         guard let result = try await next(after: last, capacity: capacity, trace: trace, ended: { jobs.ended }) else {
@@ -523,12 +523,12 @@ package struct GitHubRunnerScaleSet: Sendable {
         func receive(_ events: [Offer], statistics: Statistics?, pollID: UUID? = nil, recovering: Bool = false) async throws {
             let completed = Set(events.filter { $0.messageType == "JobCompleted" }.compactMap(\.runnerRequestId))
             let completedJobs = Set(events.filter { $0.messageType == "JobCompleted" }.compactMap { $0.details?.jobId })
-            func outstanding(_ offer: Offer) -> Bool {
-                guard let id = offer.runnerRequestId else { return false }
-                if id == 0, let job = offer.details?.jobId { return !completedJobs.contains(job) }
+            func outstanding(_ id: Int64?, job: UUID?) -> Bool {
+                guard let id else { return false }
+                if id == 0, let job { return !completedJobs.contains(job) }
                 return !completed.contains(id)
             }
-            let assigned = events.filter { $0.messageType == "JobAssigned" && outstanding($0) }
+            let assigned = events.filter { $0.messageType == "JobAssigned" && outstanding($0.runnerRequestId, job: $0.details?.jobId) }
                 .min { age($0.details) < age($1.details) }
             if current != nil {
                 if request == nil { request = assigned?.runnerRequestId }
@@ -554,12 +554,12 @@ package struct GitHubRunnerScaleSet: Sendable {
                 return
             }
 
-            let offers = events.filter { $0.messageType == "JobAvailable" && outstanding($0) }
+            let offers = events.filter { $0.messageType == "JobAvailable" && outstanding($0.runnerRequestId, job: $0.details?.jobId) }
             let oldest = offers.min { age($0.details) < age($1.details) }
             // Availability messages can be truncated or acknowledged by an earlier session.
             if (statistics?.totalAvailableJobs ?? 0) > offers.count || (recovering && statistics == nil) {
                 do {
-                    let available = try await set.availableJobs().filter { !completed.contains($0.runnerRequestId) }
+                    let available = try await set.availableJobs().filter { outstanding($0.runnerRequestId, job: $0.details?.jobId) }
                     if let first = available.min(by: { age($0.details) < age($1.details) }),
                        oldest == nil || age(first.details) < age(oldest?.details) {
                         start(first.runnerRequestId, details: first.details, source: .availableJobsLookup, pollID: pollID)

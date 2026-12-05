@@ -46,6 +46,21 @@ struct HostSettingsTests {
         #expect(try await settings.pool.status()?.configuration.maximumConcurrentJobs == 6)
     }
 
+    @Test func reportedSpareSlotsCanBeReservedAlongsideAnOlderWaiter() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let pool = model(at: root).pool
+        try await pool.configure(maximumConcurrentJobs: 2)
+        let older = try await pool.enqueue(requestedAt: Date())
+        let slots = RunnerSlots(pool: try await pool.status(), poolError: nil, storageError: nil)
+        #expect(slots == RunnerSlots(state: "available", available: 1, limit: 2))
+        let spare = try #require(try await pool.reserveAvailableSlot())
+        try await spare.withDescriptor { _ in
+            let next = try #require(try await pool.reserve(older))
+            try await next.withDescriptor { _ in () }
+        }
+    }
+
     @Test func occupiedSimulatorSlotsLeaveMacOSAndShortCheckSlotsAvailable() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

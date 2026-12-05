@@ -66,6 +66,7 @@ final class GitHubJobTimeline: Sendable {
         var capacity: Int?
         var capacityReason: Capacity?
         var httpStatus: Int?
+        var retryAt: Date?
         var messageID: Int?
         var availableJobs: Int?
         var assignedJobs: Int?

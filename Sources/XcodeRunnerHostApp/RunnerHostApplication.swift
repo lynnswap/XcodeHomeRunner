@@ -377,15 +377,17 @@ private final class RunnerService {
         return selected
     }
 
+    func withdrawOffers() {
+        candidates.removeAll()
+        discoveryTurn = nil
+        discovery = []
+        eligibleSlots = 0
+        offered = []
+    }
+
     func schedule(listening: [Int: [String]], occupied: [Int: [String]] = [:], pool: HostExecutionPool, freeSlots: Int, waitingJobs: Int, enabled: Bool,
                   now: ContinuousClock.Instant = .now) async throws {
-        guard enabled else {
-            candidates.removeAll()
-            discoveryTurn = nil
-            eligibleSlots = 0
-            offered = []
-            return
-        }
+        guard enabled else { withdrawOffers(); return }
         for (name, candidate) in candidates {
             if let start = candidate.advertisedAt, now - start >= .seconds(10) {
                 retries[candidate.job.id] = (Date(), name)
@@ -664,11 +666,14 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
                         freeSlots = status.configuration.maximumConcurrentJobs - status.activeJobCount
                     } else { freeSlots = 0 }
                     for repo in Set(listening.keys).union(occupied.keys) { refreshQueue(repo) }
+                    var unreadable = settings.poolError != nil
                     do {
                         try await offers.schedule(listening: listening, occupied: occupied, pool: kind.pool(in: settings.pool), freeSlots: freeSlots,
                             waitingJobs: status?.waitingJobCount ?? 0, enabled: !settings.isPaused && (status?.configuration.maximumConcurrentJobs ?? 0) > 0)
                     } catch {
-                        offers.update(listening: listening, freeSlots: freeSlots)
+                        // A fresh pool inspection is required before advertising another slot.
+                        offers.withdrawOffers()
+                        unreadable = true
                         print("Could not read waiting jobs for \(kind.rawValue): \(error.localizedDescription)")
                     }
                     for (repo, names) in listening {
@@ -692,7 +697,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
                     }
                     let state: GitHubJobTimeline.PoolSample.State
                     if settings.isPaused { state = .paused }
-                    else if settings.poolError != nil { state = .unreadable }
+                    else if unreadable { state = .unreadable }
                     else if let status {
                         if status.configuration.maximumConcurrentJobs == 0 { state = .disabled }
                         else if status.waitingJobCount > 0 { state = .queuedWork }
@@ -722,8 +727,9 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
     private func refreshQueue(_ repository: Int) {
         guard queueReads[repository] == nil, nextQueueRead[repository].map({ $0 <= .now }) ?? true else { return }
         queueReads[repository] = Task {
+            var delay = Duration.seconds(90)
             defer {
-                nextQueueRead[repository] = .now.advanced(by: .seconds(90))
+                nextQueueRead[repository] = .now.advanced(by: delay)
                 queueReads[repository] = nil
             }
             do {
@@ -740,6 +746,11 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
                 for capacity in githubCapacity.values { capacity.queues[repository] = nil }
                 var entry = GitHubJobTimeline.Entry(event: .queueUnavailable, workload: "all", repositoryID: repository)
                 if case GitHubError.response(let status, _) = error { entry.httpStatus = status }
+                if case GitHubError.queueReadPaused(let until) = error {
+                    // The manager owns the quota. Check for an account switch at the normal cadence.
+                    delay = min(delay, .seconds(max(0, until.timeIntervalSinceNow)))
+                    entry.retryAt = until
+                }
                 githubTimeline.record(entry)
             }
         }

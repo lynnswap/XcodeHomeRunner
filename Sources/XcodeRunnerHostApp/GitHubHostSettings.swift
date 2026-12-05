@@ -40,10 +40,11 @@ final class GitHubHostSettings {
     @ObservationIgnored private var packageUpdate: Task<Void, Never>?
 
     private struct QueueRead {
-        let login: String
+        let accountID: Int
         var expires: ContinuousClock.Instant?
         let task: Task<[GitHubQueuedJob], any Error>
     }
+    @ObservationIgnored private var queueQuotas: [Int: GitHubClient.QueueQuota] = [:]
     @ObservationIgnored private var queueReads: [Int: QueueRead] = [:]
     private let client: GitHubClient
     private let provisioner: RunnerProvisioner
@@ -637,13 +638,17 @@ extension GitHubHostSettings {
                 to: endpoint, key: manager.symmetricKey, identity: manager.id.uuidString,
                 timeout: access == .connect || access == .queuedJobs ? PairedMacs.changeTimeout : HostLink.requestTimeout)
             if case .refused(let reason) = reply { throw HostSettingsError(reason) }
+            if case .queueReadPaused(let retryAfter) = reply {
+                // The manager and runner can have different wall clocks.
+                throw GitHubError.queueReadPaused(until: Date().addingTimeInterval(retryAfter))
+            }
             return reply
         }
         return try await authorizeRunner(repositoryID: repositoryID, access: access)
     }
 
     func authorizeRunner(repositoryID: Int, access: GitHubRunnerAccess) async throws -> HostLinkReply {
-        guard management?.manager == nil, !isShuttingDown, let login = account?.login else { throw GitHubError.notSignedIn }
+        guard management?.manager == nil, !isShuttingDown, let accountID = account?.id else { throw GitHubError.notSignedIn }
         guard configuration.repositories.contains(where: { $0.id == repositoryID }) else {
             throw HostSettingsError("The repository is no longer selected on the managing host.")
         }
@@ -651,23 +656,32 @@ extension GitHubHostSettings {
         if access == .queuedJobs {
             // Both Macs and all workload listeners share the manager's repository read, including failed reads.
             let read: QueueRead
-            if let cached = queueReads[repositoryID], cached.login == login, cached.expires.map({ $0 > .now }) ?? true {
+            if let cached = queueReads[repositoryID], cached.accountID == accountID, cached.expires.map({ $0 > .now }) ?? true {
                 read = cached
             } else {
+                let quota = queueQuotas[accountID] ?? GitHubClient.QueueQuota()
+                queueQuotas[accountID] = quota
                 let task = Task { try await self.authenticated { token in
-                    try await self.client.queuedJobs(repositoryID: repositoryID, accessToken: token)
+                    guard self.account?.id == accountID else { throw GitHubError.authenticationChanged }
+                    return try await self.client.queuedJobs(repositoryID: repositoryID, accessToken: token, quota: quota)
                 } }
-                read = QueueRead(login: login, expires: nil, task: task)
+                read = QueueRead(accountID: accountID, expires: nil, task: task)
                 queueReads[repositoryID] = read
             }
             defer {
-                if let current = queueReads[repositoryID], current.login == login, current.expires == nil {
+                if let current = queueReads[repositoryID], current.task == read.task, current.expires == nil {
                     let interval = max(90, configuration.repositories.count * 10)
                     queueReads[repositoryID]?.expires = .now.advanced(by: .seconds(interval))
                 }
             }
-            let jobs = try await read.task.value
-            guard account?.login == login, configuration.repositories.contains(where: { $0.id == repositoryID }) else {
+            let jobs: [GitHubQueuedJob]
+            do { jobs = try await read.task.value }
+            catch GitHubError.queueReadPaused(let until) {
+                // The account quota owns this deadline. A repository cache must not extend it.
+                if queueReads[repositoryID]?.task == read.task { queueReads[repositoryID] = nil }
+                throw GitHubError.queueReadPaused(until: until)
+            }
+            guard account?.id == accountID, configuration.repositories.contains(where: { $0.id == repositoryID }) else {
                 throw GitHubError.authenticationChanged
             }
             return .queuedJobs(jobs)
@@ -675,7 +689,7 @@ extension GitHubHostSettings {
         let grant = try await authenticated { token in
             try await client.authorizeJob(in: repositoryID, issueToken: access == .connect, accessToken: token)
         }
-        guard account?.login == login, configuration.repositories.contains(where: { $0.id == repositoryID }) else {
+        guard account?.id == accountID, configuration.repositories.contains(where: { $0.id == repositoryID }) else {
             throw GitHubError.authenticationChanged
         }
         return grant.map(HostLinkReply.runnerGrant) ?? .completed
