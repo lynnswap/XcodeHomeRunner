@@ -21,19 +21,25 @@ struct Checkout: Equatable, Sendable {
     let githubRepository: String?
 
     private static func githubRepository(at root: URL) async throws -> String? {
-        let origin = try? await Self.git(["remote", "get-url", "origin"], in: root)
-        try Task.checkCancellation()
-        if let name = origin.flatMap(Self.githubRepository(from:)) { return name }
+        if let origin = try await githubRepository(forRemote: "origin", at: root) { return origin }
         let remotes = try? await Self.git(["remote"], in: root)
         try Task.checkCancellation()
         var repositories: [String: String] = [:]
         for remote in (remotes ?? "").split(separator: "\n") where remote != "origin" {
-            let url = try? await Self.git(["remote", "get-url", "--", String(remote)], in: root)
-            try Task.checkCancellation()
-            guard let name = url.flatMap(Self.githubRepository(from:)) else { continue }
+            guard let name = try await githubRepository(forRemote: String(remote), at: root) else { continue }
             repositories[name.lowercased()] = name
         }
         return repositories.count == 1 ? repositories.values.first : nil
+    }
+
+    private static func githubRepository(forRemote remote: String, at root: URL) async throws -> String? {
+        let expanded = try? await git(["remote", "get-url", "--", remote], in: root)
+        try Task.checkCancellation()
+        if let name = expanded.flatMap(Self.githubRepository(from:)) { return name }
+        // Git may rewrite a GitHub URL into an SSH alias for the account on this Mac.
+        let configured = try? await git(["config", "--get-all", "remote.\(remote).url"], in: root)
+        try Task.checkCancellation()
+        return configured?.split(separator: "\n").first.flatMap { githubRepository(from: String($0)) }
     }
 
     static func githubRepository(from remote: String) -> String? {

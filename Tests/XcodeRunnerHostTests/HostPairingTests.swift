@@ -1287,6 +1287,7 @@ struct HostPairingTests {
         try git("init", "--quiet", in: checkout)
         if let githubRepository {
             try git("remote", "add", "origin", "git@github.com:\(githubRepository.fullName.lowercased()).git", in: checkout)
+            try git("config", "--local", "url.git@fixture-alias:.insteadOf", "git@github.com:", in: checkout)
         }
         for name in ["App/committed", "App/changed", "App/deleted", ".gitignore"] {
             try Data((name == ".gitignore" ? "ignored\n" : "committed\n").utf8).write(to: checkout.appending(path: name))
