@@ -66,9 +66,12 @@ struct GitHubClientTests {
             .init(path: path, body: empty, headers: ["ETag": "\"second\""])
         ] + Array(repeating: .init(path: path, body: empty, headers: ["ETag": "\"empty\""]), count: 4)
         let unchangedRuns = listings.map { GitHubTestTransport.Reply(path: $0.path, body: "", status: 304) }
+        var expandedRuns = unchangedRuns
+        expandedRuns[1].headers["Link"] = "<https://api.github.com/repositories/7/actions/runs?page=3>; rel=\"next\""
+        expandedRuns.insert(.init(path: path, body: empty), at: 2)
         let transport = GitHubTestTransport(listings + [
             .init(path: jobsPath, body: #"{"jobs":[\#(older),\#(newer)]}"#, headers: ["ETag": "\"jobs-1\""])
-        ] + unchangedRuns + [.init(path: jobsPath, body: "", status: 304)] + unchangedRuns + [
+        ] + unchangedRuns + [.init(path: jobsPath, body: "", status: 304)] + expandedRuns + [
             .init(path: jobsPath, body: #"{"jobs":[\#(newer)]}"#, headers: ["ETag": "\"jobs-2\""])
         ])
         let directory = URL.temporaryDirectory.appending(path: UUID().uuidString)
@@ -90,13 +93,16 @@ struct GitHubClientTests {
         }
         let requests = await transport.requests
         let validators = requests.map { $0.value(forHTTPHeaderField: "If-None-Match") }
-        #expect(validators == Array(repeating: nil, count: 7) +
-                Array(repeating: ["\"active\"", "\"second\"", "\"empty\"", "\"empty\"", "\"empty\"", "\"empty\"", "\"jobs-1\""], count: 2).flatMap { $0 })
+        let expected: [String?] = ["\"active\"", "\"second\"", "\"empty\"", "\"empty\"", "\"empty\"", "\"empty\"", "\"jobs-1\""]
+        var expanded = expected
+        expanded.insert(nil, at: 2)
+        #expect(validators == Array(repeating: nil, count: 7) + expected + expanded)
         #expect(requests[8].url?.query()?.contains("page=2") == true)
+        #expect(requests[16].url?.query()?.contains("page=3") == true)
         await timeline.flush()
         let entries = try timelineEntries(at: directory.appending(path: "github-job-timeline.jsonl"))
         #expect(entries.compactMap { $0["queueReadResult"] as? String }.filter { $0 == "unchanged" }.count == 13)
-        #expect(entries.compactMap { $0["queueReadResult"] as? String }.filter { $0 == "fetched" }.count == 8)
+        #expect(entries.compactMap { $0["queueReadResult"] as? String }.filter { $0 == "fetched" }.count == 9)
     }
 
     @Test func queuedJobsRepliesRemainCompatibleWithPeersWithoutRefreshTiming() throws {
