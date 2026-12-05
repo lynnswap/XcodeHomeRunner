@@ -1,3 +1,4 @@
+import CoreServices
 import Darwin
 import Dispatch
 import Foundation
@@ -8,9 +9,6 @@ import Synchronization
 package struct CompilationCacheMaintenance: Sendable {
     private static let queueName = ".obsolete-generations"
     private static let deleteLock = ".maintenance-delete.lock"
-    // Each watched namespace uses up to two descriptors. Keep the rest of the
-    // host's descriptor budget available even when many inactive caches remain.
-    private static let watchedNamespaceLimit = 32
     private static let logger = Logger(subsystem: "lynnpd.xcodehomerunner", category: "Compilation cache")
 
     let directory: URL
@@ -75,10 +73,11 @@ package struct CompilationCacheMaintenance: Sendable {
         return try root.directories().filter(Self.isManagedNamespace)
     }
 
-    /// Watch existing caches and their parents so caches created after launch are picked up.
+    /// Watch the cache tree with one stream regardless of how many repositories the host serves.
     @concurrent package func watchForObsoleteGenerations() async {
         enum Event: Hashable, Sendable {
             case rescan
+            case rootChanged
             case changed(String)
             case retry(String, Int)
         }
@@ -93,37 +92,24 @@ package struct CompilationCacheMaintenance: Sendable {
         timer.schedule(deadline: .now(), repeating: .seconds(30), leeway: .seconds(1))
         timer.setEventHandler { enqueue(.rescan) }
         timer.resume()
-        var watchers: [URL: any DispatchSourceFileSystemObject] = [:]
+        var stream: FSEventStreamRef?
+        var watchedDirectory: URL?
         var retrying: Set<String> = []
         let retryDelays = [10, 50, 250]
-        defer {
-            timer.cancel()
-            for source in watchers.values { source.cancel() }
-            continuation.finish()
+
+        func stopWatching() {
+            if let stream {
+                FSEventStreamStop(stream)
+                FSEventStreamInvalidate(stream)
+                FSEventStreamRelease(stream)
+            }
+            stream = nil
         }
 
-        func watch(_ url: URL, event: Event) {
-            if let source = watchers[url] {
-                var current = stat()
-                var watched = stat()
-                if lstat(url.path, &current) == 0, fstat(source.handle, &watched) == 0,
-                   current.st_dev == watched.st_dev, current.st_ino == watched.st_ino { return }
-                watchers.removeValue(forKey: url)?.cancel()
-            }
-            let descriptor = open(url.path, O_EVTONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-            guard descriptor >= 0 else {
-                if errno != ENOENT && errno != ENOTDIR && errno != ELOOP {
-                    report("Could not watch the compilation cache (1 error): \(fileError("directory").localizedDescription).")
-                }
-                return
-            }
-            let source = DispatchSource.makeFileSystemObjectSource(
-                fileDescriptor: descriptor, eventMask: [.write, .rename, .delete, .revoke], queue: notifications
-            )
-            source.setEventHandler { enqueue(event) }
-            source.setCancelHandler { close(descriptor) }
-            watchers[url] = source
-            source.resume()
+        defer {
+            timer.cancel()
+            stopWatching()
+            continuation.finish()
         }
 
         func stageAfterChange(_ name: String, attempt: Int = 0) {
@@ -141,22 +127,28 @@ package struct CompilationCacheMaintenance: Sendable {
 
         func rescan() throws {
             let directory = resolvedDirectory
-            watch(directory, event: .rescan)
-            let names = try namespaces(in: directory).sorted()
-            let watched = names.prefix(Self.watchedNamespaceLimit)
-            let locations = Set([directory] + watched.flatMap { name in
-                let location = directory.appending(path: name)
-                return [location, location.appending(path: "builtin")]
-            })
-            for url in Set(watchers.keys).subtracting(locations) {
-                watchers.removeValue(forKey: url)?.cancel()
+            if stream == nil || watchedDirectory != directory {
+                stopWatching()
+                watchedDirectory = directory
+                if try Directory.open(directory.path) != nil {
+                    let prefix = directory.path + "/"
+                    stream = CacheDirectoryEvents.observe(directory, queue: notifications) { path, flags in
+                        if flags & UInt32(kFSEventStreamEventFlagRootChanged) != 0 {
+                            enqueue(.rootChanged)
+                        } else if flags & UInt32(kFSEventStreamEventFlagMustScanSubDirs) != 0 || path == directory.path {
+                            enqueue(.rescan)
+                        } else if path.hasPrefix(prefix) {
+                            let parts = path.dropFirst(prefix.count).split(separator: "/", maxSplits: 3)
+                            guard let name = parts.first else { return }
+                            if parts.count == 1 || (parts.count == 2 && parts[1] == "builtin") {
+                                enqueue(.changed(String(name)))
+                            }
+                        }
+                    }
+                    if stream == nil { report("Could not watch the compilation cache tree (1 error).") }
+                }
             }
-            for name in watched {
-                let location = directory.appending(path: name)
-                watch(location, event: .rescan)
-                watch(location.appending(path: "builtin"), event: .changed(name))
-            }
-            for name in names { stageAfterChange(name) }
+            for name in try namespaces(in: directory) { stageAfterChange(name) }
         }
 
         for await _ in events {
@@ -168,7 +160,7 @@ package struct CompilationCacheMaintenance: Sendable {
             }
             for event in batch {
                 switch event {
-                case .rescan: break
+                case .rescan, .rootChanged: break
                 case .changed(let name):
                     stageAfterChange(name)
                 case .retry(let name, let attempt):
@@ -176,7 +168,8 @@ package struct CompilationCacheMaintenance: Sendable {
                     stageAfterChange(name, attempt: attempt)
                 }
             }
-            if batch.contains(.rescan) {
+            if batch.contains(.rootChanged) { stopWatching() }
+            if batch.contains(.rescan) || batch.contains(.rootChanged) {
                 do { try rescan() }
                 catch { report("Could not scan the compilation cache (1 error): \(error.localizedDescription).") }
             }
@@ -260,15 +253,19 @@ package struct CompilationCacheMaintenance: Sendable {
         var deleted = 0
         var failures: [String] = []
         for name in names where UUID(uuidString: name)?.uuidString == name {
-            let result = withWatchdog("Deletion in \(namespace) has taken over five minutes (1 generation, \(name)).") {
+            let code = withWatchdog("Deletion in \(namespace) has taken over five minutes (1 generation, \(name)).") {
                 // A single CAS generation can contain millions of files in a flat directory.
-                let result = removefileat(queue.fd, name, nil, UInt32(REMOVEFILE_RECURSIVE_SLIM))
-                return (result, errno)
+                if removefileat(queue.fd, name, nil, UInt32(REMOVEFILE_RECURSIVE_SLIM)) != 0, errno != ENOENT {
+                    return errno
+                }
+                // The slim walker can leave an empty directory that it never had to enter.
+                if unlinkat(queue.fd, name, AT_REMOVEDIR) != 0, errno != ENOENT { return errno }
+                return 0
             }
-            if result.0 == 0 {
+            if code == 0 {
                 deleted += 1
-            } else if result.1 != ENOENT {
-                failures.append(fileError(name, code: result.1).localizedDescription)
+            } else {
+                failures.append(fileError(name, code: code).localizedDescription)
             }
         }
         if deleted > 0 { report("Deleted \(deleted) obsolete generation(s) in \(namespace).") }
@@ -385,6 +382,50 @@ package struct CompilationCacheMaintenance: Sendable {
             guard info.st_mode & S_IFMT == S_IFREG else { throw fileError(name, code: EINVAL) }
             return try body()
         }
+    }
+}
+
+private final class CacheDirectoryEvents {
+    let receive: @Sendable (String, FSEventStreamEventFlags) -> Void
+
+    init(receive: @escaping @Sendable (String, FSEventStreamEventFlags) -> Void) {
+        self.receive = receive
+    }
+
+    static func observe(_ directory: URL, queue: DispatchQueue,
+                        receive: @escaping @Sendable (String, FSEventStreamEventFlags) -> Void) -> FSEventStreamRef? {
+        let events = CacheDirectoryEvents(receive: receive)
+        var context = FSEventStreamContext(
+            version: 0, info: Unmanaged.passUnretained(events).toOpaque(),
+            retain: { pointer in
+                guard let pointer else { return nil }
+                return UnsafeRawPointer(Unmanaged<CacheDirectoryEvents>.fromOpaque(pointer).retain().toOpaque())
+            },
+            release: { pointer in
+                if let pointer { Unmanaged<CacheDirectoryEvents>.fromOpaque(pointer).release() }
+            },
+            copyDescription: nil
+        )
+        let flags = UInt32(kFSEventStreamCreateFlagUseCFTypes | kFSEventStreamCreateFlagNoDefer | kFSEventStreamCreateFlagWatchRoot)
+        let callback: FSEventStreamCallback = { _, info, count, paths, flags, _ in
+            guard let info else { return }
+            let events = Unmanaged<CacheDirectoryEvents>.fromOpaque(info).takeUnretainedValue()
+            let paths = Unmanaged<NSArray>.fromOpaque(paths).takeUnretainedValue()
+            for index in 0..<count {
+                if let path = paths[index] as? String { events.receive(path, flags[index]) }
+            }
+        }
+        let stream = withExtendedLifetime(events) {
+            FSEventStreamCreate(nil, callback, &context, [directory.path] as CFArray, UInt64(kFSEventStreamEventIdSinceNow), 0.02, flags)
+        }
+        guard let stream else { return nil }
+        FSEventStreamSetDispatchQueue(stream, queue)
+        guard FSEventStreamStart(stream) else {
+            FSEventStreamInvalidate(stream)
+            FSEventStreamRelease(stream)
+            return nil
+        }
+        return stream
     }
 }
 

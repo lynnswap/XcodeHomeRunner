@@ -194,7 +194,7 @@ struct BuildOptions: ParsableArguments {
         var runner = XcodeRunner(
             developerDirectory: developerDirectory.map(Self.url) ?? (inheritsXcode ? nil : host?.developerDirectory)
         )
-        if compilationCache == nil, let host, let cache {
+        if let host, let cache {
             let root = host.storage.compilationCacheDirectory
             if cache.directory.deletingLastPathComponent().standardizedFileURL.pathComponents == root.standardizedFileURL.pathComponents {
                 let maintenance = CompilationCacheMaintenance(directory: root)

@@ -587,6 +587,15 @@ int main(int argc, char **argv) {
     assert len(set(derived_data_directories)) == 3, "Separate CLI jobs shared DerivedData"
     assert (cache / "retained").read_text() == "cache data"
     assert not any((cache / repository_id / "retained").exists() for repository_id in ("101", "202"))
+    managed_cache = cache / "101"
+    obsolete = managed_cache / "builtin" / "corrupt.0.v1.7"
+    obsolete.mkdir()
+    (obsolete / "cleanup-probe").write_text("obsolete")
+    subprocess.run(build[:-3] + ["--compilation-cache", str(managed_cache), *build[-3:]],
+                   env=hosted_environment, check=True, capture_output=True, text=True, timeout=300)
+    assert not obsolete.exists()
+    queue = managed_cache / ".obsolete-generations"
+    assert [marker.read_text() for marker in queue.glob("*/cleanup-probe")] == ["obsolete"]
     cleared_cache = root / "Cleared CompilationCache"
     cache.rename(cleared_cache)
     result = subprocess.run(build, env=hosted_environment, capture_output=True, text=True, timeout=300)
