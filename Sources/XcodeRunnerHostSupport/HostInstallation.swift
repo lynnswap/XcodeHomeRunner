@@ -362,8 +362,18 @@ package struct HostInstallation: Sendable {
         }
     }
 
-    package var packageRepositories: URL { hostRoot.appending(path: "github-package-repositories.json") }
     package var packageGitConfiguration: URL { hostRoot.appending(path: "github-packages.gitconfig") }
+
+    package func configureGitTransport(in environment: inout [String: String]) {
+        let helpers = hostRoot.appending(path: "package-git-core")
+        let active = FileManager.default.fileExists(atPath: packageGitConfiguration.path)
+        let front = hostRoot.appending(path: "package-git-bin").path(percentEncoded: false)
+        for prefix in ["", "TEST_RUNNER_"] where ProcessInfo.processInfo.environment[prefix + "GIT_EXEC_PATH"] == nil {
+            environment[prefix + "GIT_EXEC_PATH"] = active ? helpers.path(percentEncoded: false) : nil
+            let path = ProcessInfo.processInfo.environment[prefix + "PATH"] ?? ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin"
+            environment[prefix + "PATH"] = active ? front + ":" + path : nil
+        }
+    }
 
     package func environment(for storage: Storage, hostExecutable: URL? = nil) -> [String: String] {
         var values = [
@@ -371,13 +381,7 @@ package struct HostInstallation: Sendable {
             "XCODE_RUNNER_HOST_ROOT": hostRoot.path(percentEncoded: false),
         ]
         values["XCODE_RUNNER_HOST_EXECUTABLE"] = hostExecutable?.path(percentEncoded: false)
-        for prefix in ["", "TEST_RUNNER_"] {
-            let countKey = prefix + "GIT_CONFIG_COUNT"
-            let count = Int(ProcessInfo.processInfo.environment[countKey] ?? "0") ?? 0
-            values[countKey] = String(count + 1)
-            values[prefix + "GIT_CONFIG_KEY_\(count)"] = "include.path"
-            values[prefix + "GIT_CONFIG_VALUE_\(count)"] = packageGitConfiguration.path
-        }
+        configureGitTransport(in: &values)
         return values
     }
 

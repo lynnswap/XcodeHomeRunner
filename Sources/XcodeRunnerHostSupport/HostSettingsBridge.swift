@@ -82,8 +82,6 @@ package enum HostSettingsBridgeRequest: Codable, Sendable {
     case updateRunnerLabels([String])
     /// Pauses or resumes this Mac, as the host's window does. A refusal is in `error`.
     case setPaused(Bool)
-    /// Checks only the named repositories on the Mac that manages this installation's package access.
-    case packageGrants(hostRoot: String, repositories: [String])
     /// A request that a dashboard sends a host, encoded as the app encodes it for a paired Mac. The host answers it
     /// as it answers a dashboard, and the answer is in `reply`.
     case link(Data)
@@ -95,15 +93,13 @@ package struct HostSettingsBridgeResponse: Codable, Sendable {
     package let settings: HostGitHubRepositorySettings?
     package let error: String?
     package let synchronizationError: String?
-    package let packageGrants: [String: Bool]?
     /// The host's answer to a `link` or `pairing` request, encoded as the app encodes it.
     package let reply: Data?
     package init(
         settings: HostGitHubRepositorySettings? = nil, error: String? = nil, synchronizationError: String? = nil,
-        reply: Data? = nil, packageGrants: [String: Bool]? = nil
+        reply: Data? = nil
     ) {
         self.settings = settings; self.error = error; self.synchronizationError = synchronizationError
         self.reply = reply
-        self.packageGrants = packageGrants
     }
 }

@@ -895,7 +895,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
                         let configuration = try await set.configuration(name: name, workFolder: workFolder)
                         registered(configuration.runner.id)
                         do {
-                            let runtime = try await Self.jobRuntime(in: directory.url, pinsXcode: pinnedDeveloperDirectory != nil)
+                            let runtime = try await Self.jobRuntime(in: directory.url, pinsXcode: pinnedDeveloperDirectory != nil, installation: self.installation)
                             if pinnedDeveloperDirectory != nil { try await validateXcode() }
                             try await self.launchJob(runtime, name: directory.name, configuration: configuration.encodedJITConfig,
                                                      slot: slot, pinnedDeveloperDirectory: pinnedDeveloperDirectory, launched: launched)
@@ -935,7 +935,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
 
     /// The official run script keeps its self-updates here. JIT credentials must never replace the registration
     /// that the managing host uses to identify this work directory.
-    @concurrent private static func jobRuntime(in directory: URL, pinsXcode: Bool) async throws -> URL {
+    @concurrent private static func jobRuntime(in directory: URL, pinsXcode: Bool, installation: HostInstallation) async throws -> URL {
         let files = FileManager.default
         let runtime = directory.appending(path: ".xcode-home-runner-job")
         if !files.fileExists(atPath: runtime.path) {
@@ -961,6 +961,10 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
             let target = runtime.appending(path: name)
             do {
                 var data = try Data(contentsOf: directory.appending(path: name))
+                if name == ".path", FileManager.default.fileExists(atPath: installation.packageGitConfiguration.path) {
+                    let front = installation.hostRoot.appending(path: "package-git-bin").path(percentEncoded: false)
+                    data.insert(contentsOf: (front + ":").utf8, at: data.startIndex)
+                }
                 if pinsXcode, name == ".env" {
                     // Runner.Listener loads .env after inheriting the service's environment.
                     data = removingDeveloperDirectory(from: data)
@@ -1027,6 +1031,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
         options.inheritOwnership(lockDescriptor, slot)
         options.teardownSequence = [.gracefulShutDown(allowedDurationToNextStep: .seconds(50))]
         var jobEnvironment = environment
+        installation.configureGitTransport(in: &jobEnvironment)
         if let pinnedDeveloperDirectory {
             jobEnvironment["DEVELOPER_DIR"] = pinnedDeveloperDirectory
             jobEnvironment["XCODE_RUNNER_GITHUB_XCODE_PINNED"] = "1"

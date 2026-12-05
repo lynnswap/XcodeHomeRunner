@@ -2,15 +2,19 @@
 """Check unified job storage and installers without starting a GUI service."""
 import json
 import fcntl
+import functools
+import http.server
 import os
 from pathlib import Path
 import plistlib
+import runpy
 import shutil
 import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from execution_pool_probe import build_execution_pool_probe
@@ -202,10 +206,10 @@ let package = Package(name: "Probe", products: [.library(name: "Probe", targets:
                    "XCODE_RUNNER_HOST_ROOT": layout["hostRoot"], "GITHUB_REPOSITORY_ID": "101",
                    "GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": f"url.ext::{ext_command}.insteadOf",
                    "GIT_CONFIG_VALUE_0": url, "GIT_CONFIG_KEY_1": "protocol.ext.allow", "GIT_CONFIG_VALUE_1": "always"}
-    guide = f"Could not verify the private package grant for {repository}."
+    guide = f"the GitHub App is installed on {repository} with Contents: read permission."
     forbidden = f"fatal: unable to access '{url}/': The requested URL returned error: 403"
     rpc_forbidden = "error: RPC failed; HTTP 403 curl 22 The requested URL returned error: 403"
-    relay_reason = "The host has not allowed this package repository."
+    relay_reason = "Sign in to GitHub on the managing host to fetch private packages."
 
     def build_with_dependency(environment, *arguments, quiet=False):
         return subprocess.run(
@@ -218,7 +222,6 @@ let package = Package(name: "Probe", products: [.library(name: "Probe", targets:
         log = Path(next(line[5:] for line in result.stderr.splitlines() if line.startswith("Log: "))).read_text()
         for output in (result.stdout, log):
             assert error in output and output.count(guide) == expected, output
-            assert "has no private package grant" not in output, output
             assert output.count("without identifying the repository") == unidentified, output
             assert output.count("Rerun without -quiet") == quiet_hint, output
             assert output.count("without identifying the server") == unknown_server, output
@@ -230,9 +233,9 @@ let package = Package(name: "Probe", products: [.library(name: "Probe", targets:
         check_failure(build_with_dependency({**environment, "FIXTURE_GIT_FAILURE": error}), error, 1, host_only=1)
     for error, expected in [(forbidden, 1),
                             ("fatal: unable to access 'https://github.com/': Could not resolve host: github.com", 0),
-                            (f"fatal: repository '{url}/' not found", 0)]:
+                            (f"fatal: repository '{url}/' not found", 1)]:
         check_failure(build_with_dependency({**environment, "FIXTURE_GIT_FAILURE": error}), error, expected)
-    for error in (rpc_forbidden, f"fatal: remote error: {relay_reason}"):
+    for error in (rpc_forbidden, "fatal: unable to get password from user", f"fatal: remote error: {relay_reason}"):
         check_failure(build_with_dependency({**environment, "FIXTURE_GIT_FAILURE": error}), error, 0, unknown_server=1)
     original_manifest = manifest.read_text()
     alternate_url = url.replace("https://github.com/", "https://GitHub.com:443/")
@@ -258,6 +261,82 @@ let package = Package(name: "{name}", products: [.library(name: "{name}", target
         return dependency
 
     dependency = make_dependency("FixtureDependency")
+    # Substitute the two Git HTTP origins. Only the direct GitHub URL serves the public dependency,
+    # and only the relay URL serves the private one. Git runs the published remote helper for both.
+    subprocess.run(["git", "update-server-info"], cwd=dependency, check=True)
+    origin_root = root / "origins"
+    origin_root.mkdir()
+    class GitHubOrigin(http.server.SimpleHTTPRequestHandler):
+        def do_GET(self):
+            if (self.path.startswith("/direct/OwNeR/") or
+                    (self.path.startswith("/direct/Job/") and self.headers.get("Authorization") != "Basic Zml4dHVyZTpmaXh0dXJl")):
+                self.send_response(401)
+                self.send_header("WWW-Authenticate", 'Basic realm="GitHub"')
+                self.end_headers()
+            else:
+                super().do_GET()
+
+    handler = functools.partial(GitHubOrigin, directory=origin_root)
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler) as origins:
+        threading.Thread(target=origins.serve_forever, daemon=True).start()
+        relay_script = scripts.parent / "Sources/XcodeRunnerHostApp/Resources/github-package-access.py"
+        config = root / "github-packages.gitconfig"
+        relay = runpy.run_path(str(relay_script))
+        relay["publish"](config, origins.server_port, "Bearer fixture", managed=True)
+        native = root / "native"
+        native.mkdir()
+        system_helpers = Path(subprocess.check_output(["git", "--exec-path"], text=True).strip())
+        direct = native / "git-remote-https"
+        direct.write_text('#!/bin/sh\ncase "$2" in https://github.com/*) set -- "$1" "$DIRECT_ORIGIN/${2#https://github.com/}";; esac\n'
+                          'exec "$NATIVE_HTTP" "$@"\n')
+        direct.chmod(0o700)
+        installed = root / "default-toolchain"
+        installed.mkdir()
+        (installed / "git-remote-https").symlink_to("/usr/bin/false")
+        (installed / "git").symlink_to("/usr/bin/false")
+        relay["install_transport"](config, installed)
+        bin_dir = root / "bin"
+        bin_dir.mkdir()
+        git = bin_dir / "git"
+        git.write_text('#!/bin/sh\nif [ "$1" = --exec-path ]; then echo "$FIXTURE_GIT_CORE"; else exec /usr/bin/git "$@"; fi\n')
+        git.chmod(0o700)
+        askpass = bin_dir / "askpass"
+        askpass.write_text('#!/bin/sh\ntouch "$ASKPASS_MARKER"\nexit 1\n')
+        askpass.chmod(0o700)
+        marker = root / "prompted"
+        git_environment = {"SSH_ASKPASS": str(askpass), "ASKPASS_MARKER": str(marker), "PATH": str(root / "package-git-bin") + ":" + str(bin_dir) + ":/usr/bin:/bin", "FIXTURE_GIT_CORE": str(native),
+                           "GIT_EXEC_PATH": str(root / "package-git-core"),
+                           "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0",
+                           "NATIVE_HTTP": str(system_helpers / "git-remote-http"),
+                           "DIRECT_ORIGIN": f"http://127.0.0.1:{origins.server_port}/direct"}
+        expected = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=dependency).strip()
+        for name, path in [("Other/Public", "direct/Other/Public"), ("OwNeR/NewPackage", "OwNeR/NewPackage")]:
+            repo = origin_root / (path + ".git")
+            repo.parent.mkdir(parents=True)
+            repo.symlink_to(dependency / ".git")
+            head = subprocess.check_output(["git", "-c", "credential.helper=",
+                                            "ls-remote",
+                                            "https://github.com/" + name + ".git", "HEAD"], cwd=root, env=git_environment)
+            assert head.split() == [expected, b"HEAD"], head
+        offline = {**git_environment, "DIRECT_ORIGIN": "http://127.0.0.1:1"}
+        head = subprocess.check_output(["git", "ls-remote",
+                                        "https://github.com/OwNeR/NewPackage.git", "HEAD"], cwd=root, env=offline)
+        assert head.split() == [expected, b"HEAD"], head
+        assert not marker.exists(), "A hosted fetch opened an authentication prompt"
+        command = native / "git-check-toolchain"
+        command.write_text("#!/bin/sh\necho selected\n")
+        command.chmod(0o700)
+        assert subprocess.check_output(["git", "check-toolchain"], cwd=root, env=git_environment).strip() == b"selected"
+        # The job supplies its own noninteractive credential for a repository the relay does not serve.
+        repo = origin_root / "direct/Job/Library.git"
+        repo.parent.mkdir(parents=True)
+        repo.symlink_to(dependency / ".git")
+        askpass.write_text("#!/bin/sh\necho fixture\n")
+        head = subprocess.check_output(["git", "-c", "credential.helper=", "ls-remote", "https://github.com/Job/Library.git", "HEAD"],
+                                       cwd=root, env={**git_environment, "GIT_ASKPASS": str(askpass)})
+        assert head.split() == [expected, b"HEAD"], head
+        origins.shutdown()
+
     derived = ["--derived-data", str(root / "CachedDependencies")]
     primary_rewrite = {"GIT_CONFIG_KEY_0": f"url.{dependency.as_uri()}.insteadOf"}
     cached = build_with_dependency({**environment, **primary_rewrite}, *derived)
@@ -270,7 +349,7 @@ let package = Package(name: "{name}", products: [.library(name: "{name}", target
     loopback_error = forbidden.replace("https://github.com/", loopback)
     check_failure(build_with_dependency({**environment, "FIXTURE_GIT_FAILURE": loopback_error}, *derived), loopback_error, 0)
     relay_metadata = Path(layout["hostRoot"]) / "github-packages.json"
-    relay_metadata.write_text(json.dumps({"origin": loopback, "repositories": [repository]}))
+    relay_metadata.write_text(json.dumps({"origin": loopback}))
     check_failure(build_with_dependency({**environment, "FIXTURE_GIT_FAILURE": loopback_error}, *derived), loopback_error, 1)
     relay_not_found = f"fatal: repository '{url.replace('https://github.com/', loopback)}/' not found"
     check_failure(build_with_dependency({**environment, "FIXTURE_GIT_FAILURE": relay_not_found}), relay_not_found, 1)

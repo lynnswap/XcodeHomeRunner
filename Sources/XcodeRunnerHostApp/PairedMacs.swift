@@ -3,7 +3,6 @@ import Foundation
 import XcodeRunnerHostSupport
 import Network
 import Observation
-import Synchronization
 
 /// A Mac that this Mac paired with: one that this host manages, or a host that this dashboard shows.
 struct PairedMac: Codable, Equatable, Identifiable, Sendable {
@@ -27,15 +26,7 @@ final class PairedMacSettings {
     let hostDraft = HostSettingsDraft()
     let runnerSave = SettingsSave<RunnerSetting>()
     var jobOptionsSyncError: String?
-    var packageSyncError: String?
     var packageListenerError: String?
-    /// Changes when a settings write finishes, including one whose acknowledgment was lost.
-    struct WriteRevision: Equatable, Sendable {
-        var packages: UInt64 = 0
-        var confirmedPackages: UInt64 = 0
-        var jobOptions: UInt64 = 0
-    }
-    var settingsWriteRevision = WriteRevision()
     var storageDirectoryInput = ""
     private(set) var isSaving = false
     private(set) var isSavingStorage = false
@@ -417,15 +408,7 @@ final class PairedMacs: MacList {
     private(set) var isPairing = false
     static let alreadyPairing = HostLinkError.refused("\(HostPane.macName) is already pairing with a Mac.")
     @ObservationIgnored weak var managingHost: HostSettingsModel?
-    private enum SettingGroup: Hashable { case jobOptions, packages }
-    private struct SyncTarget: Hashable { let mac: UUID; let group: SettingGroup }
-    private struct SettingsRead: Sendable {
-        let report: HostSettingsReport
-        /// The writes that had finished before the remote read started, even when several callers share that read.
-        let revision: PairedMacSettings.WriteRevision?
-    }
-    private var updates: [SyncTarget: (endpoint: NWEndpoint, task: Task<SettingsRead, any Error>)] = [:]
-    private var writes: Set<SyncTarget> = []
+    private var updates: [UUID: (endpoint: NWEndpoint, task: Task<HostSettingsReport, any Error>)] = [:]
     private var endpoints: [HostPairing.ID: NWEndpoint] = [:]
     func endpoint(for mac: PairedMac) -> NWEndpoint? { endpoints[mac.id] }
     /// Every management service found, by pairing ID. A Mac advertises its new pairing before this host saves it.
@@ -569,14 +552,8 @@ final class PairedMacs: MacList {
             catch { try await reply(.refused(error.localizedDescription)) }
             return
         }
-        if case .packageGrants(let repositories) = request {
-            let answer: HostLinkReply
-            do { answer = .packageGrants(try owner.github.savedPackageGrants(for: repositories)) }
-            catch { answer = .refused(error.localizedDescription) }
-            return try await reply(answer)
-        }
         guard case .fetchPackage(let fetch) = request else {
-            return try await reply(.refused("Runners can only fetch approved packages here."))
+            return try await reply(.refused("Expected a package fetch."))
         }
         do { try await owner.github.servePackage(fetch, reply: reply, next: next) }
         catch {
@@ -858,171 +835,57 @@ final class PairedMacs: MacList {
         _ = try await synchronizedSettings(of: mac, at: endpoint)
     }
 
-    func synchronizedSettings(of mac: PairedMac, at endpoint: NWEndpoint, report: HostSettingsReport? = nil) async throws -> HostSettingsReport {
+    func synchronizedSettings(of mac: PairedMac, at endpoint: NWEndpoint) async throws -> HostSettingsReport {
         guard let owner = managingHost else {
-            if let report { return report }
             return try await requestSettings(.read, from: mac, at: endpoint)
         }
-        var initial = report
-        var followedPackageRetry = false
-        while true {
-            let packagesApplied: Bool
-            do {
-                _ = try await synchronize(.packages, of: mac, at: endpoint, report: initial)
-                packagesApplied = true
-                if endpoints[mac.id] == endpoint { settings[mac.id]?.packageSyncError = nil }
-            } catch HostLinkError.timedOut {
-                // Both groups need the same settings read. A runner that never answered it cannot take this job.
-                throw HostLinkError.timedOut
-            } catch {
-                packagesApplied = false
-                if endpoints[mac.id] == endpoint { settings[mac.id]?.packageSyncError = error.localizedDescription }
-            }
-            initial = nil
-            // The other group may have changed while packages were synchronizing. Read a fresh report for this phase.
-            let read = try await synchronize(.jobOptions, of: mac, at: endpoint)
-            let current = read.report
-            guard endpoints[mac.id] == endpoint else { throw HostLinkError.unreachable("\(mac.name)'s address changed.") }
-            // A matching snapshot can predate a write still in flight. Join it before deciding what the job will use.
-            if !packagesApplied, !followedPackageRetry,
-               let retry = updates[SyncTarget(mac: mac.id, group: .packages)], retry.endpoint == endpoint {
-                followedPackageRetry = true
-                switch await retry.task.result {
-                case .success: continue
-                case .failure(let error): settings[mac.id]?.packageSyncError = error.localizedDescription
-                }
-                guard endpoints[mac.id] == endpoint else { throw HostLinkError.unreachable("\(mac.name)'s address changed.") }
-            }
-            let writers = writes.filter { $0.mac == mac.id && (packagesApplied || $0.group == .jobOptions) }
-                .compactMap { updates[$0]?.task }
-            if !writers.isEmpty {
-                for writer in writers { _ = await writer.result }
-                continue
-            }
-            let revision = settings[mac.id]?.settingsWriteRevision
-            // After a failure, a successful retry invalidates the old snapshot. Further refusals can be reported without delaying a public job.
-            let packagesChanged = packagesApplied ? read.revision?.packages != revision?.packages
-                : read.revision?.confirmedPackages != revision?.confirmedPackages
-            if read.revision?.jobOptions != revision?.jobOptions || packagesChanged {
-                continue
-            }
-            if try change(for: .jobOptions, in: current, owner: owner, mac: mac) != nil { continue }
-            if packagesApplied {
-                do {
-                    if try change(for: .packages, in: current, owner: owner, mac: mac) != nil { continue }
-                } catch { settings[mac.id]?.packageSyncError = error.localizedDescription }
-            }
-            return current
-        }
-    }
-
-    private func change(
-        for group: SettingGroup, in report: HostSettingsReport, owner: HostSettingsModel, mac: PairedMac
-    ) throws -> HostLinkRequest? {
-        switch group {
-        case .packages:
-            let desired = try owner.github.packageRepositories()
-            if report.packageRouting == .applied(desired) { return nil }
-            guard report.packageRouting != nil else {
-                if desired.isEmpty { return nil }
-                throw HostSettingsError("Update XcodeHomeRunner on \(mac.name) to fetch this host’s private packages.")
-            }
-            return .syncPackageRepositories(desired)
-        case .jobOptions:
-            guard let desired = owner.jobOptions?.enabledEntries else {
-                throw HostSettingsError(owner.jobOptionsReadError ?? "Could not read the host's job defaults.")
-            }
-            if let error = report.jobOptionsReadError { throw HostSettingsError(error) }
-            if report.jobOptions == desired { return nil }
-            guard report.jobOptions != nil else {
-                if desired == HostJobOptions() { return nil }
-                throw HostSettingsError("Update XcodeHomeRunner on \(mac.name) to receive this host’s job defaults.")
-            }
-            return .syncJobOptions(desired)
-        }
-    }
-
-    /// Each setting has its own acknowledgment. A package save can finish even if a job-defaults write is pending.
-    private func synchronize(
-        _ group: SettingGroup, of mac: PairedMac, at endpoint: NWEndpoint, report: HostSettingsReport? = nil
-    ) async throws -> SettingsRead {
-        guard !isShuttingDown, !Task.isCancelled else { throw CancellationError() }
-        guard let owner = managingHost else {
-            let revision = settings[mac.id]?.settingsWriteRevision
-            let current = if let report { report } else { try await requestSettings(.read, from: mac, at: endpoint) }
-            return SettingsRead(report: current, revision: revision)
-        }
-        let target = SyncTarget(mac: mac.id, group: group)
-        var initial = report
-        while let update = updates[target] {
-            guard endpoints[mac.id] == endpoint else { throw HostLinkError.unreachable("\(mac.name)'s address changed.") }
+        while let update = updates[mac.id] {
             if update.endpoint == endpoint { return try await update.task.value }
             _ = await update.task.result
-            initial = nil
+            guard endpoints[mac.id] == endpoint else { throw HostLinkError.unreachable("\(mac.name)'s address changed.") }
         }
         guard !isShuttingDown, !Task.isCancelled else { throw CancellationError() }
         let update = Task {
-            defer { updates[target] = nil }
-            var revision = settings[mac.id]?.settingsWriteRevision
-            var report = if let initial { initial } else { try await requestSettings(.read, from: mac, at: endpoint) }
-            guard endpoints[mac.id] == endpoint else { throw HostLinkError.unreachable("\(mac.name)'s address changed.") }
-            while let request = try change(for: group, in: report, owner: owner, mac: mac) {
+            defer { updates[mac.id] = nil }
+            var current = try await requestSettings(.read, from: mac, at: endpoint)
+            while true {
                 guard endpoints[mac.id] == endpoint else { throw HostLinkError.unreachable("\(mac.name)'s address changed.") }
-                let reply: HostLinkReply
-                do {
-                    revision = settings[mac.id]?.settingsWriteRevision
-                    writes.insert(target)
-                    defer {
-                        writes.remove(target)
-                        switch group {
-                        case .packages: settings[mac.id]?.settingsWriteRevision.packages &+= 1
-                        case .jobOptions: settings[mac.id]?.settingsWriteRevision.jobOptions &+= 1
-                        }
-                    }
-                    reply = try await send(request, to: mac, at: endpoint)
-                } catch HostLinkError.timedOut where group == .packages {
-                    throw HostSettingsError("The runner did not confirm its package routes in time.")
+                guard let desired = owner.jobOptions?.enabledEntries else {
+                    throw HostSettingsError(owner.jobOptionsReadError ?? "Could not read the host's job defaults.")
                 }
+                if let error = current.jobOptionsReadError { throw HostSettingsError(error) }
+                if current.jobOptions == desired { return current }
+                guard current.jobOptions != nil else {
+                    if desired == HostJobOptions() { return current }
+                    throw HostSettingsError("Update XcodeHomeRunner on \(mac.name) to receive this host’s job defaults.")
+                }
+                let reply = try await send(.syncJobOptions(desired), to: mac, at: endpoint)
                 if case .refused(let reason) = reply { throw HostLinkError.refused(reason) }
-                guard case .settings(let saved) = reply else { throw HostLinkError.unexpectedReply }
-                switch request {
-                case .syncPackageRepositories(let names) where saved.packageRouting == .applied(names):
-                    settings[mac.id]?.settingsWriteRevision.confirmedPackages &+= 1
-                case .syncJobOptions(let options) where saved.jobOptions == options: break
-                default: throw HostLinkError.unexpectedReply
-                }
-                report = saved
+                guard case .settings(let saved) = reply, saved.jobOptions == desired else { throw HostLinkError.unexpectedReply }
+                current = saved
             }
-            return SettingsRead(report: report, revision: revision)
         }
-        updates[target] = (endpoint, update)
+        updates[mac.id] = (endpoint, update)
         return try await update.value
     }
 
-    func settingsSyncErrors(includingPackageSyncErrors: Bool = true) -> [String] {
+    func settingsSyncErrors() -> [String] {
         var seen: Set<String> = []
         return macs.flatMap { mac in
             let state = settings[mac.id]
-            let packageError = includingPackageSyncErrors ? state?.packageSyncError : nil
-            return [state?.jobOptionsSyncError, packageError, state?.packageListenerError].compactMap { $0 }.map { "\(mac.name): \($0)" }
+            return [state?.jobOptionsSyncError, state?.packageListenerError].compactMap { $0 }.map { "\(mac.name): \($0)" }
         }.filter { seen.insert($0).inserted }
-    }
-
-    var packageSyncErrors: [String] {
-        macs.compactMap { mac in
-            settings[mac.id]?.packageSyncError.map { "\(mac.name): \($0)" }
-        }
     }
 
     /// A save targets a paired Mac. Once discovery moves it, verify at the replacement address once.
     /// An acknowledgment survives a disconnect. Later discoveries retry any outstanding changes.
-    private func deliver(_ group: SettingGroup, to mac: PairedMac, at first: NWEndpoint) async throws {
-        do { _ = try await synchronize(group, of: mac, at: first) }
+    private func deliverJobOptions(to mac: PairedMac, at first: NWEndpoint) async throws {
+        do { _ = try await synchronizedSettings(of: mac, at: first) }
         catch {
             guard let current = endpoints[mac.id], current != first else { throw error }
         }
         guard let replacement = endpoints[mac.id], replacement != first else { return }
-        _ = try await synchronize(group, of: mac, at: replacement)
+        _ = try await synchronizedSettings(of: mac, at: replacement)
         if let current = endpoints[mac.id], current != replacement {
             throw HostLinkError.unreachable("\(mac.name)'s address changed again before its settings could be confirmed.")
         }
@@ -1033,27 +896,10 @@ final class PairedMacs: MacList {
         for mac in macs {
             guard let endpoint = endpoints[mac.id] else { continue }
             do {
-                try await deliver(.jobOptions, to: mac, at: endpoint)
+                try await deliverJobOptions(to: mac, at: endpoint)
                 settings[mac.id]?.jobOptionsSyncError = nil
             } catch { settings[mac.id]?.jobOptionsSyncError = error.localizedDescription }
         }
-    }
-
-    /// Returns only failures from this save of the package grants.
-    func distributePackages() async -> [String] {
-        var errors: [String] = []
-        for mac in macs {
-            guard let endpoint = endpoints[mac.id] else { continue }
-            do {
-                try await deliver(.packages, to: mac, at: endpoint)
-                settings[mac.id]?.packageSyncError = nil
-            } catch {
-                guard self.mac(mac.id) != nil else { continue }
-                settings[mac.id]?.packageSyncError = error.localizedDescription
-                errors.append("\(mac.name): \(error.localizedDescription)")
-            }
-        }
-        return errors
     }
 
     /// Reads the settings of the Mac at `endpoint`, which also shows whether it accepts this Mac. Browsing calls this
@@ -1080,15 +926,13 @@ final class PairedMacs: MacList {
         var github: GitHubReport?
         var managed: ManagedMacsReport?
         do {
-            let overlapsFormerEndpoint = updates.contains { $0.key.mac == id && $0.value.endpoint != endpoint }
             let read = try await requestSettings(.read, from: mac, at: endpoint)
             report = read
             if role == .manager {
                 // An older runner can still be managed when it cannot apply build defaults.
                 var syncError: String?
                 do {
-                    // The write at the former endpoint can finish after this snapshot but before its reply arrives.
-                    report = try await synchronizedSettings(of: mac, at: endpoint, report: overlapsFormerEndpoint ? nil : read)
+                    report = try await synchronizedSettings(of: mac, at: endpoint)
                 } catch { syncError = error.localizedDescription }
                 guard !Task.isCancelled else { return }
                 settings[id]?.jobOptionsSyncError = syncError
@@ -1157,41 +1001,6 @@ final class PairedMacs: MacList {
         }
     }
 
-    func savePackageAccess(_ edits: [PackageAccessEdit], of id: HostPairing.ID) async throws {
-        guard let mac = mac(id), let settings = settings[id], let endpoint = endpoints[id] else {
-            throw HostLinkError.unreachable("The host was not found on the local network.")
-        }
-        guard !settings.isChangingGitHub else { throw HostSettingsError("Wait for the host’s GitHub settings to finish updating.") }
-        settings.isChangingGitHub = true
-        settings.beginChange()
-        defer {
-            settings.isChangingGitHub = false
-            settings.endChange()
-        }
-        let request = HostLinkRequest.packageAccess(.edit(edits))
-        let connected = Mutex(false)
-        let reply: HostLinkReply
-        do {
-            reply = try await send(request, to: mac, at: endpoint, timeout: request.replyTimeout) {
-                connected.withLock { $0 = true }
-            }
-        } catch {
-            // A failed handshake cannot have sent edits. After TLS is ready, loss of the reply is ambiguous.
-            if connected.withLock({ $0 }) { throw UnconfirmedPackageAccessSave(reason: error.localizedDescription) }
-            throw error
-        }
-        switch reply {
-        case .savedPackageAccess(let saved):
-            if var github = settings.github {
-                github.packageAccess = saved.access
-                github.packageDeliveryErrors = saved.deliveryErrors
-                settings.show(github)
-            }
-        case .refused(let message): throw HostLinkError.refused(message)
-        default: throw UnconfirmedPackageAccessSave(reason: HostLinkError.unexpectedReply.localizedDescription)
-        }
-    }
-
     func saveBuildService(of id: HostPairing.ID) async {
         guard let mac = mac(id), let settings = settings[id] else { return }
         await settings.saveBuildService(on: mac.name) { path in
@@ -1239,13 +1048,12 @@ final class PairedMacs: MacList {
     /// Sends a request to a paired Mac. A Mac that advertises no version does not answer a message that carries one,
     /// so it is not asked.
     private func send(
-        _ request: HostLinkRequest, to mac: PairedMac, at endpoint: NWEndpoint, timeout: Duration = HostLink.requestTimeout,
-        onReady: @escaping @Sendable () -> Void = {}
+        _ request: HostLinkRequest, to mac: PairedMac, at endpoint: NWEndpoint, timeout: Duration = HostLink.requestTimeout
     ) async throws -> HostLinkReply {
         guard !unversioned.contains(mac.id) else { throw HostLinkError.incompatible(.older) }
         return try await HostLink.send(
             request, to: endpoint, key: mac.pairing.symmetricKey, identity: mac.id.uuidString, version: version,
-            timeout: timeout, onReady: onReady
+            timeout: timeout
         )
     }
 
@@ -1518,9 +1326,9 @@ extension HostLinkRequest {
     /// it, which can take a download or a call to GitHub.
     @MainActor var replyTimeout: Duration {
         switch self {
-        case .settings(.read), .github(.read), .packageGrants:
+        case .settings(.read), .github(.read):
             HostLink.requestTimeout
-        case .settings, .syncJobOptions, .syncPackageRepositories, .github, .packageAccess, .runnerAdmission, .fetchPackage, .packageData, .packageEnd:
+        case .settings, .syncJobOptions, .github, .runnerAdmission, .fetchPackage, .packageData, .packageEnd:
             PairedMacs.changeTimeout
         case .macs(let request):
             // The host reads or changes one of its Macs before it answers, within its own time limits.

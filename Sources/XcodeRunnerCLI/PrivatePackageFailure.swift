@@ -2,7 +2,6 @@ import Darwin
 import Dispatch
 import Foundation
 import Synchronization
-import XcodeRunnerHostSupport
 
 final class PrivatePackageFailure: Sendable {
     private static let resolutionError = "xcodebuild: error: Could not resolve package dependencies:"
@@ -33,26 +32,22 @@ final class PrivatePackageFailure: Sendable {
 
     func report(in log: URL) async {
         guard !Task.isCancelled, output.withLock({ $0.failedResolution }) else { return }
-        // The relay can stop after a revocation, before the job can ask the host about its grant.
+        // A relay can restart while Xcode is resolving packages.
         let relayOrigins = [startingRelayOrigin, Self.relayOrigin(at: hostRoot)].compactMap { $0 }
         guard let failures = try? await Self.failedRepositories(in: log, relayOrigins: relayOrigins) else { return }
         let repositories = failures.repositories.values.sorted { $0.repository < $1.repository }
-        let grants = await verifyGrants(for: repositories.map(\.repository))
-        guard !Task.isCancelled else { return }
-        var messages = repositories.compactMap { failure -> String? in
-            let granted = grants?[failure.repository]
-            // GitHub also hides inaccessible repositories behind "not found". A saved grant makes its app access worth checking.
-            guard failure.authenticationFailed || granted == true else { return nil }
-            return Self.diagnostic(for: failure, granted: granted)
+        var messages = repositories.map { failure in
+            let source = failure.reportedRepositoryPath ? "" : "Git reported only the host. Verify Git reached that repository before changing access. "
+            return "XcodeRunner: " + source + Self.accessGuidance(for: failure.repository)
         }
         if failures.unidentifiedAuthenticationFailure {
-            messages.append("XcodeRunner: Git reported an authentication failure during package updates without identifying the repository. Could not verify its private package grant. Check the GitHub dependencies under Private Package Access on the managing host or its paired dashboard.")
+            messages.append("XcodeRunner: Git reported an authentication failure during package updates without identifying the repository. \(Self.accessGuidance(for: "the dependency"))")
         }
         if failures.unidentifiedServer {
-            messages.append("XcodeRunner: Git reported an access error without identifying the server that refused the request. Could not verify the private package grant. Check which remote Git used and its access settings.")
+            messages.append("XcodeRunner: Git reported an access error without identifying the server that refused the request. Check which remote Git used. For a private GitHub dependency, check the managing host’s GitHub sign-in, the GitHub App installation, and its Contents: read permission.")
         }
         if failures.xcodeAuthenticationFailure {
-            messages.append("XcodeRunner: Xcode reported rejected GitHub credentials without identifying the repository. Could not verify its private package grant. To fetch a dependency through the managing host's package relay, retry with -scmProvider system.")
+            messages.append("XcodeRunner: Xcode reported rejected GitHub credentials without identifying the repository. Retry with -scmProvider system to use the host relay. \(Self.accessGuidance(for: "the dependency"))")
         }
         if quiet, failures.omittedUpdateDetails, messages.isEmpty {
             messages.append("XcodeRunner: Xcode did not include enough detail to identify the package update error. Rerun without -quiet to see the Git error.")
@@ -62,22 +57,6 @@ final class PrivatePackageFailure: Sendable {
         // Diagnostics are best effort. A settings or file error must not replace the build failure.
         try? Self.append(data, to: log)
         Self.writeLive(data)
-    }
-
-    private func verifyGrants(for repositories: [String]) async -> [String: Bool]? {
-        guard !repositories.isEmpty, !Task.isCancelled else { return nil }
-        // A cancelled build can stop waiting without holding up its exit while the XPC request times out.
-        let (responses, reply) = AsyncStream<[String: Bool]?>.makeStream()
-        let lookup = Task {
-            let response = try? await HostSettingsBridge.request(
-                .packageGrants(hostRoot: hostRoot.path(percentEncoded: false), repositories: repositories), timeout: 6
-            )
-            reply.yield(response?.packageGrants)
-            reply.finish()
-        }
-        defer { lookup.cancel() }
-        var iterator = responses.makeAsyncIterator()
-        return await iterator.next() ?? nil
     }
 
     private static func writeLive(_ data: Data) {
@@ -90,23 +69,12 @@ final class PrivatePackageFailure: Sendable {
         _ = write.wait(timeout: .now() + .milliseconds(100))
     }
 
-    private static func diagnostic(for failure: Failure, granted: Bool?) -> String {
-        let repository = failure.repository
-        let source = failure.reportedRepositoryPath ? "" : "Git reported only the host, so the repository it reached could not be verified. This check applies to the declared dependency URL. Verify Git reached that repository before changing access. "
-        let guidance = switch granted {
-        case false?:
-            "The managing host has no private package grant for \(repository). If this is an intended private dependency, add it under Private Package Access in Settings on the host or its paired dashboard, then retry. Run `xcode-runner host settings package-access add \(repository) --local` on the managing host or `xcode-runner host settings package-access add \(repository)` on its paired dashboard."
-        case true?:
-            "The managing host grants private package access to \(repository). Check the GitHub App installation and its Contents: read permission, and verify the managing host is signed in to GitHub. Use a URL starting with https://github.com/ and match the repository spelling saved in Private Package Access so Git can route it through the host."
-        case nil:
-            "Could not verify the private package grant for \(repository). Check Private Package Access in Settings on the managing host or its paired dashboard."
-        }
-        return "XcodeRunner: " + source + guidance
+    private static func accessGuidance(for repository: String) -> String {
+        "Check that the managing host is signed in to GitHub and that the GitHub App is installed on \(repository) with Contents: read permission."
     }
 
     private struct Failure {
         let repository: String
-        let authenticationFailed: Bool
         let reportedRepositoryPath: Bool
     }
 
@@ -122,7 +90,6 @@ final class PrivatePackageFailure: Sendable {
             let previous = repositories[key]
             repositories[key] = Failure(
                 repository: previous?.repository ?? failure.repository,
-                authenticationFailed: failure.authenticationFailed || previous?.authenticationFailed == true,
                 reportedRepositoryPath: failure.reportedRepositoryPath || previous?.reportedRepositoryPath == true
             )
         }
@@ -211,18 +178,15 @@ final class PrivatePackageFailure: Sendable {
             // Git prints the relay's rejection text before the HTTP error that names the repository.
             if remoteRejected { continue }
             let repositoryNotFound = isRepositoryNotFound(detail)
-            // A route that was valid when Git started may return 404 after the relay reloads its grants.
-            let relayNotFound = repositoryNotFound && relayOrigins.contains { detail.hasPrefix("fatal: repository '\($0)") }
             let authenticationFailed = isAuthenticationFailure(detail)
                 || (previousRejection && isRelay502(detail, relayOrigins: relayOrigins))
-                || relayNotFound
             guard authenticationFailed || repositoryNotFound else { continue }
             let remote = GitRemote(detail, relayOrigins: relayOrigins)
             if resolving, let current = candidate {
                 if case .unknownServer = remote {
                     failures.unidentifiedServer = true
                 } else if remote.matches(current.repository) {
-                    failures.record(Failure(repository: current.repository, authenticationFailed: authenticationFailed,
+                    failures.record(Failure(repository: current.repository,
                                             reportedRepositoryPath: remote.reportedRepositoryPath))
                 }
             } else if readingUpdateErrors {
@@ -230,11 +194,11 @@ final class PrivatePackageFailure: Sendable {
                 switch remote {
                 case .named:
                     if let name = names.first(where: { remote.matches($0) }) {
-                        updateFailures.record(Failure(repository: name, authenticationFailed: authenticationFailed, reportedRepositoryPath: true))
+                        updateFailures.record(Failure(repository: name, reportedRepositoryPath: true))
                     }
                 case .hostOnly:
                     if updating.count == 1, let name = names.first {
-                        updateFailures.record(Failure(repository: name, authenticationFailed: authenticationFailed, reportedRepositoryPath: false))
+                        updateFailures.record(Failure(repository: name, reportedRepositoryPath: false))
                     } else if !names.isEmpty, authenticationFailed {
                         updateFailures.unidentifiedAuthenticationFailure = true
                     }
@@ -256,7 +220,7 @@ final class PrivatePackageFailure: Sendable {
 
         init(_ detail: Substring, relayOrigins: [String]) {
             guard let match = detail.firstMatch(of: #/'(https?:\/\/[^']+)'/#) else {
-                self = isRelayRejection(detail) || isRPCPermissionError(detail) ? .unknownServer : .other
+                self = isAuthenticationFailure(detail) ? .unknownServer : .other
                 return
             }
             guard var components = URLComponents(string: String(match.1)) else {
@@ -314,7 +278,8 @@ final class PrivatePackageFailure: Sendable {
     }
 
     private static func isAuthenticationFailure(_ line: Substring) -> Bool {
-        line.hasPrefix("fatal: could not read Username for ")
+        line == "fatal: unable to get password from user"
+            || line.hasPrefix("fatal: could not read Username for ")
             || line.hasPrefix("fatal: could not read Password for ")
             || line.hasPrefix("fatal: Authentication failed for ")
             || isRelayRejection(line)
@@ -327,8 +292,7 @@ final class PrivatePackageFailure: Sendable {
     }
 
     private static func isRelayRejection(_ line: Substring) -> Bool {
-        line.hasSuffix(": The host has not allowed this package repository.")
-            || line.hasSuffix(": Sign in to GitHub on the managing host to fetch private packages.")
+        line.hasSuffix(": Sign in to GitHub on the managing host to fetch private packages.")
     }
 
     private static func isRelay502(_ line: Substring, relayOrigins: [String]) -> Bool {

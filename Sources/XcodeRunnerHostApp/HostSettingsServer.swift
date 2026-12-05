@@ -95,8 +95,6 @@ final class HostSettingsRequestHandler: NSObject, HostSettingsBridgeProtocol {
             let reply = await settings.answer(request)
             let followUp: FollowUp = { await settings.finish(request, answeredWith: reply, registersRunners: true) }
             return (reply, followUp)
-        case .packageAccess(let change):
-            return (await github.changePackageAccess(change), nil)
         case .github(let request):
             let reply = await github.answer(request)
             // The selection is saved, and its runners are registered and removed after the answer.
@@ -120,15 +118,6 @@ final class HostSettingsRequestHandler: NSObject, HostSettingsBridgeProtocol {
             return HostSettingsBridgeResponse(error: "A request for the host is answered with its reply.")
         case .getRepositories:
             return HostSettingsBridgeResponse(settings: github.repositorySettings)
-        case .packageGrants(let hostRoot, let repositories):
-            guard URL(filePath: hostRoot).resolvingSymlinksInPath().pathComponents == settings.installation.hostRoot.resolvingSymlinksInPath().pathComponents else {
-                return HostSettingsBridgeResponse(error: "This settings service belongs to a different host installation.")
-            }
-            do {
-                return HostSettingsBridgeResponse(packageGrants: try await github.packageGrants(for: repositories))
-            } catch {
-                return HostSettingsBridgeResponse(error: error.localizedDescription)
-            }
         case .updateRepositories(let repositoryIDs):
             do {
                 let synchronizationError = try await github.updateRepositorySelection(Set(repositoryIDs))

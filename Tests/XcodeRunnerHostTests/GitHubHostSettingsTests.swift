@@ -11,10 +11,10 @@ struct GitHubHostSettingsTests {
         await model.shutDown()
     }
 
-    @Test func hostedPackagesUseOnlyApprovedPrivateRepositories() async throws {
+    @Test func hostedPackageRelayStartsWithoutRepositorySettings() async throws {
         struct RelaySettings: Decodable {
             let origin: URL
-            let repositories: [String]
+            let authorization: String
         }
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -24,25 +24,21 @@ struct GitHubHostSettingsTests {
         let relay = GitHubPackageAccess(installation: installation, authentication: auth)
         let storage = HostInstallation.Storage(directory: root.appending(path: "Storage"))
         #expect(installation.environment(for: storage)["SWIFTPM_MIRROR_CONFIG"] == nil)
-        try JSONEncoder().encode(["owner/Library"]).write(to: installation.packageRepositories)
-        let running = try #require(try await relay.update())
+        try Data("obsolete".utf8).write(to: installation.hostRoot.appending(path: "github-package-repositories.json"))
+        try await relay.start()
         do {
             let config = installation.packageGitConfiguration.deletingPathExtension().appendingPathExtension("json")
             let settings = try JSONDecoder().decode(RelaySettings.self, from: Data(contentsOf: config))
-            #expect(Set(settings.repositories.map { $0.lowercased() }) == ["owner/library"])
             let url = settings.origin.appending(path: "owner/Library.git/info/refs")
                 .appending(queryItems: [URLQueryItem(name: "service", value: "git-upload-pack")])
             let (_, response) = try await URLSession.shared.data(from: url)
             #expect((response as? HTTPURLResponse)?.statusCode == 401)
-            running.process.terminate()
-            try await waitUntil { !running.process.isRunning }
-            if case .applied = running.routing {
-                Issue.record("Routes to a stopped relay cannot serve packages.")
-            }
-            let restarted = try #require(try await relay.update())
-            #expect(restarted.routing == .applied(["owner/Library"]))
-            try JSONEncoder().encode([String]()).write(to: installation.packageRepositories)
-            try await relay.update()
+            var push = URLRequest(url: settings.origin.appending(path: "Owner/Library.git/info/refs")
+                .appending(queryItems: [URLQueryItem(name: "service", value: "git-receive-pack")]))
+            push.setValue(settings.authorization, forHTTPHeaderField: "Authorization")
+            let (_, refusal) = try await URLSession.shared.data(for: push)
+            #expect((refusal as? HTTPURLResponse)?.statusCode == 403)
+            await relay.stop()
             #expect(!FileManager.default.fileExists(atPath: config.path))
             #expect(!FileManager.default.fileExists(atPath: installation.packageGitConfiguration.path))
         } catch {

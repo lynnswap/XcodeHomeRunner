@@ -324,41 +324,27 @@ Xcode. **System selection** uses `xcode-select`.
 
 ### Private SwiftPM dependencies
 
-Install the XcodeHomeRunner GitHub App on the dependency repositories and grant
-**Contents: read**. Sign in to GitHub on the managing host. Open **Settings…**
-on that host or its paired dashboard, then use **Add Repository…** under
-**Private Package Access** to allow a dependency. Enter `OWNER/REPO` as it
-appears in the dependency’s GitHub HTTPS URL and choose **Save**. To revoke a
-grant, choose **Remove** beside the repository and save. If a runner cannot
-apply the update, Settings reports the delivery failure and shows the
-grants saved on the host. Offline runners synchronize when they reconnect.
+1. Install the XcodeHomeRunner GitHub App on the dependency repositories and grant **Contents: read**.
+2. [Sign in to GitHub on the managing host](#connect-github) with an account that can read those repositories.
+3. Use the dependency’s HTTPS URL in your project. GitHub Actions jobs and dashboard builds, tests, and workflows can now fetch it on the host or a paired runner.
 
-The embedded CLI edits the same grants. From a paired dashboard it addresses
-the managing host.
+Jobs can read every private repository that both the installation and the signed-in account can read.
+To narrow that scope, choose **Only select repositories** in the GitHub App installation settings.
+Add new dependencies to that selection on GitHub. With **All repositories**, the installation also
+covers new repositories under that owner. The next fetch uses the current permissions without a host
+refresh. **Actions Repositories** selects the repositories that can submit Actions jobs. A dependency
+can be fetched without registering an Actions runner for it.
 
-```sh
-xcode-runner host settings package-access add my-org/DesignKit
-xcode-runner host settings package-access list
-xcode-runner host settings package-access remove my-org/DesignKit
-```
+Public dependencies download directly from GitHub on the executing Mac. When GitHub requires
+authentication and the job cannot read the repository directly, Git retries through the host’s
+read-only relay. A paired runner can also use its managing host if it cannot connect to GitHub
+during discovery. The host keeps the GitHub credential and returns Git discovery and upload-pack
+data. Changing access on GitHub affects subsequent reads through the relay. Jobs can still use copies they already downloaded.
 
-On a Mac with both a local host and a dashboard pairing, add `--local` to edit
-the local host’s grants. Use the repository spelling from the project’s GitHub
-HTTPS URL. Adding an existing grant again updates the spelling used by Git.
-
-Both dashboard builds and GitHub Actions jobs receive the Git configuration
-on the executing Mac. For a managed runner, the signed app asks
-its managing host to fetch the package over their pairing. The host checks the
-current grant for each request and keeps its GitHub credentials on that Mac.
-Removing a grant takes effect on the next fetch through the host. Jobs that
-already downloaded a dependency can still read their copy.
-
-Settings and the CLI read existing entries in the managing host’s
-`github-package-repositories.json`. When upgrading from a version that kept
-grants on individual runners, update the host and runners, then add any
-runner-only grants to the managing host. For a dependency-only repository,
-add a grant under **Private Package Access**. Use **Actions Repositories**
-for repositories that send jobs to the runners.
+When upgrading from a version with per-repository grants, update the managing host first, then
+its runners. An older runner still uses its last saved routes. An older managing host still enforces
+its saved grants. Updated installations leave the old grant and routing files on disk and ignore
+them. The generated Git helpers stay on disk so an in-flight job can finish after sign-out.
 
 ## Commands for the host
 
@@ -402,7 +388,7 @@ by the other Mac on each side.
 `host status` and `host status --mac RUNNER_ID` return the selected Mac's
 report as one JSON object. Use the same top-level paths for either target,
 including `.hostState`, `.isPaused`, `.runners`, `.runnerSlots`, storage and
-Xcode settings, `.packageRouting`, and `.buildProvenance`.
+Xcode settings, and `.buildProvenance`.
 
 `--mac` also returns `.id`, `.name`, and `.status` for the pairing. An online
 Mac has `"status": {"online": {}}`. When the host has read a report, `.readAt`
@@ -414,31 +400,13 @@ are absent, as is `.readAt`. A missing `.runners` means the count is unknown.
 An empty array means the Mac reported no runner services. An unknown Mac ID
 or failure to reach the managing host still exits with an error.
 
-`.packageRouting.applied.repositories` is the list of repositories in the
-Mac's applied package route. `.packageRouting.failed.message` contains the
-routing error when applying it failed. Older peers may omit `.packageRouting`
-if they do not report it.
-
-For scripts that read an older `--mac` result, drop the `.settings` prefix
-from report fields. For either target, replace
-`.packageRouting.applied._0` with `.packageRouting.applied.repositories` and
-`.packageRouting.failed._0` with `.packageRouting.failed.message`. A script
-that runs against both CLI versions can normalize the report and read the
-new routing fields with the old keys as fallbacks.
-
-```sh
-xcode-runner host status --mac RUNNER_ID | jq '
-  (.settings // .) |
-  {runners,
-   repositories: (.packageRouting.applied.repositories // .packageRouting.applied._0),
-   routingError: (.packageRouting.failed.message // .packageRouting.failed._0)}'
-```
-
-The app that runs the CLI determines the JSON layout. With compatible
-versions, an updated dashboard prints this layout for older hosts and
-runners, and an older dashboard keeps printing its older layout when it
-talks to updated peers. This change needs no settings migration or specific
-order for updating the host and runner.
+Scripts that read an older `--mac` result can use `(.settings // .)` in jq to
+read either report layout. The CLI omits the former `.packageRouting` field
+(including `.applied.repositories` and `.failed.message`). `host github status`
+also omits `.packageAccess` and `.packageDeliveryErrors`. Use `.accountLogin`
+to check the host sign-in, and the GitHub App installation settings to check
+private repository access. In `host macs status`, read runner notices from
+`.message` and drop any use of `.generalNotices`.
 
 ## Settings from CLI and MCP
 

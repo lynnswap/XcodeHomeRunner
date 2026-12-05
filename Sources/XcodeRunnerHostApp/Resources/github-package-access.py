@@ -20,14 +20,8 @@ REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 GIT_PATH = re.compile(r"/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/(info/refs|git-upload-pack)")
 
 
-def approved_repositories(config):
-    try:
-        names = json.loads(config.with_name("github-package-repositories.json").read_bytes())
-    except (OSError, ValueError):
-        return set()
-    if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
-        return set()
-    return {name.lower() for name in names}
+def valid_repository(name):
+    return REPOSITORY.fullmatch(name) is not None and all(part not in (".", "..") for part in name.split("/"))
 
 
 def request_body(stream, remaining):
@@ -74,14 +68,9 @@ class Packages(http.server.BaseHTTPRequestHandler):
             return
         url = urlsplit(self.path)
         match = GIT_PATH.fullmatch(url.path)
-        repos = self.server.repositories
-        if (not match or match[1].lower() not in repos or url.netloc or url.scheme
+        if (not match or not valid_repository(match[1]) or url.netloc or url.scheme
                 or not self.path.startswith("/") or self.path.startswith("//")):
             self.send_error(404)
-            return
-        # Revocation applies to the next fetch even if registration synchronization is still busy.
-        if self.server.manager is None and match[1].lower() not in approved_repositories(self.server.config):
-            self.send_error(403)
             return
         discovery = self.command == "GET"
         if ((discovery and (match[2] != "info/refs" or url.query != "service=git-upload-pack")) or
@@ -117,7 +106,7 @@ class Packages(http.server.BaseHTTPRequestHandler):
             if self.headers.get("Content-Encoding") == "gzip":
                 headers["Content-Encoding"] = "gzip"
         if self.server.manager is not None:
-            self.fetch_from_manager(repos[match[1].lower()], discovery, headers, body)
+            self.fetch_from_manager(match[1], discovery, headers, body)
             return
         # Only the signed host answers this private pipe. Jobs receive the Git response.
         with self.server.credential_lock:
@@ -127,7 +116,7 @@ class Packages(http.server.BaseHTTPRequestHandler):
             headers["Authorization"] = "Basic " + base64.b64encode(("x-access-token:" + token).encode()).decode()
         upstream = http.client.HTTPSConnection("github.com", timeout=120)
         try:
-            path = "/" + repos[match[1].lower()] + ".git/" + match[2]
+            path = "/" + match[1] + ".git/" + match[2]
             upstream.request(self.command, path + ("?" + url.query if discovery else ""), body=body, headers=headers)
             response = upstream.getresponse()
             self.send_git_response(response.status, response.getheader("Content-Type"), response.length,
@@ -139,7 +128,7 @@ class Packages(http.server.BaseHTTPRequestHandler):
         request = {"repository": repository, "operation": "refs" if discovery else "uploadPack",
                    "protocolV2": "Git-Protocol" in headers, "gzip": "Content-Encoding" in headers}
         command = [self.server.app, "--fetch-package", json.dumps(request),
-                   "--package-manager", self.server.manager, "--package-root", str(self.server.config.parent)]
+                   "--package-manager", self.server.manager, "--package-root", str(self.server.host_root)]
         self.connection.settimeout(120)
         with tempfile.TemporaryFile() as errors, subprocess.Popen(
             command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors
@@ -209,73 +198,209 @@ def write_atomic(path, content):
     os.replace(out.name, path)
 
 
-def publish(config, port, authorization, names, manager):
+def install_transport(config, native_dir):
+    helpers = config.parent / "package-git-core"
+    helpers.mkdir(exist_ok=True)
+    # Git prepends --exec-path to PATH and starts nested commands as "git <command>".
+    # Resolve executables with the job's PATH and DEVELOPER_DIR, including when a step switches Xcode.
+    adapter = shlex.join(["/usr/bin/python3", "-I", str(Path(__file__).resolve()), "--remote", str(config)])
+    launcher = helpers / ".dispatch"
+    with tempfile.NamedTemporaryFile(mode="w", dir=helpers, delete=False) as out:
+        out.write(f'''#!/bin/sh
+helpers={shlex.quote(str(helpers))}
+front={shlex.quote(str(config.parent / "package-git-bin"))}
+path=:$PATH:
+while :; do
+    case "$path" in
+        *":$front:"*) path=${{path%%":$front:"*}}:${{path#*":$front:"}} ;;
+        *":$helpers:"*) path=${{path%%":$helpers:"*}}:${{path#*":$helpers:"}} ;;
+        *) break ;;
+    esac
+done
+path=${{path#:}}
+export PATH=${{path%:}}
+tool=${{0##*/}}
+git=$(command -v git) || git=/usr/bin/git
+if [ "$tool" = git ] && [ "$GIT_EXEC_PATH" != "$helpers" ]; then exec "$git" "$@"; fi
+native=$(unset GIT_EXEC_PATH; "$git" --exec-path) || exit
+export PATH="$native:$PATH"
+if [ "$tool" = git ]; then
+    if [ "$#" = 1 ] && [ "$1" = --exec-path ]; then printf '%s\\n' "$native"; exit; fi
+    exec "$git" "$@"
+fi
+if [ "$tool" = git-remote-https ]; then exec {adapter} "$native/$tool" "$@"; fi
+exec "$native/$tool" "$@"
+''')
+        os.fchmod(out.fileno(), 0o700)
+    os.replace(out.name, launcher)
+    # Shell Git invocations keep the whole selected installation on their search path,
+    # including third-party commands installed after this relay started.
+    front = config.parent / "package-git-bin"
+    front.mkdir(exist_ok=True)
+    if not (front / "git").is_symlink():
+        (front / "git").symlink_to(launcher)
+
+    for tool in native_dir.iterdir():
+        # Non-executable git-sh-* files and mergetools can be sourced by their full path.
+        target = launcher if tool.is_file() and os.access(tool, os.X_OK) else tool
+        link = helpers / tool.name
+        if not link.is_symlink() or link.readlink() != target:
+            link.unlink(missing_ok=True)
+            link.symlink_to(target)
+
+
+def publish(config, port, authorization, managed):
     origin = f"http://127.0.0.1:{port}/"
-    # Git compares insteadOf prefixes. The remote helper compares the complete repository name.
-    helper = shlex.join(["/usr/bin/python3", "-I", str(Path(__file__).resolve()), "--remote", str(config)])
-    lines = [f'[http "{origin}"]', f'    extraHeader = Authorization: {authorization}', '    proxy =',
-             '[alias]', '    remote-xcode-package = ' + json.dumps('!' + helper, ensure_ascii=False),
-             '[protocol "xcode-package"]', '    allow = always']
-    # Keep the original HTTPS URL in .git/config and in SwiftPM's bare repository cache.
-    spellings = set()
-    for name in names:
-        owner, repo = name.split("/")
-        for account in {owner, owner.lower()}:
-            spellings.update(account + "/" + part for part in (repo, repo.lower()))
-    for spelling in sorted(spellings):
-        github = f"https://github.com/{spelling}"
-        lines.extend([f'[url "xcode-package::{github}"]', f'    insteadOf = {github}',
-                      f'[url "{github}"]', f'    pushInsteadOf = {github}'])
-    write_atomic(config.with_suffix(".json"), json.dumps({"origin": origin, "port": port, "authorization": authorization,
-                                                        "managed": manager is not None, "repositories": sorted(names)}))
-    write_atomic(config, "\n".join(lines) + "\n")
+    write_atomic(config.with_suffix(".json"), json.dumps({"origin": origin, "port": port, "authorization": authorization, "managed": managed}))
+    write_atomic(config, f'[http "{origin}"]\n    extraHeader = Authorization: {authorization}\n    proxy =\n    followRedirects = false\n')
 
 
-def remote(config, name, url):
-    # Use Git's own HTTP transport for both routes, including the caller's normal GitHub credentials.
-    parsed = urlsplit(url)
-    repository = parsed.path.strip("/").removesuffix(".git").lower()
-    if parsed.netloc == "github.com" and not parsed.query and not parsed.fragment:
+def copy_stream(source, destination):
+    while data := source.read1(65536):
+        destination.write(data)
+        destination.flush()
+
+
+def finish_transport(child):
+    # Git can keep its request descriptor open until the transport exits.
+    with subprocess.Popen(["/bin/cat"], stdout=child.stdin) as requests:
+        child.stdin.close()
         try:
-            settings = json.loads(config.with_suffix(".json").read_bytes())
-        except FileNotFoundError:
-            os.execlp("git", "git", "remote-https", name, url)
-        allowed = {n.lower(): n for n in settings["repositories"]}
-        if repository not in allowed or (not settings.get("managed") and repository not in approved_repositories(config)):
-            os.execlp("git", "git", "remote-https", name, url)
-        # Explicit push URLs bypass pushInsteadOf. Leave a remote with a matching explicit push URL to Git.
-        push_urls = subprocess.run(["git", "config", "--get-all", "remote." + name + ".pushurl"],
-                                   stdout=subprocess.PIPE, text=True, check=False).stdout.splitlines()
-        if url not in push_urls:
-            os.execlp("git", "git", "remote-http", name, settings["origin"] + allowed[repository] + ".git")
-    os.execlp("git", "git", "remote-https", name, url)
+            copy_stream(child.stdout, sys.stdout.buffer)
+            return child.wait()
+        finally:
+            if requests.poll() is None:
+                requests.terminate()
+
+
+def resume_transport(arguments, setup, command, env=None):
+    with subprocess.Popen(arguments, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env) as child:
+        for option in setup:
+            child.stdin.write(option)
+            child.stdin.flush()
+            while reply := child.stdout.readline():
+                if option != b"capabilities\n" or reply == b"\n":
+                    break
+        child.stdin.write(command)
+        child.stdin.flush()
+        return finish_transport(child)
+
+
+def remote(config, native, *arguments):
+    direct = [native, *arguments]
+    if len(arguments) != 2:
+        os.execv(native, direct)
+    name, url = arguments
+    parsed = urlsplit(url)
+    repository = parsed.path.removeprefix("/").removesuffix("/").removesuffix(".git")
+    if (parsed.scheme != "https" or parsed.netloc.lower() not in ("github.com", "github.com:443") or parsed.query
+            or parsed.fragment or not valid_repository(repository) or not config.is_file()):
+        os.execv(native, direct)
+
+    # Keep Git's capabilities and option replies. Only a read that fails before its first
+    # response can be retried. Pushes and established pack streams run to completion once.
+    commands = os.fdopen(sys.stdin.fileno(), "rb", buffering=0, closefd=False)
+    setup = []
+    pending = bytearray()
+    lock = threading.Lock()
+    discovery = ["git", "--exec-path=" + str(Path(native).parent)]
+    # A CI job may supply its own token through an explicit askpass program.
+    if not os.environ.get("GIT_ASKPASS") and subprocess.run(
+        [*discovery, "config", "--get", "core.askPass"], stdout=subprocess.DEVNULL
+    ).returncode:
+        discovery += ["-c", "credential.interactive=false"]
+    discovery += ["remote-https", name, url]
+    with subprocess.Popen(discovery, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          env={**os.environ, "LC_ALL": "C", "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never"}) as child:
+        def forward_errors():
+            while data := child.stderr.read1(65536):
+                with lock:
+                    if pending is None:
+                        sys.stderr.buffer.write(data)
+                        sys.stderr.buffer.flush()
+                    else:
+                        pending.extend(data)
+
+        reader = threading.Thread(target=forward_errors)
+        reader.start()
+        while command := commands.readline():
+            if not (command.startswith(b"option ") or command in (b"capabilities\n", b"list\n", b"stateless-connect git-upload-pack\n")):
+                # A push (including an explicit push URL) keeps its normal credential interaction.
+                child.stdin.close()
+                child.wait()
+                reader.join()
+                return resume_transport(direct, setup, command)
+            child.stdin.write(command)
+            child.stdin.flush()
+            if command == b"capabilities\n" or command.startswith(b"option "):
+                setup.append(command)
+                while line := child.stdout.readline():
+                    sys.stdout.buffer.write(line)
+                    if command != b"capabilities\n" or line == b"\n":
+                        break
+                sys.stdout.buffer.flush()
+                if line:
+                    continue
+            else:
+                first = child.stdout.readline()
+                if first:
+                    sys.stdout.buffer.write(first)
+                    sys.stdout.buffer.flush()
+                    break
+
+            status = child.wait()
+            reader.join()
+            reason = bytes(pending)
+            if command in (b"list\n", b"stateless-connect git-upload-pack\n"):
+                try:
+                    settings = json.loads(config.with_suffix(".json").read_bytes())
+                except FileNotFoundError:
+                    settings = {}
+                denied = re.search(rb"could not read (?:Username|Password)|unable to get password from user|Authentication failed"
+                                   rb"|credential helper .* told us to quit|returned error: 40[134]|[Rr]epository .*not found", reason)
+                offline = re.search(rb"Could not resolve (?:host|proxy)|Failed to connect|(?:Connection|Operation) timed out|Timeout was reached", reason)
+                if settings and (denied or (settings.get("managed") and offline)):
+                    # The second transport connects only to the authenticated loopback endpoint.
+                    loopback = f"http://127.0.0.1:{settings['port']}/{repository}.git"
+                    retry = ["git", "--exec-path=" + str(Path(native).parent), "-c", "include.path=" + str(config),
+                             "-c", "credential.helper=", "-c", "credential.interactive=false", "remote-https", name, loopback]
+                    status = resume_transport(retry, setup, command,
+                                              env={**os.environ, "GIT_ALLOW_PROTOCOL": "http", "GIT_TERMINAL_PROMPT": "0"})
+                    if status and denied:
+                        print(f"For private access to {repository}, check GitHub sign-in on the managing host "
+                              "and the GitHub App installation and Contents: read permission on the repository.", file=sys.stderr)
+                    return status
+            sys.stderr.buffer.write(reason)
+            return status
+        with lock:
+            sys.stderr.buffer.write(pending)
+            sys.stderr.buffer.flush()
+            pending = None
+        status = finish_transport(child)
+        reader.join()
+        return status
 
 
 def main(config, manager=None, app=None):
     os.umask(0o077)
     with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
         server.authorization = "Bearer " + secrets.token_hex(32)
-        server.repositories = {}
         server.manager = manager
         server.app = app
-        server.config = config
+        server.host_root = config.parent
         server.credential_lock = threading.Lock()
         server.credentials = queue.Queue()
         threading.Thread(target=server.serve_forever, daemon=True).start()
+        native_dir = Path(subprocess.check_output(["/usr/bin/git", "--exec-path"], text=True).strip())
+        install_transport(config, native_dir)
+        publish(config, server.server_port, server.authorization, manager is not None)
+        print("ready", flush=True)
         for line in sys.stdin:
-            message = json.loads(line)
-            if "credential" in message:
-                server.credentials.put(message["credential"])
-                continue
-            names = {n for n in message["repositories"] if REPOSITORY.fullmatch(n)
-                     and all(part not in (".", "..") for part in n.split("/"))}
-            server.repositories = {n.lower(): n for n in names}
-            publish(config, server.server_port, server.authorization, names, server.manager)
-            print("ready", flush=True)
+            server.credentials.put(json.loads(line)["credential"])
 
 
 if __name__ == "__main__":
     if sys.argv[1] == "--remote":
-        remote(Path(sys.argv[2]), *sys.argv[3:])
+        sys.exit(remote(Path(sys.argv[2]), *sys.argv[3:]))
     else:
         main(Path(sys.argv[1]), *sys.argv[2:])

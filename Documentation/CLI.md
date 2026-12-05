@@ -159,13 +159,11 @@ directory the host read.
 On a Mac that runs its own service, use `host status --local` to query that
 service.
 
-## Manage private package access
+## Fetch private Swift packages
 
-Use `host settings package-access list`, `add OWNER/REPO`, and
-`remove OWNER/REPO` to edit the managing host’s grants. The host and its
-paired dashboard show the same grants under **Private Package Access** in
-Settings. See [Private SwiftPM dependencies](NativeHost.md#private-swiftpm-dependencies)
-for GitHub App permissions and examples.
+Sign in to GitHub on the host and grant the GitHub App read access to the
+dependency on GitHub. Builds, tests, and workflows use that access automatically.
+See [Private SwiftPM dependencies](NativeHost.md#private-swiftpm-dependencies).
 
 ## Install the agent skill
 

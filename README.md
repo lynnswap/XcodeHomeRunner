@@ -9,7 +9,7 @@ job to an available runner and sends the results back to your Mac.
   A single Mac can host and run jobs.
 - [Connect a host to GitHub](Documentation/NativeHost.md#connect-github) to use
   its Macs as self-hosted Actions runners.
-- [Allow private Swift packages](Documentation/NativeHost.md#private-swiftpm-dependencies)
+- [Fetch private Swift packages with the host’s GitHub sign-in](Documentation/NativeHost.md#private-swiftpm-dependencies)
   for jobs on a host and its runners.
 - [Use XcodeRunnerKit from Swift](Sources/XcodeRunnerKit/README.md) to run
   Xcode locally from your own macOS tool.

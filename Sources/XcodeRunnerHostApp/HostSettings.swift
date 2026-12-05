@@ -308,7 +308,6 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
     /// Whether the Mac reports its build service. One that runs a version without the setting can have one saved.
     var reportsBuildService: Bool { buildServiceIsMissing != nil }
     let buildServiceError: String?
-    let packageRouting: PackageRouting?
     let jobOptions: HostJobOptions?
     let jobOptionsReadError: String?
     let canApplyPoolConfiguration: Bool
@@ -343,7 +342,6 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
         savedBuildService = settings.savedBuildService
         buildServiceIsMissing = settings.savedBuildServiceIsMissing
         buildServiceError = settings.buildServiceError
-        packageRouting = settings.github.packageRouting
         jobOptions = settings.jobOptions
         jobOptionsReadError = settings.jobOptionsReadError
         canApplyPoolConfiguration = settings.canApplyPoolConfiguration
@@ -387,13 +385,11 @@ enum RunnerSetting {
 
 @MainActor @Observable
 final class HostSettingsDraft {
-    enum Field { case jobOptions, repositories, packageAccess }
+    enum Field { case jobOptions, repositories }
 
     let save = SettingsSave<Field>()
     var jobOptions: HostJobOptions.Edits = [:]
     var jobOptionsError: String?
-    var packageAccessEdits: [PackageAccessEdit] = []
-    var packageAccessError: String?
 
     func saveJobOptions(using write: (HostJobOptions.Edits) async throws -> Void) async {
         let edits = jobOptions
@@ -404,18 +400,6 @@ final class HostSettingsDraft {
         } catch { jobOptionsError = error.localizedDescription }
     }
 
-    func savePackageAccess(using write: ([PackageAccessEdit]) async throws -> Void) async {
-        let edits = packageAccessEdits
-        do {
-            try await write(edits)
-            if packageAccessEdits == edits { packageAccessEdits = [] }
-            packageAccessError = nil
-        } catch {
-            // Replaying an unacknowledged edit could undo a newer grant or revocation made on the host.
-            if error is UnconfirmedPackageAccessSave, packageAccessEdits == edits { packageAccessEdits = [] }
-            packageAccessError = error.localizedDescription
-        }
-    }
 }
 
 @MainActor @Observable

@@ -138,12 +138,7 @@ final class HostManagement {
                         } else {
                             try await reply(.activity(await settings.resourceHistory.samples(after: clock)))
                         }
-                    case .packageAccess(let change):
-                        guard role == .dashboard, let settings = await self.settings else {
-                            return try await reply(.refused("Edit package access on the managing host."))
-                        }
-                        try await reply(await settings.github.changePackageAccess(change))
-                    case .runnerAdmission, .packageGrants, .fetchPackage, .packageData, .packageEnd:
+                    case .runnerAdmission, .fetchPackage, .packageData, .packageEnd:
                         try await reply(.refused("Use the managing host’s package service."))
                     case .runnerSlots:
                         guard let settings = await self.settings else {
@@ -151,14 +146,6 @@ final class HostManagement {
                             return
                         }
                         try await reply(.runnerSlots(await settings.readRunnerSlots()))
-                    case .syncPackageRepositories(let names):
-                        guard role == .manager, let settings = await self.settings else {
-                            return try await reply(.refused("Only the managing host can supply package repositories."))
-                        }
-                        do {
-                            try await settings.github.routePackages(names, from: pairing.id)
-                            try await reply(.settings(await HostSettingsReport(settings)))
-                        } catch { try await reply(.refused(error.localizedDescription)) }
                     case .syncJobOptions(let options):
                         guard role == .manager, let settings = await self.settings else {
                             try await reply(.refused("Only the managing host can supply job defaults."))

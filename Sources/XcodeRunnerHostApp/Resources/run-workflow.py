@@ -27,12 +27,14 @@ def run(engine, checkout, output, file, event, repository, sha, ref, base, prese
         for key in ('DEVELOPER_DIR', 'XCODE_RUNNER_HOST_ROOT', 'XCODE_RUNNER_HOST_STORAGE_DIRECTORY', 'XCODE_RUNNER_HOST_EXECUTABLE'):
             if key in os.environ:
                 env[key] = os.environ[key]
-        # Forward only the host's package configuration into this isolated Actions environment.
         if 'XCODE_RUNNER_HOST_ROOT' in env:
-            for prefix in ('', 'TEST_RUNNER_'):
-                env[prefix + 'GIT_CONFIG_COUNT'] = '1'
-                env[prefix + 'GIT_CONFIG_KEY_0'] = 'include.path'
-                env[prefix + 'GIT_CONFIG_VALUE_0'] = str(Path(env['XCODE_RUNNER_HOST_ROOT']) / 'github-packages.gitconfig')
+            helpers = str(Path(env['XCODE_RUNNER_HOST_ROOT']) / 'package-git-core')
+            git_path = str(Path(helpers).with_name('package-git-bin')) + ':' + env['PATH']
+            for key in ('GIT_EXEC_PATH', 'TEST_RUNNER_GIT_EXEC_PATH'):
+                if os.environ.get(key) == helpers:
+                    env[key] = helpers
+                    path_key = key.removesuffix("GIT_EXEC_PATH") + "PATH"
+                    env[path_key] = git_path
         if plan:
             env['XCODE_RUNNER_PLAN'] = '1'
         if 'XCODE_RUNNER_HOST_ROOT' in env:
