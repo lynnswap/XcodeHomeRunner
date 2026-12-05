@@ -7,10 +7,20 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"strconv"
 	"sync"
 	"syscall"
 	"time"
 )
+
+func init() {
+	const slotDescriptor = "XCODE_RUNNER_WORKFLOW_SLOT_FD"
+	if fd, err := strconv.Atoi(os.Getenv(slotDescriptor)); err == nil {
+		// A detached process started by a step can outlive the workflow.
+		syscall.CloseOnExec(fd)
+		os.Unsetenv(slotDescriptor)
+	}
+}
 
 // A step owns a process group. xcode-runner handles TERM by stopping its Xcode group.
 type nativeStepGroups struct {

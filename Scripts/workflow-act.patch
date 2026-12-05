@@ -191,6 +191,26 @@
 -	}
 -	return err
 +	return e.nativeGroups.run(ctx, cmd)
+@@ -443,0 +403 @@
++		"arm64":   "ARM64",
+@@ -464,6 +424,11 @@
+-	return map[string]interface{}{
+-		"os":         goOsToActionOs(runtime.GOOS),
+-		"arch":       goArchToActionArch(runtime.GOARCH),
+-		"temp":       e.TmpDir,
+-		"tool_cache": e.ToolCache,
+-	}
++	runner := map[string]interface{}{
++		"os":          goOsToActionOs(runtime.GOOS),
++		"arch":        goArchToActionArch(runtime.GOARCH),
++		"temp":        e.TmpDir,
++		"tool_cache":  e.ToolCache,
++		"environment": "self-hosted",
++	}
++	if name := os.Getenv("XCODE_RUNNER_WORKFLOW_RUNNER_NAME"); name != "" {
++		runner["name"] = name
++	}
++	return runner
 --- a/pkg/runner/job_executor.go
 +++ b/pkg/runner/job_executor.go
 @@ -3,0 +4 @@
