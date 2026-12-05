@@ -363,9 +363,6 @@ public struct XcodeRunner: Sendable {
 
     /// Creates a user-only directory without creating missing ancestors.
     ///
-    /// Running at execution time, after any wait for a pool slot, this fails the
-    /// operation when a removable volume holding the parent has gone, instead of
-    /// recreating its folders on the startup volume.
     private static func pathArgument(_ option: String, in arguments: [String], from directory: URL) -> URL? {
         for index in arguments.indices.reversed() {
             let argument = arguments[index]
@@ -379,6 +376,9 @@ public struct XcodeRunner: Sendable {
         return nil
     }
 
+    /// Running at execution time, after any wait for a pool slot, this fails the
+    /// operation when a removable volume holding the parent has gone, instead of
+    /// recreating its folders on the startup volume.
     fileprivate static func createDirectory(_ url: URL, ifMissing: Bool) throws {
         guard mkdir(url.path(percentEncoded: false), 0o700) != 0 else { return }
         let code = errno

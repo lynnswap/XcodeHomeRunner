@@ -109,8 +109,9 @@ struct BuildOptions: ParsableArguments {
         )
         request.derivedDataDirectory = derivedData.map(Self.url)
         let dashboardCheckout = host == nil ? nil : processEnvironment["XCODE_RUNNER_DASHBOARD_CHECKOUT"]
-        let dashboardNamespace = dashboardCheckout != nil || host?.isWorkflow == true
-            ? processEnvironment["XCODE_RUNNER_DASHBOARD_CACHE_NAMESPACE"] : nil
+        let isDashboardJob = dashboardCheckout != nil || host?.isWorkflow == true
+        let dashboardNamespace = isDashboardJob ? processEnvironment["XCODE_RUNNER_DASHBOARD_CACHE_NAMESPACE"] : nil
+        let usesRepositoryMapping = isDashboardJob ? dashboardNamespace.flatMap(Int.init) != nil : host != nil
         let checkoutRoot = (dashboardCheckout ?? processEnvironment["GITHUB_WORKSPACE"]).map(Self.url)
         let cache: CompilationCache?
         if let compilationCache {
@@ -131,8 +132,7 @@ struct BuildOptions: ParsableArguments {
         if var cache {
             cache.enablesDiagnosticRemarks = cacheDiagnostics
             cache.mapsSourceDirectory = mapSourceDirectory == true
-            if mapSourceDirectory == nil, host != nil,
-               dashboardNamespace.map({ Int($0) != nil }) ?? (dashboardCheckout == nil && host?.isWorkflow == false) {
+            if mapSourceDirectory == nil, usesRepositoryMapping {
                 cache.repositoryRoot = checkoutRoot
             }
             cache.prefixMappings = try Self.assignments(prefixMappings).sorted(by: { $0.key < $1.key }).map {

@@ -13,8 +13,7 @@ struct Checkout: Equatable, Sendable {
     let root: URL
     /// The directory inside the checkout that the command ran in, or an empty string for `root`.
     let directory: String
-    /// Identifies the checkout's repository. Every worktree of a repository has the same value, so a host unpacks
-    /// them at one path and their builds share compiler cache entries.
+    /// Identifies the local Git repository. Its worktrees share a workspace allocation key on the host.
     let repository: String
     /// The repository's folder name.
     let name: String

@@ -40,8 +40,9 @@ let package = Package(name: "FixtureDependency",
                        cwd=dependency, check=True, capture_output=True)
     package = root / "template/BuildProbe"
     shutil.copytree(REPO / "Tests/Fixtures/BuildProbe", package, ignore=shutil.ignore_patterns(".build", ".swiftpm"))
+    location = json.dumps(str(dependency), ensure_ascii=False)
     replace(package / "Package.swift", "    targets: [",
-            f'    dependencies: [.package(url: "{dependency.as_uri()}", from: "1.0.0")],\n    targets: [')
+            f'    dependencies: [.package(url: {location}, from: "1.0.0")],\n    targets: [')
     replace(package / "Package.swift", 'dependencies: ["BuildProbe"]',
             'dependencies: ["BuildProbe", "FixtureDependency"]')
     replace(package / "Tests/BuildProbeTests/BuildProbeTests.swift", "import BuildProbe",
@@ -59,7 +60,9 @@ let package = Package(name: "FixtureDependency",
                     "--maximum-concurrent-jobs", "2"], check=True, capture_output=True)
     environment = {**os.environ, "XCODE_RUNNER_HOST_ROOT": str(host),
                    "XCODE_RUNNER_HOST_STORAGE_DIRECTORY": str(storage)}
-    for key in ("XCODE_RUNNER_GITHUB_JOB", "XCODE_RUNNER_WORKFLOW_DIRECTORY", "XCODE_RUNNER_REMOTE_OPERATION_LEASE",
+    # Use the same Xcode build service in every job, including a clean workflow environment.
+    for key in ("XCBBUILDSERVICE_PATH", "SWBBUILDSERVICE_PATH", "XCODE_RUNNER_GITHUB_JOB",
+                "XCODE_RUNNER_WORKFLOW_DIRECTORY", "XCODE_RUNNER_REMOTE_OPERATION_LEASE",
                 "XCODE_RUNNER_DASHBOARD_CACHE_NAMESPACE", "XCODE_RUNNER_DASHBOARD_CHECKOUT", "XCODE_RUNNER_PACKAGE_WORKSPACES"):
         environment.pop(key, None)
 
@@ -101,9 +104,10 @@ let package = Package(name: "FixtureDependency",
         assert str(storage / "CompilationCache" / repository) in log, name
         if test_mode:
             assert "Test controlledPayload() passed" in log, log[-4000:]
-        counts = {"name": name, "hitNotes": log.lower().count("replay cache hit"),
-                  "missNotes": log.lower().count("replay cache miss")}
-        return counts
+        lines = log.splitlines()
+        return {"name": name, "hitNotes": log.lower().count("replay cache hit"),
+                "missNotes": log.lower().count("replay cache miss"),
+                "hits": lines.count("Cache hit"), "misses": lines.count("Cache miss")}
 
     actions = run("actions-explicit", work / "actions" / "checkout", "101", "actions", legacy=True)
     dashboard = run("dashboard-test", work / "Remote" / "clone1" / "1" / "Checkout", "101", "direct",

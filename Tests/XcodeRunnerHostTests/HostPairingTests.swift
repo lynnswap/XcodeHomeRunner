@@ -1221,6 +1221,7 @@ struct HostPairingTests {
         echo "arguments: $*"
         echo "cache namespace: $XCODE_RUNNER_DASHBOARD_CACHE_NAMESPACE"
         echo "checkout root: $XCODE_RUNNER_DASHBOARD_CHECKOUT"
+        echo "host storage: $XCODE_RUNNER_HOST_STORAGE_DIRECTORY"
         echo "directory: $PWD"
         echo "folder: $(basename "$(dirname "$PWD")")"
         echo "files: $(find .. \( -type f -o -type l \) | sort | tr '\n' ' ')"
@@ -1974,7 +1975,8 @@ struct HostPairingTests {
         try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
         let worker = managedMac(named: "Runner", at: root.appending(path: "Runner"), operationTool: try operationTool(at: root),
                                 operationKeepaliveTimeout: .seconds(9))
-        worker.storageDidBecomeAvailable(try worker.installation.initializeStorage())
+        let workerStorage = try worker.installation.initializeStorage()
+        worker.storageDidBecomeAvailable(workerStorage)
         try await host.pool.configure(maximumConcurrentJobs: 1)
         try await worker.pool.configure(maximumConcurrentJobs: 1)
         let paired = try await pair(host.managedMacs, with: worker.management)
@@ -2024,7 +2026,7 @@ struct HostPairingTests {
                            "Checkout sent. Waiting for Runner to start", "Running on Runner"])
         #expect(progress.text.contains("Waiting for an eligible slot ("))
         #expect(!received.text.contains("Running on Runner"))
-        #expect(received.text.contains(worker.installation.homeDirectory.path(percentEncoded: false)))
+        #expect(received.text.contains("host storage: \(workerStorage.directory.path(percentEncoded: false))"))
         #expect(received.text.contains("files: ../changed ../committed ../link ../untracked "))
         #expect(received.text.contains("contents: changed"))
         #expect(received.text.contains("cache namespace: 101"))
@@ -2039,7 +2041,7 @@ struct HostPairingTests {
             automatic: true
         ) { rerouted.append($0) }
         #expect(nextStatus == 3)
-        #expect(rerouted.text.contains(worker.installation.homeDirectory.path(percentEncoded: false)))
+        #expect(rerouted.text.contains("host storage: \(workerStorage.directory.path(percentEncoded: false))"))
 
         host.setPaused(true)
         let testing = Output()

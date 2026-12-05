@@ -124,14 +124,13 @@ share `CompilationCache/<repository-ID>` when the host recognizes the
 dashboard checkout's GitHub remote. The runner prefers a GitHub `origin`
 and otherwise uses the only GitHub repository named by the remotes. If the
 host cannot identify the repository, it keeps a cache for that dashboard's
-local Git repository.
-Each job keeps its own build directory.
+local Git repository. DerivedData is per operation by default.
 
 For known repositories, the CLI maps the checkout and Swift package checkouts
 to `/^xcodeRunnerRepository` and `/^xcodeRunnerPackages`. Existing
-`--prefix-mapping` values for those paths take precedence. The projects,
-toolchain, destination architecture and compiler inputs must agree for the
-jobs to reuse results. Use `--cache-diagnostics` to see hits and misses.
+`--prefix-mapping` values for those paths take precedence. The Xcode build
+service, toolchain, destination architecture and other compiler inputs must
+agree for the jobs to reuse results. Use `--cache-diagnostics` to see hits and misses.
 
 Mapped paths also appear in debug information, coverage, `#filePath` and
 `__FILE__`. A test that opens a source file can read the live checkout root
