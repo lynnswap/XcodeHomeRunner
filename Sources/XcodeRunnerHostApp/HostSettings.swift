@@ -531,7 +531,8 @@ final class HostSettingsModel: HostSettingsDisplay {
         installation: HostInstallation, github: GitHubHostSettings? = nil,
         management: HostManagement? = nil, managedMacs: PairedMacs? = nil,
         installedXcodes: @escaping @Sendable () -> [InstalledXcode] = InstalledXcode.installed,
-        operationTool: URL = Bundle.main.bundleURL.appending(path: "Contents/Helpers/xcode-runner")
+        operationTool: URL = Bundle.main.bundleURL.appending(path: "Contents/Helpers/xcode-runner"),
+        operationKeepaliveTimeout: Duration = RemoteOperation.keepaliveTimeout
     ) {
         self.installation = installation
         self.isPaused = installation.isPaused()
@@ -542,7 +543,8 @@ final class HostSettingsModel: HostSettingsDisplay {
             store: KeychainSecretStore.managingHost(hostRoot: installation.hostRoot), name: HostPane.macName
         )
         self.management = hostManagement
-        self.operations = RemoteOperations(installation: installation, tool: operationTool, runnerName: hostManagement.name)
+        self.operations = RemoteOperations(installation: installation, tool: operationTool, runnerName: hostManagement.name,
+                                           keepaliveTimeout: operationKeepaliveTimeout)
         self.github = github ?? GitHubHostSettings(detectEnvironment: { installation in
             let owner = await hostManagement.manager?.id
             let defaults = try installation.jobOptionsRecord().options(managedBy: owner)

@@ -1,7 +1,10 @@
 import CryptoKit
+import Darwin
 import Foundation
 import Network
+import OSLog
 import Subprocess
+import Synchronization
 import XcodeRunnerHostSupport
 import XcodeRunnerKit
 
@@ -22,6 +25,8 @@ final class RemoteOperations {
     /// The command-line tool that jobs on this Mac use.
     private let tool: URL
     private let runnerName: String
+    private let keepaliveTimeout: Duration
+    private nonisolated static let logger = Logger(subsystem: "lynnpd.xcodehomerunner", category: "Dashboard operation")
     /// The storage that jobs use, once the host prepared it.
     var storage: HostInstallation.Storage?
     let timeline: GitHubJobTimeline
@@ -49,11 +54,12 @@ final class RemoteOperations {
     private var pending: [PendingID: Pending] = [:]
     private let operationStorage: RemoteOperationStorage
 
-    init(installation: HostInstallation, tool: URL, runnerName: String) {
+    init(installation: HostInstallation, tool: URL, runnerName: String, keepaliveTimeout: Duration = RemoteOperation.keepaliveTimeout) {
         self.installation = installation
         timeline = GitHubJobTimeline(logsDirectory: installation.logsDirectory.deletingLastPathComponent())
         self.tool = tool
         self.runnerName = runnerName
+        self.keepaliveTimeout = keepaliveTimeout
         self.operationStorage = RemoteOperationStorage(records: installation.hostRoot.appending(path: "RemoteOperationCleanup"))
     }
 
@@ -150,6 +156,34 @@ final class RemoteOperations {
         /// The dashboard has every event, or it left.
         case acknowledged(Result<Void, any Error>)
         case ran(Result<Void, any Error>)
+        case cleaned([String])
+    }
+
+    private func recordStop(_ operation: RemoteOperation, workload: RunnerWorkload, output: URL, reason: String) {
+        timeline.record(.init(event: .dashboardOperationStopped, workload: workload.rawValue,
+                              jobID: UUID(uuidString: output.lastPathComponent), submissionID: operation.submission?.id,
+                              outcome: .cancelled, reason: reason))
+    }
+
+    private func cleanInBackground(
+        _ folders: RemoteOperationStorage.Allocation, workflowMayHaveStarted: Bool = false
+    ) -> AsyncStream<[String]> {
+        let (finished, result) = AsyncStream<[String]>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        // The operation can release its reservation even if the deletion is still in progress.
+        Task { [operationStorage] in
+            let warnings = await operationStorage.finish(folders, workflowMayHaveStarted: workflowMayHaveStarted)
+            for warning in warnings { print(warning) }
+            result.yield(warnings)
+            result.finish()
+        }
+        return finished
+    }
+
+    private func stopProcesses(_ processes: OperationProcesses, output: URL) async {
+        let failures = await processes.stopRemaining()
+        if failures > 0 {
+            Self.logger.error("Could not stop \(failures) tracked dashboard job processes for \(output.lastPathComponent, privacy: .public).")
+        }
     }
 
     /// Receives a checkout, runs the operation in it, and sends its output, exit status, log, and result bundle. A
@@ -161,7 +195,8 @@ final class RemoteOperations {
     ///   - next: Waits for the dashboard's next message.
     ///   - reply: Sends an event or a refusal to the dashboard.
     func run(
-        _ operation: RemoteOperation, for dashboard: HostPairing.ID, slot: Int32? = nil, labels: [String] = [], workflowXcode: String? = nil,
+        _ operation: RemoteOperation, for dashboard: HostPairing.ID, workload: RunnerWorkload, slot: Int32? = nil,
+        labels: [String] = [], workflowXcode: String? = nil,
         next: @escaping @Sendable () async throws -> HostLinkRequest,
         reply: @escaping @Sendable (HostLinkReply) async throws -> Void
     ) async throws {
@@ -221,30 +256,42 @@ final class RemoteOperations {
         if workflowScript != nil { hostEnvironment["XCODE_RUNNER_REMOTE_OPERATION_FD"] = String(descriptor) }
         let environment = hostEnvironment
         let runner = slot.map { _ in runnerName }
-        do {
-            try await reply(.operation(.accepted(
-                checkoutDirectory: checkout.path(percentEncoded: false), outputDirectory: output.path(percentEncoded: false), runner: runner
-            )))
-        } catch {
-            for message in await operationStorage.finish(folders) { print(message) }
-            throw error
+        let contact = DashboardContact(timeout: keepaliveTimeout)
+        let receive: @Sendable () async throws -> HostLinkRequest = {
+            guard operation.supportsKeepalive == true else { return try await next() }
+            return try await contact.receive(next, reply: reply)
         }
         do {
-            try await Self.receiveCheckout(into: checkout, archive: folder.appending(path: "files.tar"), lease: descriptor, next: next)
-            try await operationStorage.recordWorkflowStart(folders)
+            try await reply(.operation(.accepted(
+                checkoutDirectory: checkout.path(percentEncoded: false), outputDirectory: output.path(percentEncoded: false),
+                runner: runner, keepalive: operation.supportsKeepalive
+            )))
+        } catch {
+            recordStop(operation, workload: workload, output: output, reason: Self.stopReason(for: error))
+            _ = cleanInBackground(folders)
+            throw error
+        }
+        let archive = folder.appending(path: "files.tar")
+        do {
+            try await Self.receiveCheckout(into: checkout, archive: archive, next: receive)
         } catch let left as DashboardLeft {
-            for message in await operationStorage.finish(folders) { print(message) }
+            recordStop(operation, workload: workload, output: output, reason: Self.stopReason(for: left.reason))
+            _ = cleanInBackground(folders)
             throw left.reason
         } catch {
             let leftovers = await operationStorage.finish(folders)
             try await reply(.refused(([error.localizedDescription] + leftovers).joined(separator: " ")))
             return
         }
+        let processes = OperationProcesses()
+        let monitor = Task { await processes.observe() }
+        defer { monitor.cancel() }
         try await withThrowingTaskGroup(of: Step.self) { group in
-            // The dashboard sends nothing more until it has every event, so this ends first only when it leaves.
+            defer { group.cancelAll() }
+            // Only the final acknowledgement or loss of contact ends this reader.
             group.addTask {
                 do {
-                    guard case .operation(.received) = try await next() else { throw HostLinkError.unexpectedReply }
+                    guard case .operation(.received) = try await receive() else { throw HostLinkError.unexpectedReply }
                     return .acknowledged(.success(()))
                 } catch {
                     return .acknowledged(.failure(error))
@@ -252,37 +299,95 @@ final class RemoteOperations {
             }
             group.addTask {
                 do {
+                    try await Self.unpackCheckout(at: checkout, archive: archive, lease: descriptor)
+                    if folders.isWorkflow {
+                        try await self.operationStorage.recordWorkflowStart(folders)
+                    }
+                    try Task.checkCancellation()
                     try await Self.execute(
                         operation, in: checkout, output: output, tool: executable, arguments: arguments, environment: environment,
-                        slot: operation.workflow == nil ? slot : nil, lease: descriptor, runner: runner, reply: reply
+                        slot: operation.workflow == nil ? slot : nil, lease: descriptor, runner: runner, processes: processes, reply: reply
                     )
                     return .ran(.success(()))
                 } catch {
                     return .ran(.failure(error))
                 }
             }
+            let command: Result<Void, any Error>
             switch try await group.next() {
-            case .acknowledged(let result):
+            case .acknowledged(let acknowledgement):
+                let error = Self.failureBeforeFinishing(acknowledgement)
+                recordStop(operation, workload: workload, output: output, reason: Self.stopReason(for: error))
+                await processes.snapshot()
                 group.cancelAll()
                 // The command ends before its files are removed.
                 _ = try await group.next()
-                for message in await operationStorage.finish(folders, workflowMayHaveStarted: true) { print(message) }
-                try result.get()
-                throw HostLinkError.unexpectedReply
+                monitor.cancel()
+                await stopProcesses(processes, output: output)
+                _ = cleanInBackground(folders, workflowMayHaveStarted: await processes.started)
+                throw error
             case .ran(let result):
-                let leftovers = await operationStorage.finish(folders, workflowMayHaveStarted: true)
-                switch result {
-                case .success:
-                    for message in leftovers { print(message) }
-                    let warning = leftovers.isEmpty ? nil : leftovers.joined(separator: " ")
-                    try await reply(.operation(.finished(cleanupWarning: warning)))
-                case .failure(let error):
-                    try await reply(.refused(([error.localizedDescription] + leftovers).joined(separator: " ")))
-                }
-                _ = try await group.next()
-            case nil:
-                break
+                command = result
+            default:
+                throw HostLinkError.unexpectedReply
             }
+
+            let workflowMayHaveStarted = await processes.started
+            if case .failure(let error) = command {
+                monitor.cancel()
+                await stopProcesses(processes, output: output)
+                if let left = error as? DashboardLeft {
+                    let reason = contact.expired ? "keepaliveExpired" : Self.stopReason(for: left.reason)
+                    recordStop(operation, workload: workload, output: output, reason: reason)
+                    _ = cleanInBackground(folders, workflowMayHaveStarted: workflowMayHaveStarted)
+                    throw left.reason
+                }
+            }
+            let cleanup = cleanInBackground(folders, workflowMayHaveStarted: workflowMayHaveStarted)
+            group.addTask { .cleaned(await cleanup.first(where: { _ in true }) ?? []) }
+            do {
+                let warnings: [String]
+                switch try await group.next() {
+                case .acknowledged(let acknowledgement):
+                    throw Self.failureBeforeFinishing(acknowledgement)
+                case .cleaned(let messages):
+                    warnings = messages
+                default:
+                    throw HostLinkError.unexpectedReply
+                }
+                switch command {
+                case .success:
+                    let warning = warnings.isEmpty ? nil : warnings.joined(separator: " ")
+                    try await reply(.operation(.finished(cleanupWarning: warning)))
+                    guard case .acknowledged(let acknowledgement) = try await group.next() else {
+                        throw HostLinkError.unexpectedReply
+                    }
+                    try acknowledgement.get()
+                case .failure(let error):
+                    try await reply(.refused(([error.localizedDescription] + warnings).joined(separator: " ")))
+                }
+            } catch {
+                recordStop(operation, workload: workload, output: output, reason: Self.stopReason(for: error))
+                monitor.cancel()
+                await stopProcesses(processes, output: output)
+                throw error
+            }
+        }
+    }
+
+    private nonisolated static func failureBeforeFinishing(_ result: Result<Void, any Error>) -> any Error {
+        switch result {
+        case .success: HostLinkError.unexpectedReply
+        case .failure(let error): error
+        }
+    }
+
+    private nonisolated static func stopReason(for error: any Error) -> String {
+        switch error {
+        case HostLinkError.timedOut: "keepaliveExpired"
+        case HostLinkError.unexpectedReply: "unexpectedMessage"
+        case is CancellationError: "connectionCancelled"
+        default: "connectionLost"
         }
     }
 
@@ -304,11 +409,11 @@ final class RemoteOperations {
         }
     }
 
-    /// Saves the archive that the dashboard sends until `filesEnd`, and unpacks it.
+    /// Saves the archive that the dashboard sends until `filesEnd`.
     ///
     /// Throws `DashboardLeft` when the connection ends first, and otherwise why this Mac could not keep the files.
     @concurrent private nonisolated static func receiveCheckout(
-        into checkout: URL, archive: URL, lease: Int32, next: @Sendable () async throws -> HostLinkRequest
+        into checkout: URL, archive: URL, next: @Sendable () async throws -> HostLinkRequest
     ) async throws {
         var saving: Result<FileHandle, any Error>
         do {
@@ -339,6 +444,9 @@ final class RemoteOperations {
         } catch {
             throw RemoteOperationFailure("\(HostPane.macName) could not save the checkout: \(error.localizedDescription)")
         }
+    }
+
+    @concurrent private nonisolated static func unpackCheckout(at checkout: URL, archive: URL, lease: Int32) async throws {
         var options = PlatformOptions()
         options.inheritRemoteOperation(lease)
         let unpacking = try await Subprocess.run(
@@ -401,7 +509,7 @@ final class RemoteOperations {
     /// Runs the command in the checkout and sends its output, its exit status, and its log and result bundles.
     @concurrent private nonisolated static func execute(
         _ operation: RemoteOperation, in checkout: URL, output: URL, tool: URL, arguments: [String], environment: [String: String], slot: Int32?,
-        lease: Int32, runner: String?, reply: @Sendable (HostLinkReply) async throws -> Void
+        lease: Int32, runner: String?, processes: OperationProcesses, reply: @escaping @Sendable (HostLinkReply) async throws -> Void
     ) async throws {
         var options = PlatformOptions()
         // Asked to end, the tool stops its build, returns its Simulator, and frees its place in the job limit.
@@ -413,6 +521,10 @@ final class RemoteOperations {
         // The archive has no folders without files, and the dashboard's current directory can be one.
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let command: ExecutionResult<Void, SequenceOutput, CombinedErrorOutput>
+        let send: @Sendable (RemoteOperationEvent) async throws -> Void = { event in
+            do { try await reply(.operation(event)) }
+            catch { throw DashboardLeft(reason: error) }
+        }
         do {
             command = try await Subprocess.run(
                 .path(.init(tool.path(percentEncoded: false))), arguments: .init(arguments),
@@ -422,15 +534,18 @@ final class RemoteOperations {
                 workingDirectory: .init(directory.path(percentEncoded: false)),
                 platformOptions: options, input: .none, output: .sequence, error: .combinedWithOutput
             ) { execution in
+                await processes.watch(execution.processIdentifier.value)
+                try Task.checkCancellation()
                 if let runner {
                     // Earlier dashboards still get the original text announcement.
                     let line = operation.workflow?.output == .json ? Data() : Data("Running on \(runner)\n".utf8)
-                    try await reply(.operation(.output(line, startedOn: runner)))
+                    try await send(.output(line, startedOn: runner))
                 }
                 for try await buffer in execution.standardOutput {
-                    try await reply(.operation(.output(buffer.withUnsafeBytes { Data($0) })))
+                    try await send(.output(buffer.withUnsafeBytes { Data($0) }))
                 }
             }
+            try Task.checkCancellation()
         } catch let error as SubprocessError {
             // The error names the tool or the directory that is missing.
             throw RemoteOperationFailure("\(HostPane.macName) could not start the operation: \(error)")
@@ -439,7 +554,7 @@ final class RemoteOperations {
         case .exited(let code): code
         case .signaled(let signal): 128 + signal
         }
-        try await reply(.operation(.exited(status)))
+        try await send(.exited(status))
         // The tool keeps each operation's log and result bundles in a folder that it names, beside its build products.
         var results: [String] = []
         for job in try FileManager.default.contentsOfDirectory(atPath: output.path(percentEncoded: false)) {
@@ -460,7 +575,7 @@ final class RemoteOperations {
             platformOptions: options, input: .none, output: .sequence, error: .discarded
         ) { execution in
             for try await buffer in execution.standardOutput {
-                try await reply(.operation(.results(buffer.withUnsafeBytes { Data($0) })))
+                try await send(.results(buffer.withUnsafeBytes { Data($0) }))
             }
         }
         guard archive.terminationStatus.isSuccess else {
@@ -468,6 +583,136 @@ final class RemoteOperations {
         }
     }
 
+}
+
+private final class DashboardContact: Sendable {
+    private let timeout: Duration
+    private let timedOut = Mutex(false)
+
+    init(timeout: Duration) { self.timeout = timeout }
+
+    var expired: Bool { timedOut.withLock { $0 } }
+
+    func receive(
+        _ next: @escaping @Sendable () async throws -> HostLinkRequest,
+        reply: @escaping @Sendable (HostLinkReply) async throws -> Void
+    ) async throws -> HostLinkRequest {
+        while true {
+            let message = try await withThrowingTaskGroup(of: HostLinkRequest.self) { group in
+                group.addTask { try await next() }
+                group.addTask {
+                    try await Task.sleep(for: self.timeout)
+                    self.timedOut.withLock { $0 = true }
+                    // Cancelling the pending receive closes the connection. Send the reason first if it is still usable.
+                    try? await HostLink.within(.seconds(1)) {
+                        try await reply(.refused("Lost contact with the dashboard."))
+                    }
+                    throw HostLinkError.timedOut
+                }
+                let result = await group.nextResult()!
+                group.cancelAll()
+                if expired { throw HostLinkError.timedOut }
+                return try result.get()
+            }
+            // The dashboard's stdout can block while its keepalive task and TCP connection remain active.
+            if case .operation(.keepalive) = message { continue }
+            return message
+        }
+    }
+}
+
+/// Keep identities of observed descendants even after they leave the process group or are reparented.
+private actor OperationProcesses {
+    private struct ProcessIdentity: Equatable, Sendable {
+        let pid: pid_t
+        let seconds: UInt64
+        let microseconds: UInt64
+
+        static func read(_ pid: pid_t) -> (identity: Self, parent: pid_t)? {
+            var info = proc_bsdinfo()
+            let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+            guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size, info.pbi_uid == geteuid(),
+                  info.pbi_status != SZOMB else { return nil }
+            return (Self(pid: pid, seconds: info.pbi_start_tvsec, microseconds: info.pbi_start_tvusec),
+                    pid_t(info.pbi_ppid))
+        }
+
+        var isLive: Bool { Self.read(pid)?.identity == self }
+
+        func stop() {
+            var task = mach_port_name_t(MACH_PORT_NULL)
+            guard task_name_for_pid(mach_task_self_, pid, &task) == KERN_SUCCESS else { return }
+            defer { mach_port_deallocate(mach_task_self_, task) }
+
+            var token = audit_token_t()
+            let capacity = MemoryLayout<audit_token_t>.size / MemoryLayout<integer_t>.stride
+            var count = mach_msg_type_number_t(capacity)
+            let status = withUnsafeMutablePointer(to: &token) { pointer in
+                pointer.withMemoryRebound(to: integer_t.self, capacity: capacity) {
+                    task_info(task, task_flavor_t(TASK_AUDIT_TOKEN), $0, &count)
+                }
+            }
+            // Recheck ownership after getting the task port. The kernel checks the token again when signaling.
+            guard status == KERN_SUCCESS, count == capacity, isLive else { return }
+            _ = proc_signal_with_audittoken(&token, SIGKILL)
+        }
+
+        func children() -> [Self] {
+            let capacity = proc_listchildpids(pid, nil, 0)
+            guard capacity > 0 else { return [] }
+            // Allow room for children that were spawned between sizing and reading the list.
+            var ids = [pid_t](repeating: 0, count: Int(capacity) + 16)
+            let count = ids.withUnsafeMutableBytes { buffer in
+                proc_listchildpids(pid, buffer.baseAddress, Int32(buffer.count))
+            }
+            guard count > 0, isLive else { return [] }
+            return ids.prefix(Int(count)).compactMap { child in
+                guard let process = Self.read(child), process.parent == pid else { return nil }
+                return process.identity
+            }
+        }
+    }
+
+    private var tracked: [pid_t: ProcessIdentity] = [:]
+    private(set) var started = false
+
+    func watch(_ pid: pid_t) {
+        started = true
+        if let process = ProcessIdentity.read(pid) { tracked[pid] = process.identity }
+        snapshot()
+    }
+
+    func observe() async {
+        while !Task.isCancelled {
+            snapshot()
+            do { try await Task.sleep(for: .seconds(1)) } catch { return }
+        }
+    }
+
+    func snapshot() {
+        tracked = tracked.filter { $0.value.isLive }
+        var parents = Array(tracked.values)
+        while let parent = parents.popLast() {
+            for child in parent.children() where tracked[child.pid] != child {
+                tracked[child.pid] = child
+                parents.append(child)
+            }
+        }
+    }
+
+    func stopRemaining() async -> Int {
+        snapshot()
+        for process in tracked.values { process.stop() }
+        // This cleanup also runs from cancelled tasks. Give the kernel time to close any inherited leases.
+        let processes = Array(tracked.values)
+        return await Task.detached {
+            let deadline = ContinuousClock.now + .seconds(2)
+            while processes.contains(where: \.isLive), ContinuousClock.now < deadline {
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+            return processes.filter(\.isLive).count
+        }.value
+    }
 }
 
 private extension PlatformOptions {
@@ -905,6 +1150,7 @@ extension HostSettingsModel {
         var needsDownload = false
         var reasons: [String] = []
         var labels: [String] = []
+        var workload = operation.workload
         var workflowXcode: String?
         let reservation: HostExecutionPool.Reservation?
         do {
@@ -912,12 +1158,10 @@ extension HostSettingsModel {
             guard let storage = operations.storage else { throw RemoteOperationFailure("Storage unavailable.") }
             try await RemoteOperations.requireStorage(storage)
             let defaults = try optionsForJobs()
-            let workload: RunnerWorkload
             if let workflow = operation.workflow {
                 workflowXcode = try defaults.values(for: .environment)["DEVELOPER_DIR"] ?? installation.developerDirectory()?.path
                 (labels, workload) = try await operations.route(for: workflow, jobXcode: workflowXcode)
             } else {
-                workload = operation.workload
                 labels = []
                 let jobXcode = try defaults.values(for: .environment)["DEVELOPER_DIR"]
                 try await operation.checkDestination(savedXcode: installation.developerDirectory(), jobXcode: jobXcode, allowRuntimeDownload: allowRuntimeDownload)
@@ -944,11 +1188,13 @@ extension HostSettingsModel {
         if !busy { operations.clearLocalWaiter(key) }
         if let reservation {
             let matchedLabels = labels
+            let selectedWorkload = workload
             let selectedWorkflowXcode = workflowXcode
             do {
                 try await reservation.withDescriptor { descriptor in
                     guard await !self.isPaused else { throw HostAvailability.unavailable("Paused.") }
-                    try await self.operations.run(operation, for: dashboard, slot: descriptor, labels: matchedLabels, workflowXcode: selectedWorkflowXcode, next: next, reply: { answer in
+                    try await self.operations.run(operation, for: dashboard, workload: selectedWorkload, slot: descriptor,
+                                                  labels: matchedLabels, workflowXcode: selectedWorkflowXcode, next: next, reply: { answer in
                         if case .operation(.accepted) = answer { await self.operations.endDispatch(key) }
                         try await reply(answer)
                     })
@@ -962,7 +1208,8 @@ extension HostSettingsModel {
             // The worker knows only its manager's pairing. Keep different dashboards' checkout folders distinct.
             let forwarded = RemoteOperation(
                 repository: "\(dashboard.uuidString)/\(operation.repository)", name: operation.name,
-                directory: operation.directory, action: operation.action, arguments: operation.arguments, workflow: operation.workflow, submission: operation.submission
+                directory: operation.directory, action: operation.action, arguments: operation.arguments,
+                workflow: operation.workflow, submission: operation.submission, supportsKeepalive: operation.supportsKeepalive
             )
             operations.forgetRemovedPeers(key, keeping: managedMacs.macs)
             for mac in managedMacs.macs {
@@ -1018,14 +1265,22 @@ extension RemoteOperations {
                     files: while true {
                         switch try await next() {
                         case .operation(.files(let data)): try await worker.send(.operation(.files(data)))
+                        case .operation(.keepalive): try await worker.send(.operation(.keepalive))
                         case .operation(.filesEnd):
                             try await worker.send(.operation(.filesEnd))
                             break files
                         default: throw HostLinkError.unexpectedReply
                         }
                     }
-                    guard case .operation(.received) = try await next() else { throw HostLinkError.unexpectedReply }
-                    try await worker.send(.operation(.received))
+                    while true {
+                        switch try await next() {
+                        case .operation(.keepalive): try await worker.send(.operation(.keepalive))
+                        case .operation(.received):
+                            try await worker.send(.operation(.received))
+                            return
+                        default: throw HostLinkError.unexpectedReply
+                        }
+                    }
                 }
                 group.addTask {
                     while true {

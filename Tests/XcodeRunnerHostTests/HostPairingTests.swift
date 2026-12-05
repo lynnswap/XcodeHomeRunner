@@ -1,4 +1,5 @@
 import CryptoKit
+import Dispatch
 import Foundation
 import Network
 import Observation
@@ -70,14 +71,15 @@ struct HostPairingTests {
 
     private func managedMac(
         named name: String = "Managed", store: MemorySecretStore = MemorySecretStore(), at root: URL,
-        github: ((HostInstallation) -> GitHubHostSettings)? = nil, operationTool: URL = URL(filePath: "/usr/bin/false")
+        github: ((HostInstallation) -> GitHubHostSettings)? = nil, operationTool: URL = URL(filePath: "/usr/bin/false"),
+        operationKeepaliveTimeout: Duration = RemoteOperation.keepaliveTimeout
     ) -> HostSettingsModel {
         let installation = HostInstallation(homeDirectory: root.appending(path: "Home"))
         return HostSettingsModel(
             installation: installation, github: github?(installation),
             management: HostManagement(store: store, name: name, advertises: false),
             managedMacs: PairedMacs(store: MemorySecretStore(), name: name, role: .manager, browses: false),
-            installedXcodes: { [xcode] in [xcode] }, operationTool: operationTool
+            installedXcodes: { [xcode] in [xcode] }, operationTool: operationTool, operationKeepaliveTimeout: operationKeepaliveTimeout
         )
     }
 
@@ -116,6 +118,15 @@ struct HostPairingTests {
                 .settings(.read), to: try local(management.managementPort), key: SymmetricKey(size: .bits256),
                 identity: mac.id.uuidString
             )
+        }
+        await #expect(throws: HostLinkError.rejected) {
+            try await HostLink.exchange(with: try local(management.managementPort), key: SymmetricKey(size: .bits256),
+                                        identity: mac.id.uuidString, forOperation: true) { link in
+                try await HostLink.within(HostLink.requestTimeout) {
+                    try await link.send(.operation(.holdSubmission(UUID())))
+                    return try await link.receive()
+                }
+            }
         }
 
         await macs.remove(mac.id)
@@ -1200,6 +1211,9 @@ struct HostPairingTests {
         if [ -f "bundle-with-alias" ]; then
             ln -s Info.plist "$output/Job/Results.xcresult/InfoAlias"
         fi
+        if [ -f "$XCODE_RUNNER_HOST_ROOT/invalid-detached-result" ]; then
+            ln -s Results.xcresult "$output/Job/Invalid.xcresult"
+        fi
         if [ -f "block-cleanup" ]; then
             touch "$output/Job/CleanupBlocked"
             chflags uchg "$output/Job/CleanupBlocked" || exit 1
@@ -1211,8 +1225,21 @@ struct HostPairingTests {
         if [ -L ../link ]; then echo "link: $(readlink ../link)"; fi
         if [ -f ../changed ]; then echo "contents: $(cat ../changed)"; fi
         if [ "$1" = test ]; then
-            trap 'kill "$!" 2>/dev/null; wait; touch "$XCODE_RUNNER_HOST_ROOT/stopped"; exit 143' TERM
+            trap 'kill "$!" 2>/dev/null; wait "$!"; touch "$XCODE_RUNNER_HOST_ROOT/stopped"; exit 143' TERM
+            if [ -f "$XCODE_RUNNER_HOST_ROOT/spawn-detached" ]; then
+                /usr/bin/python3 -c '
+        import os, pathlib, signal, time
+        os.setsid()
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        pathlib.Path(os.environ["XCODE_RUNNER_HOST_ROOT"], "detached-pid").write_text(str(os.getpid()))
+        time.sleep(25)
+        ' </dev/null >/dev/null 2>&1 &
+            fi
             echo started
+            if [ -f "$XCODE_RUNNER_HOST_ROOT/exit-with-detached" ]; then
+                sleep 3
+                exit 3
+            fi
             sleep 600 &
             wait $!
         fi
@@ -1395,7 +1422,8 @@ struct HostPairingTests {
         #expect(report.jobs.first?.logLine == 50)
     }
 
-    @Test func remoteWorkflowProgressLeavesStdoutAsJSON() async throws {
+    @Test(arguments: [false, true])
+    func remoteWorkflowProgressLeavesStdoutAsJSON(connectionClosesAfterResults: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         let directory = root.appending(path: "Checkout")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -1421,6 +1449,7 @@ struct HostPairingTests {
 
         let pairing = HostPairing(id: UUID(), name: "Manager", key: Data(repeating: 1, count: 32))
         let mac = PairedMac(pairing: pairing, hostID: UUID())
+        let acknowledgedResults = DispatchSemaphore(value: 0)
         let (server, endpoint) = try await listener(key: pairing.symmetricKey, identity: pairing.id.uuidString) { request, reply, next in
             guard case .operation(.workflow(let operation, dispatch: true)) = request, operation.workflow?.output == .json else {
                 throw HostLinkError.unexpectedReply
@@ -1439,7 +1468,9 @@ struct HostPairingTests {
             try await reply(.operation(.exited(0)))
             try await reply(.operation(.results(results)))
             try await reply(.operation(.finished()))
-            _ = try await next()
+            if connectionClosesAfterResults { throw CancellationError() }
+            guard case .operation(.received) = try await next() else { throw HostLinkError.unexpectedReply }
+            acknowledgedResults.signal()
         }
         defer { server.cancel() }
 
@@ -1447,7 +1478,13 @@ struct HostPairingTests {
         let progress = Output()
         let status = try await RemoteOperationClient.run(
             ["workflow", "ci.yml", "push", "main", "json"], in: checkout, host: mac, outputDirectory: root.appending(path: "Output"),
-            endpoint: { _ in endpoint }, progress: { progress.append(Data("\($0)\n".utf8)) }, output: { output.append($0) }
+            endpoint: { _ in endpoint }, progress: { progress.append(Data("\($0)\n".utf8)) }, output: {
+                // A blocked stdout must not delay the host's acknowledgement and release of the slot.
+                if !connectionClosesAfterResults {
+                    #expect(acknowledgedResults.wait(timeout: .now() + 5) == .success)
+                }
+                output.append($0)
+            }
         )
         #expect(status == 0)
         #expect(progress.text.contains("Running on Runner\n"))
@@ -1644,7 +1681,8 @@ struct HostPairingTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let (host, storage, shown, endpoint, directory) = try await hostAndCheckout(at: root)
-        let worker = managedMac(named: "Runner", at: root.appending(path: "Runner"), operationTool: try operationTool(at: root))
+        let worker = managedMac(named: "Runner", at: root.appending(path: "Runner"), operationTool: try operationTool(at: root),
+                                operationKeepaliveTimeout: .seconds(9))
         worker.storageDidBecomeAvailable(try worker.installation.initializeStorage())
         try await host.pool.configure(maximumConcurrentJobs: 1)
         try await worker.pool.configure(maximumConcurrentJobs: 1)
@@ -1705,6 +1743,8 @@ struct HostPairingTests {
             ) { testing.append($0) }
         }
         try await waitUntil { testing.text.contains("started\n") }
+        // The CLI keeps a quiet job alive beyond the connection's silence deadline.
+        try await Task.sleep(for: .seconds(11))
         #expect(try await worker.pool.status()?.activeJobCount == 1)
         test.cancel()
         await #expect(throws: (any Error).self) { try await test.value }
@@ -1837,6 +1877,128 @@ struct HostPairingTests {
         try await waitUntil { FileManager.default.fileExists(atPath: stopped.path(percentEncoded: false)) }
         try await waitUntil { remoteFolders(in: storage).isEmpty }
 
+        await host.management.shutDown()
+    }
+
+    @Test func aForwardedOperationSurvivesBriefSilenceAndStopsWhenKeepalivesExpire() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (host, _, shown, endpoint, _) = try await hostAndCheckout(at: root)
+        let worker = managedMac(named: "Runner", at: root.appending(path: "Runner"), operationTool: try operationTool(at: root),
+                                operationKeepaliveTimeout: .seconds(8))
+        let storage = try worker.installation.initializeStorage()
+        worker.storageDidBecomeAvailable(storage)
+        try await worker.pool.configure(maximumConcurrentJobs: 1)
+        host.setPaused(true)
+        let paired = try await pair(host.managedMacs, with: worker.management)
+        try await waitUntil { worker.management.managementPort != nil }
+        await host.managedMacs.checkStatus(of: paired.id, at: try local(worker.management.managementPort))
+        try Data().write(to: worker.installation.hostRoot.appending(path: "spawn-detached"))
+        let logs = worker.installation.logsDirectory.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
+
+        let operation = RemoteOperation(repository: "test", name: "Project", directory: "", action: "test", arguments: [],
+                                        supportsKeepalive: true)
+        let started = Output()
+        let detachedPID = worker.installation.hostRoot.appending(path: "detached-pid")
+        try await RemoteOperationClient.exchange(.dispatch(operation, allowRuntimeDownload: false), with: shown, at: endpoint) { accepted, link in
+            guard case .operation(.accepted(_, _, "Runner", true)) = accepted else { throw HostLinkError.unexpectedReply }
+            // An empty tar archive is enough for the fixture tool.
+            try await link.send(.operation(.files(Data(repeating: 0, count: 1024))))
+            try await link.send(.operation(.filesEnd))
+            while !started.text.contains("started\n") {
+                guard case .operation(.output(let data, _)) = try await link.receive() else { throw HostLinkError.unexpectedReply }
+                started.append(data)
+            }
+            try await waitUntil { FileManager.default.fileExists(atPath: detachedPID.path) }
+            let pid = try #require(Int32(String(contentsOf: detachedPID, encoding: .utf8)))
+            #expect(getpgid(pid) == pid)
+            try await Task.sleep(for: .seconds(4))
+            try await link.send(.operation(.keepalive))
+            // Past the original deadline, but still within the interval renewed by the message.
+            try await Task.sleep(for: .seconds(5))
+            #expect(try await worker.pool.status()?.activeJobCount == 1)
+
+            // Leave the socket open but stop sending keepalives.
+            let failure = try await HostLink.within(.seconds(12), link.receive)
+            guard case .refused("Lost contact with the dashboard.") = failure else {
+                throw HostLinkError.unexpectedReply
+            }
+            try await HostLink.within(.seconds(5)) {
+                try await waitUntil { try await worker.pool.status()?.activeJobCount == 0 }
+                try await waitUntil { kill(pid, 0) == -1 && errno == ESRCH }
+            }
+        }
+        try await waitUntil { remoteFolders(in: storage).isEmpty }
+        await worker.operations.timeline.flush()
+        let timeline = try String(contentsOf: logs.appending(path: "github-job-timeline.jsonl"), encoding: .utf8)
+        #expect(timeline.contains("\"reason\":\"keepaliveExpired\""))
+        await worker.management.shutDown()
+        await host.managedMacs.shutDown()
+        await host.management.shutDown()
+    }
+
+    @Test(arguments: [false, true])
+    func aCommandWithIncompleteResultsStopsTheRemainingChild(invalidResults: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (host, _, shown, endpoint, _) = try await hostAndCheckout(at: root)
+        try await host.pool.configure(maximumConcurrentJobs: 1)
+        for name in ["spawn-detached", "exit-with-detached"] {
+            try Data().write(to: host.installation.hostRoot.appending(path: name))
+        }
+        if invalidResults {
+            try Data().write(to: host.installation.hostRoot.appending(path: "invalid-detached-result"))
+        }
+        let operation = RemoteOperation(repository: "test", name: "Project", directory: "", action: "test", arguments: [],
+                                        supportsKeepalive: true)
+        let detachedPID = host.installation.hostRoot.appending(path: "detached-pid")
+        let pid = try await RemoteOperationClient.exchange(.dispatch(operation, allowRuntimeDownload: false), with: shown, at: endpoint) { _, link in
+            try await link.send(.operation(.files(Data(repeating: 0, count: 1024))))
+            try await link.send(.operation(.filesEnd))
+            while true {
+                switch try await link.receive() {
+                case .operation(.output): continue
+                case .operation(.exited(3)):
+                    let pid = try #require(Int32(String(contentsOf: detachedPID, encoding: .utf8)))
+                    if invalidResults {
+                        guard case .refused(let reason) = try await link.receive(), reason.contains("Invalid.xcresult") else {
+                            throw HostLinkError.unexpectedReply
+                        }
+                    } else {
+                        #expect(getpgid(pid) == pid)
+                        // Close the connection while the runner still expects to send and acknowledge results.
+                    }
+                    return pid
+                default: throw HostLinkError.unexpectedReply
+                }
+            }
+        }
+        try await HostLink.within(.seconds(5)) {
+            try await waitUntil { try await host.pool.status()?.activeJobCount == 0 }
+            try await waitUntil { kill(pid, 0) == -1 && errno == ESRCH }
+        }
+        await host.management.shutDown()
+    }
+
+    @Test func refusingAnInvalidCheckoutReleasesTheSlotWithoutAnAcknowledgement() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (host, _, shown, endpoint, _) = try await hostAndCheckout(at: root)
+        try await host.pool.configure(maximumConcurrentJobs: 1)
+        let operation = RemoteOperation(repository: "test", name: "Project", directory: "", action: "build", arguments: [])
+        try await RemoteOperationClient.exchange(.dispatch(operation, allowRuntimeDownload: false), with: shown, at: endpoint,
+                                                 version: RemoteOperation.keepaliveVersion - 1) { accepted, link in
+            guard case .operation(.accepted(_, _, _, nil)) = accepted else { throw HostLinkError.unexpectedReply }
+            try await link.send(.operation(.files(Data("Not a tar archive.".utf8))))
+            try await link.send(.operation(.filesEnd))
+            guard case .refused(let reason) = try await link.receive(), reason.contains("could not unpack the checkout") else {
+                throw HostLinkError.unexpectedReply
+            }
+            try await HostLink.within(.seconds(5)) {
+                try await waitUntil { try await host.pool.status()?.activeJobCount == 0 }
+            }
+        }
         await host.management.shutDown()
     }
 
