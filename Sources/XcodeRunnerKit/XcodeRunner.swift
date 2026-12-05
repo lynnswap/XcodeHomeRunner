@@ -210,11 +210,15 @@ public struct XcodeRunner: Sendable {
                 commandDerivedData = try derived.compilerCanonicalURL()
                 let buildDirectory = Self.pathArgument("-derivedDataPath", in: request.arguments, from: commandSource.workingDirectory)
                     ?? commandDerivedData
-                if let repository = cache.repositoryRoot {
-                    let packages = packageWorkspace?.directory
-                        ?? Self.pathArgument("-clonedSourcePackagesDirPath", in: request.arguments, from: commandSource.workingDirectory)
-                        ?? buildDirectory.appending(path: "SourcePackages")
-                    cache.mapHostedPaths(repository: repository, packages: packages)
+                let packages = packageWorkspace?.directory
+                    ?? Self.pathArgument("-clonedSourcePackagesDirPath", in: request.arguments, from: commandSource.workingDirectory)
+                    ?? buildDirectory.appending(path: "SourcePackages")
+                if cache.keepsPackageSourcePaths {
+                    // SourcePackages can be below DerivedData, whose generated paths still need mapping.
+                    cache.addDefaultMapping(source: packages, replacement: packages.path(percentEncoded: false))
+                } else if let repository = cache.repositoryRoot {
+                    cache.addDefaultMapping(source: repository, replacement: "/^xcodeRunnerRepository")
+                    cache.addDefaultMapping(source: packages, replacement: "/^xcodeRunnerPackages")
                 } else if let packageWorkspace {
                     cache.prefixMappings.append(.init(source: packageWorkspace.directory, replacement: "/^xcodeRunnerDerivedData/SourcePackages"))
                 }

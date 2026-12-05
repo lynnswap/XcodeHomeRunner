@@ -6,7 +6,7 @@ public enum XcodeBuildSource: Sendable, Equatable {
     case project(URL)
     case package(URL)
 
-    var workingDirectory: URL {
+    package var workingDirectory: URL {
         switch self {
         case .workspace(let url), .project(let url): url.deletingLastPathComponent()
         case .package(let url): url

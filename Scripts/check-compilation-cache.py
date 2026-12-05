@@ -34,7 +34,7 @@ let package = Package(name: "FixtureDependency",
     products: [.library(name: "FixtureDependency", targets: ["FixtureDependency"])],
     targets: [.target(name: "FixtureDependency")])
 """)
-    (source / "Value.swift").write_text("public let fixtureValue = 17\n")
+    (source / "Value.swift").write_text("public let fixtureValue = 17\npublic let fixturePath = #filePath\n")
     for arguments in (["init", "-q"], ["add", "."], ["commit", "-qm", "Fixture"], ["tag", "1.0.0"]):
         subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.com", *arguments],
                        cwd=dependency, check=True, capture_output=True)
@@ -48,7 +48,11 @@ let package = Package(name: "FixtureDependency",
     replace(package / "Tests/BuildProbeTests/BuildProbeTests.swift", "import BuildProbe",
             "import BuildProbe\nimport FixtureDependency")
     replace(package / "Tests/BuildProbeTests/BuildProbeTests.swift", "#expect(doubled(4) == 8)",
-            "#expect(doubled(4) == 8)\n    #expect(fixtureValue == 17)")
+            """#expect(doubled(4) == 8)
+    #expect(fixtureValue == 17)
+    if ProcessInfo.processInfo.environment["PROBE_MODE"] == "source" {
+        #expect(FileManager.default.fileExists(atPath: fixturePath))
+    }""")
     subprocess.run(["xcrun", "swift", "package", "--disable-dependency-cache", "resolve"],
                    cwd=package, check=True, stdout=subprocess.DEVNULL, timeout=180)
 
@@ -74,7 +78,9 @@ let package = Package(name: "FixtureDependency",
                          "-parallel-testing-enabled", "NO", "-jobs", "2"]
         if kind == "actions":
             packages = root / name / "SourcePackages"
-            env.update(GITHUB_WORKSPACE=str(checkout), GITHUB_REPOSITORY_ID=repository)
+            # actions/checkout with a path places the Git root below GITHUB_WORKSPACE.
+            subprocess.run(["git", "init", "-q"], cwd=checkout, check=True, capture_output=True)
+            env.update(GITHUB_WORKSPACE=str(checkout.parent), GITHUB_REPOSITORY_ID=repository, GITHUB_ACTIONS="true", CI="true")
             options += ["--derived-data", str(root / name / "DerivedData")]
             if legacy:
                 options += ["--prefix-mapping", f"{checkout}=/^xcodeRunnerRepository",
@@ -113,12 +119,14 @@ let package = Package(name: "FixtureDependency",
     dashboard = run("dashboard-test", work / "Remote" / "clone1" / "1" / "Checkout", "101", "direct",
                     test_mode="checkout")
     direct = run("dashboard-first", work / "Remote" / "clone2" / "2" / "AnotherCheckout", "202", "direct")
-    reverse = run("actions-default", work / "actions2" / "checkout", "202", "actions")
+    reverse = run("actions-default", work / "actions2" / "checkout", "202", "actions", test_mode="checkout")
     workflow = run("workflow", work / "Remote" / "clone3" / "3" / "WorkflowCheckout", "101", "workflow")
     relocated = run("dashboard-relocated", work / "Remote" / "clone4" / "4" / "RelocatedCheckout", "101", "direct")
     opted_out = run("dashboard-unmapped", work / "Remote" / "clone5" / "5" / "UnmappedCheckout", "101", "direct",
                     test_mode="source")
-    runs = [actions, dashboard, direct, reverse, workflow, relocated, opted_out]
+    workflow_opted_out = run("workflow-unmapped", work / "Remote" / "clone6" / "6" / "WorkflowCheckout", "101", "workflow",
+                             test_mode="source")
+    runs = [actions, dashboard, direct, reverse, workflow, relocated, opted_out, workflow_opted_out]
     assert actions["missNotes"] > 0 and direct["missNotes"] > 0, runs
     assert all(r["hitNotes"] > 0 and r["missNotes"] == 0 for r in (dashboard, reverse, workflow, relocated)), runs
     assert opted_out["missNotes"] > 0, runs

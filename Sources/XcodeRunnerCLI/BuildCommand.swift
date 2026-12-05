@@ -112,7 +112,15 @@ struct BuildOptions: ParsableArguments {
         let isDashboardJob = dashboardCheckout != nil || host?.isWorkflow == true
         let dashboardNamespace = isDashboardJob ? processEnvironment["XCODE_RUNNER_DASHBOARD_CACHE_NAMESPACE"] : nil
         let usesRepositoryMapping = isDashboardJob ? dashboardNamespace.flatMap(Int.init) != nil : host != nil
-        let checkoutRoot = (dashboardCheckout ?? processEnvironment["GITHUB_WORKSPACE"]).map(Self.url)
+        let checkoutRoot: URL?
+        if let dashboardCheckout {
+            checkoutRoot = Self.url(dashboardCheckout)
+        } else if let workspace = processEnvironment["GITHUB_WORKSPACE"].map(Self.url),
+                  (usesRepositoryMapping && mapSourceDirectory == nil) || testSourceRootVariable != nil {
+            checkoutRoot = try await Self.checkoutRoot(for: source, in: workspace)
+        } else {
+            checkoutRoot = nil
+        }
         let cache: CompilationCache?
         if let compilationCache {
             cache = CompilationCache(directory: Self.url(compilationCache))
@@ -132,6 +140,7 @@ struct BuildOptions: ParsableArguments {
         if var cache {
             cache.enablesDiagnosticRemarks = cacheDiagnostics
             cache.mapsSourceDirectory = mapSourceDirectory == true
+            cache.keepsPackageSourcePaths = mapSourceDirectory == false
             if mapSourceDirectory == nil, usesRepositoryMapping {
                 cache.repositoryRoot = checkoutRoot
             }
@@ -376,6 +385,26 @@ struct BuildOptions: ParsableArguments {
         var configuration = SimulatorConfiguration(runtimeIdentifier: simulatorRuntime, deviceTypeIdentifier: simulatorDeviceType)
         configuration.reusesDevice = !freshSimulator
         return .managedSimulator(configuration)
+    }
+
+    private static func checkoutRoot(for source: XcodeBuildSource, in workspace: URL) async throws -> URL {
+        // actions/checkout can place the repository below GITHUB_WORKSPACE.
+        let result = try? await Subprocess.run(
+            .path("/usr/bin/git"),
+            arguments: ["-C", source.workingDirectory.path(percentEncoded: false),
+                        "rev-parse", "--show-toplevel", "--show-superproject-working-tree"],
+            output: .string(limit: 8192), error: .discarded
+        )
+        try Task.checkCancellation()
+        if let result, result.terminationStatus.isSuccess,
+           let path = result.standardOutput.split(separator: "\n").last, path.hasPrefix("/") {
+            let root = URL(filePath: String(path))
+            if root.resolvingSymlinksInPath().pathComponents.starts(with: workspace.resolvingSymlinksInPath().pathComponents) {
+                return root
+            }
+        }
+        // A workflow may build a directory assembled without Git metadata.
+        return workspace
     }
 
     private static func url(_ path: String) -> URL {

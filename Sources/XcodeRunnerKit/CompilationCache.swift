@@ -69,6 +69,7 @@ public struct CompilationCache: Sendable {
     public var enablesDiagnosticRemarks = false
     /// The hosted repository's checkout root, independent of which project or package the job builds.
     package var repositoryRoot: URL?
+    package var keepsPackageSourcePaths = false
     let parentDirectory: URL?
 
     /// Uses the supplied directory without creating missing ancestors.
@@ -95,14 +96,12 @@ public struct CompilationCache: Sendable {
         }
     }
 
-    mutating func mapHostedPaths(repository: URL, packages: URL) {
-        for (source, replacement) in [(repository, "/^xcodeRunnerRepository"), (packages, "/^xcodeRunnerPackages")] {
-            let spellings = source.compilerVisiblePaths
-            guard !prefixMappings.contains(where: { mapping in
-                mapping.source.compilerVisiblePaths.contains(where: spellings.contains)
-            }) else { continue }
-            prefixMappings.append(PrefixMapping(source: source, replacement: replacement))
-        }
+    mutating func addDefaultMapping(source: URL, replacement: String) {
+        let spellings = source.compilerVisiblePaths
+        guard !prefixMappings.contains(where: { mapping in
+            mapping.source.compilerVisiblePaths.contains(where: spellings.contains)
+        }) else { return }
+        prefixMappings.append(PrefixMapping(source: source, replacement: replacement))
     }
 
     func buildSettings(sourceDirectory: URL, derivedDataDirectory: URL) -> [String: String] {
