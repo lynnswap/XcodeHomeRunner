@@ -43,6 +43,15 @@ def run(engine, checkout, output, file, event, repository, sha, ref, base, prese
         payload = {'repository': {'full_name': repository, 'default_branch': base}, 'ref': ref, 'after': sha}
         if event.startswith('pull_request'):
             payload['pull_request'] = {'head': {'ref': head, 'sha': sha}, 'base': {'ref': base}}
+        if event == 'pull_request':
+            owner, name = repository.split('/', 1)
+            repo = {'full_name': repository, 'name': name, 'owner': {'login': owner}}
+            pull_request = payload['pull_request']
+            pull_request['head']['repo'] = repo
+            pull_request['base']['repo'] = repo
+            pull_request['base']['label'] = owner + ':' + base
+            if ref.startswith('refs/heads/'):
+                pull_request['head']['label'] = owner + ':' + head
         event_file = scratch / 'event.json'
         event_file.write_text(json.dumps(payload))
         args = [engine, event, '--json', '--directory', str(checkout), '--workflows', str(workflow),

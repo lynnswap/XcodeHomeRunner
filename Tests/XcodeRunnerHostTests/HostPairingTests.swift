@@ -1505,6 +1505,60 @@ struct HostPairingTests {
         #expect(report.jobs.map(\.name) == ["Test"])
     }
 
+    @Test func aDashboardRunsAJobRestrictedToSameRepositoryPullRequests() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (host, _, shown, endpoint, directory) = try await hostAndCheckout(at: root)
+        host.hostState = .running
+        try await host.pool.configureHosted(maximumConcurrentJobs: 1, checkJobs: 1)
+        try git("switch", "-c", "feature", in: directory)
+        try git("remote", "add", "origin", "https://github.com/owner/project.git", in: directory)
+        try Data("""
+        name: CI
+        on: pull_request
+        jobs:
+          check:
+            if: >-
+              github.repository == 'owner/project' &&
+              (github.event_name != 'pull_request' ||
+               github.event.pull_request.head.repo.full_name == github.repository)
+            runs-on: [self-hosted, xcode-runnerkit-checks]
+            steps:
+              - run: echo verified
+        """.utf8).write(to: directory.appending(path: "ci.yml"))
+
+        let engine = host.installation.hostRoot.appending(path: "WorkflowEngine/act-0.2.98-xrk7/xrk-act")
+        try FileManager.default.createDirectory(at: engine.deletingLastPathComponent(), withIntermediateDirectories: true)
+        // Verify what the workflow helper actually passes to the engine in both planning and execution.
+        try Data("""
+        #!/usr/bin/python3
+        import json
+        from pathlib import Path
+        import sys
+        event = json.loads(Path(sys.argv[sys.argv.index('--eventpath') + 1]).read_text())
+        repository = {'full_name': 'owner/project', 'name': 'project', 'owner': {'login': 'owner'}}
+        assert event['repository']['full_name'] == repository['full_name'], event
+        pull_request = event['pull_request']
+        for side, branch in [('head', 'feature'), ('base', 'main')]:
+            assert pull_request[side].get('repo') == repository, pull_request
+            assert pull_request[side].get('label') == 'owner:' + branch, pull_request
+        print(json.dumps({'jobID': 'check', 'job': 'Same repository', 'jobResult': 'success'}))
+        """.utf8).write(to: engine)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: engine.path)
+
+        let checkout = try await Checkout.containing(directory)
+        let output = Output()
+        let status = try await RemoteOperationClient.run(
+            ["workflow", "ci.yml", "pull_request", "main", "json"], in: checkout, host: shown,
+            outputDirectory: root.appending(path: "Output"), endpoint: { _ in endpoint }, output: { output.append($0) }
+        )
+        #expect(status == 0)
+        let report = try JSONDecoder().decode(WorkflowSummary.self, from: Data(output.text.utf8))
+        #expect(report.jobs.first?.id == "check")
+        #expect(report.status == "passed")
+        await host.management.shutDown()
+    }
+
     @Test func workflowUsesTheDashboardRefAndRepositoryFromASubdirectory() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         let directory = root.appending(path: "Sources")
