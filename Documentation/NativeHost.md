@@ -426,6 +426,12 @@ report as one JSON object. Use the same top-level paths for either target,
 including `.hostState`, `.isPaused`, `.runners`, `.runnerSlots`, storage and
 Xcode settings, and `.buildProvenance`.
 
+`host macs status` reports the latest samples in `.runnerMacs[].slots`.
+`host runners` requests a fresh sample from each reachable Mac. The slot
+report includes the total `limit`, `active` jobs, `waiting` jobs, and slots
+`available` for new work after accounting for waiters in each workload.
+Counts can be absent when the pool cannot be read or when a Mac runs an older version.
+
 `--mac` also returns `.id`, `.name`, and `.status` for the pairing. An online
 Mac has `"status": {"online": {}}`. When the host has read a report, `.readAt`
 is its last read time in ISO 8601. The host can return its last report when the

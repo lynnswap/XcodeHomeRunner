@@ -53,7 +53,7 @@ struct HostSettingsTests {
         try await pool.configure(maximumConcurrentJobs: 2)
         let older = try await pool.enqueue(requestedAt: Date())
         let slots = RunnerSlots(pool: try await pool.status(), poolError: nil, storageError: nil)
-        #expect(slots == RunnerSlots(state: "available", available: 1, limit: 2))
+        #expect(slots == RunnerSlots(state: "available", available: 1, limit: 2, active: 0, waiting: 1))
         let spare = try #require(try await pool.reserveAvailableSlot())
         try await spare.withDescriptor { _ in
             let next = try #require(try await pool.reserve(older))

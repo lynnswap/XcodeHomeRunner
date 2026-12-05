@@ -23,13 +23,23 @@ struct HostExecutionPoolTests {
         #expect(try await pool.status()?.configuration == configured)
     }
 
-    @Test func abandonedWaiterFromAnOlderClientDoesNotBlockAdmission() async throws {
+    @Test func waiterFromAnOlderClientFailsStatusUntilAbandonedAndDoesNotBlockAdmissionAfterward() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let pool = HostExecutionPool(directory: root)
         try await pool.configure(maximumConcurrentJobs: 1)
         let abandoned = root.appending(path: "waiter-0-medium-\(UUID().uuidString).lock")
         try Data().write(to: abandoned)
+
+        let ownership = try FileHandle(forUpdating: abandoned)
+        try #require(flock(ownership.fileDescriptor, LOCK_EX | LOCK_NB) == 0)
+        await #expect {
+            _ = try await pool.status()
+        } throws: { error in
+            guard case HostExecutionPool.ConfigurationError.invalidStoredWaiter(let url) = error else { return false }
+            return url.lastPathComponent == abandoned.lastPathComponent
+        }
+        try ownership.close()
 
         try await pool.withSlot {}
 
