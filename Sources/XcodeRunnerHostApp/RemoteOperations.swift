@@ -332,7 +332,8 @@ final class RemoteOperations {
     ///   - next: Waits for the dashboard's next message.
     ///   - reply: Sends an event or a refusal to the dashboard.
     func run(
-        _ operation: RemoteOperation, for dashboard: HostPairing.ID, workload: RunnerWorkload, slot: Int32? = nil,
+        _ operation: RemoteOperation, for dashboard: HostPairing.ID, workload: RunnerWorkload,
+        slot: (descriptor: Int32, workload: RunnerWorkload, index: Int)? = nil,
         labels: [String] = [], workflowXcode: String? = nil, cacheRepositoryID: Int? = nil,
         next: @escaping @Sendable () async throws -> HostLinkRequest,
         reply: @escaping @Sendable (HostLinkReply) async throws -> Void
@@ -344,21 +345,21 @@ final class RemoteOperations {
         let key = SHA256.hash(data: Data("\(dashboard.uuidString)/\(operation.repository)".utf8)).prefix(8)
             .map { String(format: "%02x", $0) }.joined()
         var hostEnvironment = installation.environment(for: storage, hostExecutable: Bundle.main.executableURL)
-        let workflowScript: URL?
+        let workflowCommand: (script: URL, runnerName: String)?
         let folders: RemoteOperationStorage.Allocation
         // The dashboard sends the whole checkout once this Mac accepts, so what can refuse the operation comes first.
         do {
             try await Self.requireStorage(storage)
             if operation.workflow != nil {
-                guard slot != nil, let script = Bundle.module.url(forResource: "run-workflow", withExtension: "py") else {
+                guard let slot, let script = Bundle.module.url(forResource: "run-workflow", withExtension: "py") else {
                     throw RemoteOperationFailure("This host could not start the workflow.")
                 }
-                workflowScript = script
+                workflowCommand = (script, try workflowRunnerName(pool: slot.workload, index: slot.index))
                 if let developer = try workflowXcode ?? installation.developerDirectory()?.path {
                     hostEnvironment["DEVELOPER_DIR"] = developer
                 }
             } else {
-                workflowScript = nil
+                workflowCommand = nil
             }
             folders = try await operationStorage.prepare(in: storage, repository: key, workflow: operation.workflow != nil)
         } catch {
@@ -370,10 +371,11 @@ final class RemoteOperations {
         let output = folders.output.url
         let executable: URL
         let arguments: [String]
-        if let workflow = operation.workflow, let script = workflowScript {
+        if let workflow = operation.workflow, let workflowCommand {
             executable = URL(filePath: "/usr/bin/python3")
-            arguments = [script.path, workflowEngine.path, checkout.path, output.path, workflow.file,
-                         workflow.event, workflow.repository, workflow.sha, workflow.ref, workflow.base, workflow.output.rawValue, runnerName] + labels
+            arguments = [workflowCommand.script.path, workflowEngine.path, checkout.path, output.path, workflow.file,
+                         workflow.event, workflow.repository, workflow.sha, workflow.ref, workflow.base,
+                         workflow.output.rawValue, runnerName, workflowCommand.runnerName] + labels
         } else {
             executable = tool
             hostEnvironment["XCODE_RUNNER_DASHBOARD_CHECKOUT"] = checkout.path(percentEncoded: false)
@@ -386,11 +388,14 @@ final class RemoteOperations {
             hostEnvironment["XCODE_RUNNER_PACKAGE_WORKSPACES"] = storage.directory
                 .appending(path: "RemotePackages/" + packageKey).path(percentEncoded: false)
             arguments = [operation.action, "--output-directory=\(output.path(percentEncoded: false))"]
-                + (slot.map { ["--reserved-slot=\($0)"] } ?? []) + operation.arguments
+                + (slot.map { ["--reserved-slot=\($0.descriptor)"] } ?? []) + operation.arguments
         }
         let descriptor = folders.lease.fileDescriptor
         hostEnvironment["XCODE_RUNNER_REMOTE_OPERATION_LEASE"] = folders.record.appending(path: "lease").path
-        if workflowScript != nil { hostEnvironment["XCODE_RUNNER_REMOTE_OPERATION_FD"] = String(descriptor) }
+        if workflowCommand != nil, let slot {
+            hostEnvironment["XCODE_RUNNER_REMOTE_OPERATION_FD"] = String(descriptor)
+            hostEnvironment["XCODE_RUNNER_WORKFLOW_SLOT_FD"] = String(slot.descriptor)
+        }
         let environment = hostEnvironment
         let runner = slot.map { _ in runnerName }
         let contact = DashboardContact(timeout: keepaliveTimeout)
@@ -443,7 +448,7 @@ final class RemoteOperations {
                     try Task.checkCancellation()
                     try await Self.execute(
                         operation, in: checkout, output: output, tool: executable, arguments: arguments, environment: environment,
-                        slot: operation.workflow == nil ? slot : nil, lease: descriptor, runner: runner, processes: processes, reply: reply
+                        slot: slot?.descriptor, lease: descriptor, runner: runner, processes: processes, reply: reply
                     )
                     return .ran(.success(()))
                 } catch {
@@ -601,7 +606,28 @@ final class RemoteOperations {
         }
     }
 
-    private var workflowEngine: URL { installation.hostRoot.appending(path: "WorkflowEngine/act-0.2.98-xrk7/xrk-act") }
+    private func workflowRunnerName(pool: RunnerWorkload, index: Int) throws -> String {
+        struct Registration: Decodable {
+            let agentName: String?
+        }
+
+        // Managed GitHub names use a different format. Older local registrations can have custom names.
+        let runners = try installation.runnerDirectories().directories
+        let names = Set(runners.flatMap { runner in
+            [runner.name, (try? runner.registration(as: Registration.self))?.agentName,
+             (try? runner.jobRegistration())?.name].compactMap { $0?.lowercased() }
+        })
+        let base = "dashboard-\(pool.rawValue)-slot-\(index)"
+        var name = base
+        var suffix = 1
+        while names.contains(name) {
+            name = "\(base)-\(suffix)"
+            suffix += 1
+        }
+        return name
+    }
+
+    private var workflowEngine: URL { installation.hostRoot.appending(path: "WorkflowEngine/act-0.2.98-xrk8/xrk-act") }
 
     func route(for workflow: WorkflowInvocation, jobXcode: String? = nil) async throws -> (labels: [String], workload: RunnerWorkload) {
         guard FileManager.default.isExecutableFile(atPath: workflowEngine.path) else {
@@ -1370,7 +1396,8 @@ extension HostSettingsModel {
                 try await reservation.withDescriptor { descriptor in
                     try await request?.checkWaiting()
                     guard await !self.isPaused else { throw HostAvailability.unavailable("Paused.") }
-                    try await self.operations.run(operation, for: dashboard, workload: selectedWorkload, slot: descriptor,
+                    try await self.operations.run(operation, for: dashboard, workload: selectedWorkload,
+                                                   slot: (descriptor, reservation.workload, reservation.index),
                                                    labels: matchedLabels, workflowXcode: selectedWorkflowXcode,
                                                    cacheRepositoryID: cacheRepositoryID, next: next, reply: { answer in
                         if case .operation(.accepted) = answer {

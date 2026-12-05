@@ -1540,7 +1540,7 @@ struct HostPairingTests {
               - run: echo verified
         """.utf8).write(to: directory.appending(path: "ci.yml"))
 
-        let engine = host.installation.hostRoot.appending(path: "WorkflowEngine/act-0.2.98-xrk7/xrk-act")
+        let engine = host.installation.hostRoot.appending(path: "WorkflowEngine/act-0.2.98-xrk8/xrk-act")
         try FileManager.default.createDirectory(at: engine.deletingLastPathComponent(), withIntermediateDirectories: true)
         // Verify what the workflow helper actually passes to the engine in both planning and execution.
         try Data("""
@@ -1569,6 +1569,70 @@ struct HostPairingTests {
         let report = try JSONDecoder().decode(WorkflowSummary.self, from: Data(output.text.utf8))
         #expect(report.jobs.first?.id == "check")
         #expect(report.status == "passed")
+        await host.management.shutDown()
+    }
+
+    @Test func dashboardWorkflowNamesFollowTheReservedSlot() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (host, _, shown, endpoint, directory) = try await hostAndCheckout(at: root)
+        host.hostState = .running
+        try await host.pool.configure(maximumConcurrentJobs: 1)
+        try git("remote", "add", "origin", "https://github.com/owner/project.git", in: directory)
+        try Data("""
+        on: [pull_request, push]
+        jobs:
+          check:
+            runs-on: [self-hosted, xcode-runnerkit-checks]
+            steps:
+              - run: |
+                  set -u
+                  echo "$RUNNER_NAME"
+        """.utf8).write(to: directory.appending(path: "ci.yml"))
+
+        let name = "dashboard-xcode-runnerkit-checks-slot-0"
+        let registration = host.installation.runnersRoot.appending(path: "legacy")
+        try FileManager.default.createDirectory(at: registration, withIntermediateDirectories: true)
+        try JSONEncoder().encode(["agentName": name.uppercased()]).write(to: registration.appending(path: ".runner"))
+
+        let engine = host.installation.hostRoot.appending(path: "WorkflowEngine/act-0.2.98-xrk8/xrk-act")
+        try FileManager.default.createDirectory(at: engine.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("""
+        #!/usr/bin/python3
+        import json
+        import os
+        key = 'XCODE_RUNNER_WORKFLOW_RUNNER_NAME'
+        if 'XCODE_RUNNER_PLAN' in os.environ:
+            assert key not in os.environ
+        else:
+            print(json.dumps({'jobID': 'check', 'job': os.environ[key], 'jobResult': 'success'}))
+        """.utf8).write(to: engine)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: engine.path)
+
+        let checkout = try await Checkout.containing(directory)
+        @Sendable func run(_ event: String) async throws -> String {
+            let output = Output()
+            let status = try await RemoteOperationClient.run(
+                ["workflow", "ci.yml", event, "main", "json"], in: checkout, host: shown,
+                outputDirectory: root.appending(path: "Output"), endpoint: { _ in endpoint }, output: { output.append($0) }
+            )
+            try #require(status == 0)
+            let report = try JSONDecoder().decode(WorkflowSummary.self, from: Data(output.text.utf8))
+            #expect(report.runner == shown.name)
+            return try #require(report.jobs.first).name
+        }
+
+        // Without a separate checks pool, the workflow uses the main pool's slot.
+        #expect(try await run("pull_request") == "dashboard-xcode-runnerkit-simulator-slot-0")
+        try await host.pool.configureHosted(maximumConcurrentJobs: 1, checkJobs: 2)
+        let checks = RunnerWorkload.checks.pool(in: host.pool)
+        let occupied = try #require(try await checks.reserveAvailableSlot())
+        try await occupied.withDescriptor { _ in
+            let concurrentName = try await run("push")
+            #expect(concurrentName == "dashboard-xcode-runnerkit-checks-slot-1")
+        }
+        #expect(try await run("push") == name + "-1")
+        #expect(try await run("pull_request") == name + "-1")
         await host.management.shutDown()
     }
 

@@ -11,7 +11,8 @@ import tempfile
 import uuid
 
 
-def run(engine, checkout, output, file, event, repository, sha, ref, base, presentation, runner, *custom_labels, plan=False):
+def run(engine, checkout, output, file, event, repository, sha, ref, base, presentation, runner,
+        slot_name, *custom_labels, plan=False):
     checkout = Path(checkout).resolve()
     workflow = (checkout / file).resolve()
     if not workflow.is_relative_to(checkout) or not workflow.is_file():
@@ -37,6 +38,10 @@ def run(engine, checkout, output, file, event, repository, sha, ref, base, prese
                     env[path_key] = git_path
         if plan:
             env['XCODE_RUNNER_PLAN'] = '1'
+        else:
+            env['XCODE_RUNNER_WORKFLOW_RUNNER_NAME'] = slot_name
+            if 'XCODE_RUNNER_WORKFLOW_SLOT_FD' in os.environ:
+                env['XCODE_RUNNER_WORKFLOW_SLOT_FD'] = os.environ['XCODE_RUNNER_WORKFLOW_SLOT_FD']
         if 'XCODE_RUNNER_HOST_ROOT' in env:
             env['XCODE_RUNNER_WORKFLOW_DIRECTORY'] = str(scratch)
         head = ref.removeprefix('refs/heads/')
@@ -74,10 +79,13 @@ def run(engine, checkout, output, file, event, repository, sha, ref, base, prese
         if not plan and 'XCODE_RUNNER_DASHBOARD_CACHE_NAMESPACE' in os.environ:
             args.extend(['--env', 'XCODE_RUNNER_DASHBOARD_CACHE_NAMESPACE=' + os.environ['XCODE_RUNNER_DASHBOARD_CACHE_NAMESPACE']])
         # act searches for its user settings in HOME and its project settings in its launch directory.
-        lease = os.environ.get('XCODE_RUNNER_REMOTE_OPERATION_FD') if not plan else None
+        # Keep the slot reserved until the engine finishes, even if the host stops first.
+        descriptors = (tuple(int(os.environ[key]) for key in
+                             ('XCODE_RUNNER_REMOTE_OPERATION_FD', 'XCODE_RUNNER_WORKFLOW_SLOT_FD') if key in os.environ)
+                       if not plan else ())
         child = subprocess.Popen(args, cwd=scratch, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                  stderr=subprocess.STDOUT, text=True, errors='replace', start_new_session=True,
-                                 pass_fds=(int(lease),) if lease is not None else ())
+                                 pass_fds=descriptors)
         try:
             jobs = {}
             recent = {}
@@ -175,7 +183,7 @@ def check_plan(engine, *labels):
         file = checkout / 'workflow.yml'
         file.write_text(spec['definition'])
         return run(engine, checkout, Path(temp) / 'output', file.name, spec['event'], spec['repository'],
-                   spec['sha'], spec['ref'], spec['base'], 'concise', '', *labels, plan=True)
+                   spec['sha'], spec['ref'], spec['base'], 'concise', '', '', *labels, plan=True)
 
 
 def snapshot_git(source, destination, sha, ref, repository):

@@ -65,6 +65,13 @@ mapping. Leave that flag out to use repository mapping and share with CI.
 
 The checkout needs an `origin` remote. The event defaults to `workflow_dispatch`. Add `--event pull_request --base <base>` when needed.
 
+Workflow steps get the same `RUNNER_NAME` and `runner.name`, such as
+`dashboard-xcode-runnerkit-checks-slot-0`. Names differ across concurrent
+slots and from GitHub runner registrations on that Mac. Use the name with
+`GITHUB_REPOSITORY` for a persistent build directory under
+`XCODE_RUNNER_HOST_STORAGE_DIRECTORY`. A later run can reuse that directory
+when it gets the same slot on the same Mac.
+
 The JSON gives the overall status (`passed`, `failed`, or `skipped`) and at most 12 jobs, failures first. The full summary, log, and local artifacts are saved under `XcodeRunnerOutput` at the paths the JSON lists. Read those files when you need a job or detail the JSON leaves out.
 
 Report skipped jobs as skipped. If the run cannot start, report the error message. A `status` of `error` may have no job or artifact paths.
