@@ -28,7 +28,7 @@ struct HostPairingTests {
 
     /// A Mac that answers requests with `handle`, in place of a paired Mac's settings.
     private func listener(
-        key: SymmetricKey, identity: String = "listener",
+        key: SymmetricKey, identity: String = "listener", version: Int = HostLink.version,
         handle: @escaping @Sendable (
             HostLinkRequest, _ reply: @escaping @Sendable (HostLinkReply) async throws -> Void,
             _ next: @escaping @Sendable () async throws -> HostLinkRequest
@@ -37,7 +37,7 @@ struct HostPairingTests {
         let (ports, port) = AsyncStream<NWEndpoint.Port>.makeStream()
         let task = Task {
             try await HostLink.listen(
-                key: key, identity: identity, advertising: nil, ready: { port.yield($0) }, connected: { _ in }, handle: handle
+                key: key, identity: identity, version: version, advertising: nil, ready: { port.yield($0) }, connected: { _ in }, handle: handle
             )
         }
         var found = ports.makeAsyncIterator()
@@ -1263,10 +1263,10 @@ struct HostPairingTests {
     /// A host that a dashboard paired with, and a checkout on the dashboard with a file for each state that Git
     /// knows.
     private func hostAndCheckout(
-        at root: URL
+        at root: URL, operationKeepaliveTimeout: Duration = RemoteOperation.keepaliveTimeout
     ) async throws -> (host: HostSettingsModel, storage: HostInstallation.Storage, shown: PairedMac, endpoint: NWEndpoint, checkout: URL) {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        let host = managedMac(at: root, operationTool: try operationTool(at: root))
+        let host = managedMac(at: root, operationTool: try operationTool(at: root), operationKeepaliveTimeout: operationKeepaliveTimeout)
         let storage = try HostInstallation(homeDirectory: root.appending(path: "Home")).initializeStorage()
         host.storageDidBecomeAvailable(storage)
         let dashboard = PairedMacs(store: MemorySecretStore(), name: "Dashboard", role: .dashboard, browses: false)
@@ -1450,10 +1450,22 @@ struct HostPairingTests {
         let pairing = HostPairing(id: UUID(), name: "Manager", key: Data(repeating: 1, count: 32))
         let mac = PairedMac(pairing: pairing, hostID: UUID())
         let acknowledgedResults = DispatchSemaphore(value: 0)
-        let (server, endpoint) = try await listener(key: pairing.symmetricKey, identity: pairing.id.uuidString) { request, reply, next in
+        let (server, endpoint) = try await listener(key: pairing.symmetricKey, identity: pairing.id.uuidString,
+                                                    version: RemoteOperation.keepaliveVersion) { request, reply, next in
+            // A host from before submission keepalives still accepts an ordinary hold and workflow.
+            if case .operation(.monitorSubmission) = request {
+                try await reply(.unsupported)
+                return
+            }
+            if case .operation(.holdSubmission) = request {
+                try await reply(.completed)
+                _ = try await next()
+                return
+            }
             guard case .operation(.workflow(let operation, dispatch: true)) = request, operation.workflow?.output == .json else {
                 throw HostLinkError.unexpectedReply
             }
+            #expect(operation.submissionHold == nil)
             try await reply(.operation(.dispatching))
             try await reply(.operation(.accepted(checkoutDirectory: "/Checkout", outputDirectory: "/Output", runner: "Runner")))
             upload: while true {
@@ -1653,7 +1665,7 @@ struct HostPairingTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let manager = managedMac(at: root.appending(path: "Manager"))
-        let worker = managedMac(at: root.appending(path: "Worker"))
+        let worker = managedMac(at: root.appending(path: "Worker"), operationKeepaliveTimeout: .seconds(3))
         worker.storageDidBecomeAvailable(try worker.installation.initializeStorage())
         try await worker.pool.configure(maximumConcurrentJobs: 1)
         let mac = try await pair(manager.managedMacs, with: worker.management)
@@ -1669,7 +1681,7 @@ struct HostPairingTests {
                 let reply = try await HostLink.send(.operation(.startIfAvailable(job, allowRuntimeDownload: false)),
                     to: endpoint, key: mac.pairing.symmetricKey, identity: mac.id.uuidString)
                 guard case .operation(.busy) = reply else { throw HostLinkError.unexpectedReply }
-                // The manager is still trying another Mac after this worker answered busy.
+                // A legacy manager can take longer than the keepalive deadline to try another Mac.
                 try await Task.sleep(for: .seconds(6))
                 #expect(try await worker.pool.status()?.waitingJobCount == 1)
             }
@@ -1679,10 +1691,259 @@ struct HostPairingTests {
         await manager.managedMacs.shutDown()
     }
 
+    @Test(arguments: [false, true])
+    func dashboardWaitersReleaseAcrossMacsWhenTheHoldEnds(silent: Bool) async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let timeout = Duration.seconds(8)
+        let (host, _, shown, endpoint, _) = try await hostAndCheckout(at: root, operationKeepaliveTimeout: timeout)
+        let logs = host.installation.logsDirectory.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
+        let worker = managedMac(at: root.appending(path: "Worker"), operationKeepaliveTimeout: timeout)
+        worker.storageDidBecomeAvailable(try worker.installation.initializeStorage())
+        try await host.pool.configure(maximumConcurrentJobs: 1)
+        try await worker.pool.configure(maximumConcurrentJobs: 1)
+        let paired = try await pair(host.managedMacs, with: worker.management)
+        try await waitUntil { worker.management.managementPort != nil }
+        await host.managedMacs.checkStatus(of: paired.id, at: try local(worker.management.managementPort))
+
+        let submission = RemoteOperation.Submission(id: UUID(), requestedAt: Date())
+        let token = UUID()
+        let job = RemoteOperation(repository: "Project", name: "Project", directory: "", action: "build", arguments: [],
+                                  submission: submission, submissionHold: token)
+        let identity = shown.id.uuidString
+        let key = shown.pairing.symmetricKey
+        let pools = [host.pool, worker.pool]
+        let after = Date().addingTimeInterval(1)
+        let successors = Mutex<[HostExecutionPool.WaitingJob]>([])
+        let dispatch: @Sendable (RemoteOperation) async throws -> HostLinkReply = { operation in
+            try await HostLink.exchange(with: endpoint, key: key, identity: identity) { link in
+                try await link.send(.operation(.dispatch(operation, allowRuntimeDownload: false)))
+                guard case .operation(.dispatching) = try await link.receive() else { throw HostLinkError.unexpectedReply }
+                return try await link.receive()
+            }
+        }
+
+        try await HostLink.exchange(with: endpoint, key: key, identity: identity) { link in
+            try await link.send(.operation(.monitorSubmission(submission.id, hold: token)))
+            guard case .completed = try await link.receive() else { throw HostLinkError.unexpectedReply }
+            try await host.pool.withSlot {
+                try await worker.pool.withSlot {
+                    guard case .operation(.busy) = try await dispatch(job) else { throw HostLinkError.unexpectedReply }
+                    let successorsOnPools = try await [pools[0].enqueue(requestedAt: after), pools[1].enqueue(requestedAt: after)]
+                    successors.withLock { $0 = successorsOnPools }
+                }
+            }
+            let younger = successors.withLock { $0 }
+            for (pool, next) in zip(pools, younger) {
+                #expect(try await pool.status()?.waitingJobCount == 2)
+                #expect(try await pool.reserve(next) == nil)
+            }
+            if silent {
+                try await Task.sleep(for: .seconds(4))
+                try await link.send(.operation(.keepalive))
+                // Both waiters must keep their place beyond their original deadlines.
+                try await Task.sleep(for: .seconds(5))
+                for (pool, next) in zip(pools, younger) {
+                    #expect(try await pool.status()?.waitingJobCount == 2)
+                    #expect(try await pool.reserve(next) == nil)
+                }
+                guard case .refused("Lost contact while waiting for an execution slot.") =
+                    try await HostLink.within(.seconds(8), link.receive) else { throw HostLinkError.unexpectedReply }
+            }
+        }
+
+        let younger = successors.withLock { $0 }
+        try await HostLink.within(.seconds(2)) {
+            for (pool, next) in zip(pools, younger) {
+                try await waitUntil { try await pool.status()?.waitingJobCount == 1 }
+                let entries = try FileManager.default.contentsOfDirectory(atPath: pool.directory.path)
+                #expect(entries.filter { $0.hasPrefix("waiter-") } == [next.identifier])
+                let slot = try #require(try await pool.reserve(next))
+                try await slot.withDescriptor { _ in }
+            }
+        }
+        guard case .refused("Lost contact while waiting for an execution slot.") = try await dispatch(job)
+        else { throw HostLinkError.unexpectedReply }
+        try await HostLink.exchange(with: endpoint, key: key, identity: identity) { replacement in
+            try await replacement.send(.operation(.monitorSubmission(submission.id, hold: UUID())))
+            guard case .completed = try await replacement.receive(), case .refused = try await dispatch(job)
+            else { throw HostLinkError.unexpectedReply }
+        }
+        var missingID = job
+        missingID.submission = nil
+        guard case .refused = try await dispatch(missingID) else { throw HostLinkError.unexpectedReply }
+        await host.operations.timeline.flush()
+        let timeline = logs.appending(path: "github-job-timeline.jsonl")
+        let entries = try String(contentsOf: timeline, encoding: .utf8)
+        #expect(entries.split(separator: "\n").contains { entry in
+            entry.contains(submission.id.uuidString) && entry.contains("\"event\":\"admissionEnded\"")
+                && entry.contains(silent ? "\"reason\":\"keepaliveExpired\"" : "\"reason\":\"connectionLost\"")
+        })
+        await worker.management.shutDown()
+        await host.managedMacs.shutDown()
+        await host.management.shutDown()
+    }
+
+    @Test func aFailedAcceptanceReplyLeavesTheHeldSubmissionRetryable() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (host, _, shown, endpoint, _) = try await hostAndCheckout(at: root)
+        try await host.pool.configure(maximumConcurrentJobs: 1)
+        let worker = managedMac(at: root.appending(path: "Worker"))
+        worker.storageDidBecomeAvailable(try worker.installation.initializeStorage())
+        try await worker.pool.configure(maximumConcurrentJobs: 1)
+        let paired = try await pair(host.managedMacs, with: worker.management)
+        try await waitUntil { worker.management.managementPort != nil }
+        await host.managedMacs.checkStatus(of: paired.id, at: try local(worker.management.managementPort))
+        let occupied = Task { try await worker.pool.withSlot { try await Task.sleep(for: .seconds(60)) } }
+        defer { occupied.cancel() }
+        try await waitUntil { try await worker.pool.status()?.activeJobCount == 1 }
+        let submission = RemoteOperation.Submission(id: UUID(), requestedAt: Date())
+        let token = UUID()
+        let operation = RemoteOperation(repository: "Project", name: "Project", directory: "", action: "build", arguments: [],
+                                        submission: submission, submissionHold: token)
+        let failedSend = HostLinkError.unreachable("Could not send acceptance.")
+        try await HostLink.exchange(with: endpoint, key: shown.pairing.symmetricKey, identity: shown.id.uuidString) { link in
+            try await link.send(.operation(.monitorSubmission(submission.id, hold: token)))
+            guard case .completed = try await link.receive() else { throw HostLinkError.unexpectedReply }
+            try await host.pool.withSlot {
+                try await host.dispatch(operation, from: shown.id, includingManagedMacs: true, allowRuntimeDownload: false,
+                    next: { throw HostLinkError.unexpectedReply }, reply: { answer in
+                        guard case .operation(.busy) = answer else { throw HostLinkError.unexpectedReply }
+                    })
+                let directory = await host.pool.directory
+                let waiters = try FileManager.default.contentsOfDirectory(atPath: directory.path).filter { $0.hasPrefix("waiter-") }
+                try #require(waiters.count == 1)
+                occupied.cancel()
+                _ = await occupied.result
+                for attempt in 0..<2 {
+                    try await waitUntil { try await worker.pool.status()?.activeJobCount == 0 }
+                    await #expect(throws: failedSend) {
+                        try await host.dispatch(operation, from: shown.id, includingManagedMacs: true, allowRuntimeDownload: false,
+                        next: { throw HostLinkError.unexpectedReply }, reply: { answer in
+                            guard case .operation(.accepted) = answer else { throw HostLinkError.unexpectedReply }
+                            if attempt == 0 {
+                                try await host.dispatch(operation, from: shown.id, includingManagedMacs: false, allowRuntimeDownload: false,
+                                    next: { throw HostLinkError.unexpectedReply }, reply: { answer in
+                                        guard case .operation(.dispatchInProgress) = answer else { throw HostLinkError.unexpectedReply }
+                                    })
+                            }
+                            throw failedSend
+                        })
+                    }
+                    let remaining = try FileManager.default.contentsOfDirectory(atPath: directory.path).filter { $0.hasPrefix("waiter-") }
+                    #expect(remaining == waiters)
+                }
+            }
+        }
+        await worker.management.shutDown()
+        await host.managedMacs.shutDown()
+        await host.management.shutDown()
+    }
+
+    @Test func aDashboardReleasesItsWaiterWhenDiscoveryKeepsFailing() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (host, _, shown, endpoint, directory) = try await hostAndCheckout(at: root)
+        try await host.pool.configure(maximumConcurrentJobs: 1)
+        let checkout = try await Checkout.containing(directory)
+        let failure = HostLinkError.unreachable("The endpoint is unavailable.")
+        let attempts = Mutex(0)
+        try await host.pool.withSlot {
+            try await HostLink.within(.seconds(10)) {
+                let error = await #expect(throws: RemoteOperationFailure.self) {
+                    try await RemoteOperationClient.run(
+                        ["build"], in: checkout, host: shown, outputDirectory: root.appending(path: "Output"),
+                        endpoint: { _ in
+                            if try await host.pool.status()?.waitingJobCount == 1 {
+                                attempts.withLock { $0 += 1 }
+                                throw failure
+                            }
+                            return endpoint
+                        }, dispatchRetryTimeout: .milliseconds(1500)
+                    ) { _ in }
+                }
+                #expect(error?.localizedDescription == "Could not reach a runner to continue waiting for an execution slot.")
+                #expect(attempts.withLock { $0 } >= 2)
+                try await waitUntil { try await host.pool.status()?.waitingJobCount == 0 }
+            }
+        }
+        await host.management.shutDown()
+    }
+
+    enum SelectionResult: Equatable, Sendable { case busy, dispatchLost, holdLost, dispatchInProgress }
+
+    @Test(arguments: [SelectionResult.busy, .dispatchLost, .holdLost, .dispatchInProgress])
+    func dispatchAndHoldFailuresDuringRunnerSelection(result expected: SelectionResult) async throws {
+        let pairing = HostPairing(id: UUID(), name: "Manager", key: Data(repeating: 1, count: 32))
+        let mac = PairedMac(pairing: pairing, hostID: UUID())
+        let submission = RemoteOperation.Submission(id: UUID(), requestedAt: Date())
+        let selecting = AsyncStream<Void>.makeStream()
+        let handshakes = Mutex(0)
+        let (server, endpoint) = try await listener(key: pairing.symmetricKey, identity: pairing.id.uuidString) { request, reply, next in
+            switch request {
+            case .operation(.monitorSubmission):
+                if expected == .busy {
+                    let count = handshakes.withLock { count in
+                        count += 1
+                        return count
+                    }
+                    if count == 1 { throw CancellationError() }
+                }
+                try await reply(.completed)
+                if expected == .holdLost {
+                    for await _ in selecting.stream { break }
+                    try await reply(.refused("The hold expired."))
+                } else {
+                    _ = try await next()
+                }
+            case .operation(.dispatch):
+                try await reply(.operation(.dispatching))
+                selecting.continuation.yield()
+                switch expected {
+                case .holdLost: _ = try await next()
+                case .busy, .dispatchLost, .dispatchInProgress:
+                    try await Task.sleep(for: .seconds(3))
+                    if expected == .dispatchLost { throw CancellationError() }
+                    try await reply(.operation(expected == .dispatchInProgress ? .dispatchInProgress : .busy))
+                }
+            default: throw HostLinkError.unexpectedReply
+            }
+        }
+        defer { server.cancel() }
+        let hold = RemoteOperationClient.SubmissionHold()
+        defer { hold.close() }
+        let token = try #require(try await hold.connect(submission.id, to: mac, at: endpoint))
+        let job = RemoteOperation(repository: "Project", name: "Project", directory: "", action: "build", arguments: [],
+                                  submission: submission, submissionHold: token)
+        try #require(hold.canRetryDispatch(for: .seconds(2)))
+        let result = await #expect(throws: HostAvailability.self) {
+            try await HostLink.within(.seconds(6)) {
+                try await RemoteOperationClient.exchange(.dispatch(job, allowRuntimeDownload: false), with: mac, at: endpoint, hold: hold) { _, _ in }
+            }
+        }
+        switch expected {
+        case .holdLost:
+            guard case .unavailable("The hold expired.")? = result else { throw HostLinkError.unexpectedReply }
+        case .dispatchLost, .dispatchInProgress:
+            try hold.check()
+            guard case .retryDispatch? = result else { throw HostLinkError.unexpectedReply }
+            #expect(!hold.canRetryDispatch(for: .seconds(2)))
+        case .busy:
+            try hold.check()
+            guard case .busy? = result else { throw HostLinkError.unexpectedReply }
+            #expect(handshakes.withLock { $0 } == 2)
+            #expect(hold.canRetryDispatch(for: .seconds(2)))
+        }
+    }
+
     @Test func aHostDispatchesAnUncommittedCheckoutToItsNextAvailableRunner() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let (host, storage, shown, endpoint, directory) = try await hostAndCheckout(at: root)
+        let logs = host.installation.logsDirectory.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
         let worker = managedMac(named: "Runner", at: root.appending(path: "Runner"), operationTool: try operationTool(at: root),
                                 operationKeepaliveTimeout: .seconds(9))
         worker.storageDidBecomeAvailable(try worker.installation.initializeStorage())
@@ -1696,6 +1957,7 @@ struct HostPairingTests {
         let output = root.appending(path: "Output")
         let received = Output()
         let progress = Output()
+        let discoveryInterrupted = Mutex(false)
         let occupied = Task { try await worker.pool.withSlot { try await Task.sleep(for: .seconds(60)) } }
         defer { occupied.cancel() }
         try await waitUntil { try await worker.pool.status()?.activeJobCount == 1 }
@@ -1704,6 +1966,11 @@ struct HostPairingTests {
                 ["build", "--scheme=App"], in: checkout, host: shown, outputDirectory: output,
                 endpoint: { _ in
                     if !occupied.isCancelled, progress.text.contains("Waiting for an eligible slot (") {
+                        let interrupted = discoveryInterrupted.withLock { interrupted in
+                            defer { interrupted = true }
+                            return interrupted
+                        }
+                        if !interrupted { throw NWError.posix(.ENETDOWN) }
                         // Endpoint lookup can outlast an ordinary retry on both execution Macs.
                         try await Task.sleep(for: .seconds(6))
                         #expect(try await host.pool.status()?.waitingJobCount == 1)
@@ -1715,7 +1982,15 @@ struct HostPairingTests {
                 }, progress: { progress.append(Data("\($0)\n".utf8)) }, output: { received.append($0) }
             )
             #expect(result == 3)
+            #expect(discoveryInterrupted.withLock { $0 })
+            #expect(try await host.pool.status()?.waitingJobCount == 0)
+            #expect(try await worker.pool.status()?.waitingJobCount == 0)
         }
+        await host.operations.timeline.flush()
+        let timeline = try String(contentsOf: logs.appending(path: "github-job-timeline.jsonl"), encoding: .utf8)
+        #expect(timeline.split(separator: "\n").contains {
+            $0.contains("\"event\":\"admissionEnded\"") && $0.contains("\"reason\":\"dispatchedElsewhere\"")
+        })
         let stages = progress.text.split(separator: "\n").filter { !$0.hasSuffix("s elapsed)") }
         #expect(stages == ["Connecting to Managed", "Looking for an eligible runner", "Waiting for an eligible slot", "Transferring checkout to Runner",
                            "Checkout sent. Waiting for Runner to start", "Running on Runner"])
