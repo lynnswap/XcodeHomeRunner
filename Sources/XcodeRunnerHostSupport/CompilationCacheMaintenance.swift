@@ -261,7 +261,8 @@ package struct CompilationCacheMaintenance: Sendable {
         var failures: [String] = []
         for name in names where UUID(uuidString: name)?.uuidString == name {
             let result = withWatchdog("Deletion in \(namespace) has taken over five minutes (1 generation, \(name)).") {
-                let result = removefileat(queue.fd, name, nil, UInt32(REMOVEFILE_RECURSIVE))
+                // A single CAS generation can contain millions of files in a flat directory.
+                let result = removefileat(queue.fd, name, nil, UInt32(REMOVEFILE_RECURSIVE_SLIM))
                 return (result, errno)
             }
             if result.0 == 0 {

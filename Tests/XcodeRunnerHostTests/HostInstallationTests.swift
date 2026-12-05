@@ -83,6 +83,9 @@ struct HostInstallationTests {
         let staged = try #require(try files.contentsOfDirectory(at: queue, includingPropertiesForKeys: nil).first)
         let entry = staged.appending(path: "data")
         try Data().write(to: entry)
+        let unrelated = root.appending(path: "unrelated")
+        try Data().write(to: unrelated)
+        try files.createSymbolicLink(at: staged.appending(path: "link"), withDestinationURL: unrelated)
         try #require(chflags(entry.path, UInt32(UF_IMMUTABLE)) == 0)
         defer { _ = chflags(entry.path, 0) }
         try maintenance.deleteStaged()
@@ -91,6 +94,7 @@ struct HostInstallationTests {
         try #require(chflags(entry.path, 0) == 0)
         try maintenance.deleteStaged()
         #expect(try files.contentsOfDirectory(atPath: queue.path).isEmpty)
+        #expect(files.fileExists(atPath: unrelated.path))
     }
 
     @Test func hostedJobsUseEnabledDefaultsAndKeepExplicitOverrides() throws {
