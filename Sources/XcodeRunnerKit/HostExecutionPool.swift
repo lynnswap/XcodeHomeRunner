@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import OSLog
 
 /// The routing label is part of the registration: GitHub must select the queue before sending a job.
 package enum RunnerWorkload: String, CaseIterable, Sendable {
@@ -278,7 +279,7 @@ public struct HostExecutionPool: Sendable {
     ///
     /// Waiting is cancellable. Lock or configuration failures never bypass
     /// the limit. Processes use kernel locks, so no stale PID files are needed.
-    /// Waiting operations start in their local registration order.
+    /// Waiting operations share slots in request-time order, with registration order breaking ties.
     /// Failing to release the slot or its waiting record throws HostExecutionCleanupFailure.
     public func withSlot<Result: Sendable>(
         operation: @Sendable () async throws -> Result
@@ -288,9 +289,10 @@ public struct HostExecutionPool: Sendable {
 
     /// Gives a job supervisor the live descriptor so a surviving child keeps the job's slot.
     package func withSlotDescriptor<Result: Sendable>(
+        requestedAt: Date = Date(), waiting job: WaitingJob? = nil,
         _ operation: @Sendable (Int32) async throws -> Result
     ) async throws -> Result {
-        let outcome = await slotOutcomeWithDescriptor { descriptor async -> Swift.Result<Result, any Error> in
+        let outcome = await slotOutcomeWithDescriptor(requestedAt: requestedAt, waiting: job) { descriptor async -> Swift.Result<Result, any Error> in
             do { return .success(try await operation(descriptor)) }
             catch { return .failure(error) }
         }
@@ -305,12 +307,13 @@ public struct HostExecutionPool: Sendable {
     ///
     /// The value is a failure only when the operation did not start.
     func slotOutcome<Value: Sendable>(
-        operation: @Sendable () async -> Value
+        requestedAt: Date, operation: @Sendable () async -> Value
     ) async -> CleanupOutcome<Value> {
-        await slotOutcomeWithDescriptor { _ in await operation() }
+        await slotOutcomeWithDescriptor(requestedAt: requestedAt) { _ in await operation() }
     }
 
     private func slotOutcomeWithDescriptor<Value: Sendable>(
+        requestedAt: Date = Date(), waiting job: WaitingJob? = nil,
         operation: @Sendable (Int32) async -> Value
     ) async -> CleanupOutcome<Value> {
         let waiter: Waiter
@@ -318,9 +321,12 @@ public struct HostExecutionPool: Sendable {
         do {
             try Task.checkCancellation()
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            let registration = try await registerWaiter()
-            waiter = registration.waiter
-            ownership = registration.ownership
+            if let job {
+                waiter = job.waiter
+                ownership = job.ownership
+            } else {
+                (waiter, ownership) = try await registerWaiter(requestedAt: requestedAt)
+            }
         } catch {
             return CleanupOutcome(value: .failure(error))
         }
@@ -362,6 +368,34 @@ public struct HostExecutionPool: Sendable {
         package func withDescriptor(_ operation: @Sendable (Int32) async throws -> Void) async throws {
             try await HostExecutionPool.withHandle(handle) { try await operation(handle.fileDescriptor) }
         }
+    }
+
+    /// Keeps a request visible between dashboard retries or while a listener waits for GitHub.
+    /// Dropping the handle releases ownership. The next pool inspection removes abandoned records.
+    package struct WaitingJob: Sendable {
+        fileprivate let waiter: Waiter
+        fileprivate let ownership: FileHandle
+        package var identifier: String { waiter.url.lastPathComponent }
+    }
+
+    package func enqueue(requestedAt: Date) async throws -> WaitingJob {
+        let (waiter, ownership) = try await registerWaiter(requestedAt: requestedAt)
+        return WaitingJob(waiter: waiter, ownership: ownership)
+    }
+
+    package func eligibleWaitingJobs() async throws -> Set<String> {
+        let coordinator = try Self.open(root.appending(path: "pool.lock"))
+        return try await Self.withHandle(coordinator) {
+            try await Self.lock(coordinator)
+            guard let configuration = try configuration() else { return [] }
+            let free = try configuration.maximumConcurrentJobs - inspectSlots().activeJobCount
+            guard free > 0 else { return [] }
+            return try Set(inspectWaiters().prefix(free).map { $0.url.lastPathComponent })
+        }
+    }
+
+    package func reserve(_ job: WaitingJob) async throws -> Reservation? {
+        try await claimSlot(for: job.waiter).map(Reservation.init)
     }
 
     /// Returns immediately when the pool is full or an earlier job is waiting.
@@ -448,11 +482,17 @@ public struct HostExecutionPool: Sendable {
             let slots = try inspectSlots()
             guard slots.activeJobCount < configuration.maximumConcurrentJobs else { return nil }
             let waiters = try inspectWaiters()
-            guard waiters.first?.url.lastPathComponent == waiter?.url.lastPathComponent else { return nil }
+            let free = configuration.maximumConcurrentJobs - slots.activeJobCount
+            if let waiter {
+                guard waiters.prefix(free).contains(where: { $0.url.lastPathComponent == waiter.url.lastPathComponent }) else { return nil }
+            } else if waiters.count >= free { return nil }
             let handle = try Self.open(directory.appending(path: "slot-\(slots.availableIndex).lock"))
             do {
                 if try Self.tryLock(handle) {
-                    if let waiter { try Self.removeWaiter(waiter.url) }
+                    if let waiter {
+                        try Self.removeWaiter(waiter.url)
+                        recordSlot(for: waiter, index: slots.availableIndex)
+                    }
                     return handle
                 }
             } catch {
@@ -463,16 +503,52 @@ public struct HostExecutionPool: Sendable {
         }
     }
 
-    private struct Waiter: Sendable {
+    /// The coordinator lock serializes appends and rotation across the host and standalone CLI processes.
+    private func recordSlot(for waiter: Waiter, index: Int) {
+        struct Admission: Encodable {
+            let requestedAt: Date
+            let slotAcquiredAt = Date()
+            let waiter: String
+            let slot: Int
+            let reason = "oldestEligible"
+        }
+        let url = directory.appending(path: "slot-admissions.jsonl")
+        do {
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .custom { date, encoder in
+                var value = encoder.singleValueContainer()
+                try value.encode(date.ISO8601Format(.init(includingFractionalSeconds: true)))
+            }
+            var line = try encoder.encode(Admission(requestedAt: waiter.requestedAt, waiter: waiter.url.lastPathComponent, slot: index))
+            line.append(0x0a)
+            let file = try Self.open(url)
+            try Self.withHandle(file) {
+                if try file.seekToEnd() > 1024 * 1024 {
+                    let previous = directory.appending(path: "slot-admissions.previous.jsonl")
+                    guard rename(url.path, previous.path) == 0 else { throw Self.posixError() }
+                    let next = try Self.open(url)
+                    try Self.withHandle(next) { try next.write(contentsOf: line) }
+                } else {
+                    try file.write(contentsOf: line)
+                }
+            }
+        } catch {
+            Logger(subsystem: "lynnpd.xcodehomerunner", category: "Admission").error("Could not record a pool admission: \(error.localizedDescription)")
+        }
+    }
+
+    fileprivate struct Waiter: Sendable {
+        let requestedAt: Date
         let sequence: Int
         let url: URL
     }
 
-    private func registerWaiter() async throws -> (waiter: Waiter, ownership: FileHandle) {
+    private func registerWaiter(requestedAt: Date) async throws -> (waiter: Waiter, ownership: FileHandle) {
         let coordinator = try Self.open(root.appending(path: "pool.lock"))
         return try await Self.withHandle(coordinator) {
             try await Self.lock(coordinator)
             guard try configuration() != nil else { throw ConfigurationError.notConfigured(directory: directory) }
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             let previousSequence = try inspectWaiters().map(\.sequence).max() ?? -1
             let (sequence, overflow) = previousSequence.addingReportingOverflow(1)
             guard !overflow else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(EOVERFLOW)) }
@@ -482,7 +558,8 @@ public struct HostExecutionPool: Sendable {
                 guard try Self.tryLock(handle) else {
                     throw NSError(domain: NSPOSIXErrorDomain, code: Int(EAGAIN))
                 }
-                return (Waiter(sequence: sequence, url: url), handle)
+                try FileManager.default.setAttributes([.modificationDate: requestedAt], ofItemAtPath: url.path)
+                return (Waiter(requestedAt: requestedAt, sequence: sequence, url: url), handle)
             } catch {
                 return try Self.withHandle(handle) { throw error }
             }
@@ -510,11 +587,15 @@ public struct HostExecutionPool: Sendable {
                           UUID(uuidString: String(parts[1])) != nil else {
                         throw ConfigurationError.invalidStoredWaiter(entry)
                     }
-                    waiters.append(Waiter(sequence: sequence, url: entry))
+                    var info = stat()
+                    guard fstat(handle.fileDescriptor, &info) == 0 else { throw Self.posixError() }
+                    let modified = info.st_mtimespec
+                    let date = Date(timeIntervalSince1970: Double(modified.tv_sec) + Double(modified.tv_nsec) / 1e9)
+                    waiters.append(Waiter(requestedAt: date, sequence: sequence, url: entry))
                 }
             }
         }
-        return waiters.sorted { $0.sequence < $1.sequence }
+        return waiters.sorted { ($0.requestedAt, $0.sequence) < ($1.requestedAt, $1.sequence) }
     }
 
     private static func removeWaiter(_ url: URL) throws {

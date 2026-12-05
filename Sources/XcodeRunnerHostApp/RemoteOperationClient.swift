@@ -627,12 +627,12 @@ enum RemoteOperationClient {
     /// - Returns: The command's exit status.
     static func run(
         _ action: String, arguments: [String], workflow: WorkflowInvocation? = nil, in checkout: Checkout, on host: PairedMac, at endpoint: NWEndpoint,
-        outputDirectory: URL, automatic: Bool = false, allowRuntimeDownload: Bool = false, version: Int = HostLink.version,
+        outputDirectory: URL, automatic: Bool = false, submission: RemoteOperation.Submission? = nil, allowRuntimeDownload: Bool = false, version: Int = HostLink.version,
         progress: RemoteOperationProgress? = nil, includePaths: [String] = [], warning: @escaping @Sendable (String) -> Void = { _ in },
         output: @escaping @Sendable (Data) throws -> Void
     ) async throws -> Int32 {
         let operation = RemoteOperation(
-            repository: checkout.repository, name: checkout.name, directory: checkout.directory, action: action, arguments: arguments, workflow: workflow
+            repository: checkout.repository, name: checkout.name, directory: checkout.directory, action: action, arguments: arguments, workflow: workflow, submission: submission
         )
         let request: RemoteOperationRequest
         if action == "workflow" { request = .workflow(operation, dispatch: true) }
@@ -777,6 +777,7 @@ enum RemoteOperationClient {
         includePaths: [String],
         output: @escaping @Sendable (Data) throws -> Void
     ) async throws -> Int32 {
+        let submission = RemoteOperation.Submission(id: UUID(), requestedAt: Date())
         var allowRuntimeDownload = false
         while true {
             try Task.checkCancellation()
@@ -792,7 +793,7 @@ enum RemoteOperationClient {
             }
             do {
                 return try await run(command[0], arguments: workflow == nil ? Array(command.dropFirst()) : [], workflow: workflow,
-                                     in: checkout, on: host, at: address, outputDirectory: outputDirectory, automatic: true,
+                                     in: checkout, on: host, at: address, outputDirectory: outputDirectory, automatic: true, submission: submission,
                                      allowRuntimeDownload: allowRuntimeDownload, progress: reporter, includePaths: includePaths,
                                      warning: { reporter.finish("Warning: \($0)") }, output: output)
             } catch HostAvailability.needsRuntimeDownload where !allowRuntimeDownload {

@@ -47,6 +47,21 @@ struct GitHubAccount: Codable, Equatable, Sendable {
     let login: String
 }
 
+/// A queued job reported by the Actions REST API. Its numeric ID is not a scale-set request ID.
+struct GitHubQueuedJob: Codable, Equatable, Sendable {
+    let id: Int64
+    let runID: Int64
+    let requestedAt: Date
+    let queuedAt: Date?
+    let labels: [String]
+    let name: String
+
+    static func oldestFirst(_ lhs: Self, _ rhs: Self) -> Bool {
+        (lhs.requestedAt, lhs.runID, lhs.queuedAt ?? lhs.requestedAt, lhs.id)
+            < (rhs.requestedAt, rhs.runID, rhs.queuedAt ?? rhs.requestedAt, rhs.id)
+    }
+}
+
 struct GitHubRunnerLabel: Codable, Equatable, Sendable {
     let name: String
 }
@@ -132,6 +147,54 @@ struct GitHubClient: Sendable {
         return try await pages(path: "repos/\(repository.fullName)/actions/runners", accessToken: accessToken) {
             try JSONDecoder().decode(Runners.self, from: $0).runners
         }
+    }
+
+    func queuedJobs(repositoryID: Int, accessToken: String) async throws -> [GitHubQueuedJob] {
+        struct Run: Decodable {
+            let id: Int64
+            let created_at: Date
+            let run_started_at: Date?
+            let run_attempt: Int
+        }
+        struct Runs: Decodable { let workflow_runs: [Run] }
+        struct Job: Decodable {
+            let id: Int64
+            let created_at: Date?
+            let status: String
+            let name: String
+            let labels: [String]?
+        }
+        struct Jobs: Decodable { let jobs: [Job] }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let path = "repositories/\(repositoryID)/actions/runs"
+        var runs: [Int64: Run] = [:]
+        // An active run can already have completed siblings, or jobs waiting on an environment or concurrency group.
+        for status in ["queued", "in_progress", "pending", "waiting", "requested"] {
+            let page = try await pages(path: path, accessToken: accessToken, query: [
+                URLQueryItem(name: "status", value: status), URLQueryItem(name: "exclude_pull_requests", value: "true")
+            ]) { try decoder.decode(Runs.self, from: $0).workflow_runs }
+            for run in page { runs[run.id] = run }
+        }
+        var result: [GitHubQueuedJob] = []
+        for run in runs.values {
+            let jobs: [Job]
+            do {
+                jobs = try await pages(path: path + "/\(run.id)/attempts/\(run.run_attempt)/jobs", accessToken: accessToken) {
+                    try decoder.decode(Jobs.self, from: $0).jobs
+                }
+            } catch GitHubError.response(status: 404, message: _) {
+                // A run can disappear between listing it and reading its jobs.
+                continue
+            }
+            let requested = run.run_attempt == 1 ? run.created_at : run.run_started_at
+            for job in jobs where job.status == "queued" {
+                guard let labels = job.labels, !labels.isEmpty else { continue }
+                result.append(.init(id: job.id, runID: run.id, requestedAt: requested ?? job.created_at ?? run.created_at,
+                                    queuedAt: job.created_at, labels: labels, name: job.name))
+            }
+        }
+        return result.sorted(by: GitHubQueuedJob.oldestFirst)
     }
 
     func removeJobScaleSet(_ name: String, in repository: GitHubRepository, accessToken: String) async throws {
@@ -291,13 +354,13 @@ struct GitHubClient: Sendable {
     }
 
     private func pages<Element: Sendable>(
-        path: String, accessToken: String, decode: (Data) throws -> [Element]
+        path: String, accessToken: String, query: [URLQueryItem] = [], decode: (Data) throws -> [Element]
     ) async throws -> [Element] {
         var all: [Element] = []
         var page = 1
         while true {
             var components = URLComponents(url: URL(string: "https://api.github.com/")!.appending(path: path), resolvingAgainstBaseURL: false)!
-            components.queryItems = [URLQueryItem(name: "per_page", value: "100"), URLQueryItem(name: "page", value: String(page))]
+            components.queryItems = query + [URLQueryItem(name: "per_page", value: "100"), URLQueryItem(name: "page", value: String(page))]
             let (data, response) = try await request(apiRequest(url: components.url!, accessToken: accessToken))
             all.append(contentsOf: try decode(data))
             guard response.value(forHTTPHeaderField: "Link")?.contains("rel=\"next\"") == true else { return all }

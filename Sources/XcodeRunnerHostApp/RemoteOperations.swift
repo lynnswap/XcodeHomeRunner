@@ -24,13 +24,72 @@ final class RemoteOperations {
     private let runnerName: String
     /// The storage that jobs use, once the host prepared it.
     var storage: HostInstallation.Storage?
+    let timeline: GitHubJobTimeline
+    fileprivate struct PendingID: Hashable {
+        let dashboard: UUID
+        let submission: UUID
+
+        init?(_ operation: RemoteOperation, from dashboard: UUID) {
+            guard let submission = operation.submission else { return nil }
+            self.dashboard = dashboard
+            self.submission = submission.id
+        }
+    }
+    private struct Pending {
+        let directory: URL
+        let waiter: HostExecutionPool.WaitingJob
+        var expires: Task<Void, Never>?
+    }
+    private var pending: [PendingID: Pending] = [:]
     private let operationStorage: RemoteOperationStorage
 
     init(installation: HostInstallation, tool: URL, runnerName: String) {
         self.installation = installation
+        timeline = GitHubJobTimeline(logsDirectory: installation.logsDirectory.deletingLastPathComponent())
         self.tool = tool
         self.runnerName = runnerName
         self.operationStorage = RemoteOperationStorage(records: installation.hostRoot.appending(path: "RemoteOperationCleanup"))
+    }
+
+    fileprivate func reserve(_ operation: RemoteOperation, key: PendingID?, in pool: HostExecutionPool,
+                             workload: RunnerWorkload) async throws -> HostExecutionPool.Reservation? {
+        guard let key, let submission = operation.submission else { return try await pool.reserveAvailableSlot() }
+        let waiter: HostExecutionPool.WaitingJob
+        if let previous = pending[key], previous.directory == pool.directory {
+            waiter = previous.waiter
+        } else {
+            waiter = try await pool.enqueue(requestedAt: submission.requestedAt)
+            timeline.record(.init(event: .admissionQueued, workload: workload.rawValue, requestedAt: submission.requestedAt,
+                                  prioritySource: "dashboard", submissionID: submission.id, queueTime: submission.requestedAt))
+        }
+        do {
+            if let reserved = try await pool.reserve(waiter) {
+                pending[key] = nil
+                timeline.record(.init(event: .slotAcquired, workload: workload.rawValue, requestedAt: submission.requestedAt,
+                                      prioritySource: "dashboard", submissionID: submission.id, queueTime: submission.requestedAt))
+                return reserved
+            }
+        } catch {
+            pending[key] = nil
+            throw error
+        }
+        pending[key] = Pending(directory: pool.directory, waiter: waiter)
+        return nil
+    }
+
+    fileprivate func resumeDispatch(_ key: PendingID?) {
+        if let key { pending[key]?.expires?.cancel() }
+    }
+
+    fileprivate func endDispatch(_ key: PendingID?, expectsRetry: Bool = false) {
+        guard let key, pending[key] != nil else { return }
+        pending[key]?.expires?.cancel()
+        guard expectsRetry else { pending[key] = nil; return }
+        // The dashboard can retry only after it receives busy from the last Mac tried.
+        pending[key]?.expires = Task {
+            do { try await Task.sleep(for: .seconds(5)) } catch { return }
+            pending[key] = nil
+        }
     }
 
     /// The dashboard's connection ended while it sent the checkout.
@@ -789,6 +848,10 @@ extension HostSettingsModel {
         next: @escaping @Sendable () async throws -> HostLinkRequest,
         reply: @escaping @Sendable (HostLinkReply) async throws -> Void
     ) async throws {
+        let key = RemoteOperations.PendingID(operation, from: dashboard)
+        operations.resumeDispatch(key)
+        var expectsRetry = false
+        defer { operations.endDispatch(key, expectsRetry: expectsRetry) }
         var busy = false
         var needsDownload = false
         var reasons: [String] = []
@@ -816,7 +879,7 @@ extension HostSettingsModel {
                 throw HostAvailability.unavailable("\(HostPane.macName) has no slots enabled for \(workload.rawValue).")
             }
             let admission = configuration == nil ? pool : selected
-            reservation = try await admission.reserveAvailableSlot()
+            reservation = try await operations.reserve(operation, key: key, in: admission, workload: workload)
             busy = reservation == nil
         } catch HostAvailability.needsRuntimeDownload {
             needsDownload = true
@@ -829,6 +892,7 @@ extension HostSettingsModel {
             reasons.append(error.localizedDescription)
             reservation = nil
         }
+        if !busy { operations.endDispatch(key) }
         if let reservation {
             let matchedLabels = labels
             let selectedWorkflowXcode = workflowXcode
@@ -846,7 +910,7 @@ extension HostSettingsModel {
             // The worker knows only its manager's pairing. Keep different dashboards' checkout folders distinct.
             let forwarded = RemoteOperation(
                 repository: "\(dashboard.uuidString)/\(operation.repository)", name: operation.name,
-                directory: operation.directory, action: operation.action, arguments: operation.arguments, workflow: operation.workflow
+                directory: operation.directory, action: operation.action, arguments: operation.arguments, workflow: operation.workflow, submission: operation.submission
             )
             for mac in managedMacs.macs {
                 guard let endpoint = managedMacs.endpoint(for: mac) else {
@@ -857,7 +921,8 @@ extension HostSettingsModel {
                     do { _ = try await managedMacs.synchronizedSettings(of: mac, at: endpoint) }
                     catch { throw HostAvailability.unavailable(error.localizedDescription) }
                     try await RemoteOperations.forward(
-                        forwarded, to: mac, at: endpoint, allowRuntimeDownload: allowRuntimeDownload, next: next, reply: reply
+                        forwarded, to: mac, at: endpoint, allowRuntimeDownload: allowRuntimeDownload,
+                        accepted: { self.operations.endDispatch(key) }, next: next, reply: reply
                     )
                     return
                 } catch HostAvailability.needsRuntimeDownload {
@@ -869,9 +934,12 @@ extension HostSettingsModel {
                 }
             }
         }
-        if needsDownload { try await reply(.operation(.needsRuntimeDownload)) }
-        else if busy { try await reply(.operation(.busy)) }
-        else { try await reply(.operation(.unavailable(reasons.joined(separator: " ")))) }
+        if needsDownload || busy {
+            try await reply(.operation(needsDownload ? .needsRuntimeDownload : .busy))
+            expectsRetry = true
+        } else {
+            try await reply(.operation(.unavailable(reasons.joined(separator: " "))))
+        }
     }
 }
 
@@ -880,12 +948,13 @@ extension RemoteOperations {
     /// transfer or build is final, since the worker may have already started it.
     nonisolated static func forward(
         _ operation: RemoteOperation, to mac: PairedMac, at endpoint: NWEndpoint, allowRuntimeDownload: Bool,
-        next: @escaping @Sendable () async throws -> HostLinkRequest,
+        accepted didAccept: @escaping @MainActor @Sendable () -> Void, next: @escaping @Sendable () async throws -> HostLinkRequest,
         reply: @escaping @Sendable (HostLinkReply) async throws -> Void
     ) async throws {
         let request: RemoteOperationRequest = operation.action == "workflow" ? .workflow(operation, dispatch: false)
             : .startIfAvailable(operation, allowRuntimeDownload: allowRuntimeDownload)
         try await RemoteOperationClient.exchange(request, with: mac, at: endpoint) { accepted, worker in
+            await didAccept()
             try await reply(accepted)
             try await withThrowingTaskGroup(of: Void.self) { group in
                 group.addTask {

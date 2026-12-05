@@ -34,6 +34,24 @@ actor GitHubTestTransport {
 }
 
 struct GitHubClientTests {
+    @Test func queuedJobsUseTheCurrentAttemptAndExcludeBlockedDependencies() async throws {
+        let path = "/repositories/7/actions/runs"
+        let active = #"{"id":8,"run_attempt":2,"created_at":"2026-01-01T01:00:00Z","run_started_at":"2026-01-03T01:00:00Z"}"#
+        let jobs = #"{"jobs":[{"id":3,"created_at":"2026-01-03T02:00:00Z","status":"queued","name":"after build","labels":["macOS"]},{"id":4,"created_at":"2026-01-03T01:00:00Z","status":"waiting","name":"approval","labels":["macOS"]}]}"#
+        let transport = GitHubTestTransport([
+            .init(path: path, body: #"{"workflow_runs":[]}"#),
+            .init(path: path, body: #"{"workflow_runs":[\#(active)]}"#),
+            .init(path: path, body: #"{"workflow_runs":[]}"#),
+            .init(path: path, body: #"{"workflow_runs":[]}"#),
+            .init(path: path, body: #"{"workflow_runs":[]}"#),
+            .init(path: path + "/8/attempts/2/jobs", body: jobs)
+        ])
+        let queue = try await transport.client.queuedJobs(repositoryID: 7, accessToken: "fixture")
+        #expect(queue.map(\.id) == [3])
+        #expect(queue.first?.requestedAt.ISO8601Format() == "2026-01-03T01:00:00Z")
+        #expect(queue.first?.queuedAt?.ISO8601Format() == "2026-01-03T02:00:00Z")
+    }
+
     @MainActor @Test func verifiesPendingDemandAfterObservingAWorkerDuringAPollFailure() async throws {
         let (launches, launch) = AsyncStream<Void>.makeStream()
         let (observations, observed) = AsyncStream<Void>.makeStream()

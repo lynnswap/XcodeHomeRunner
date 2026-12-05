@@ -82,6 +82,7 @@ struct BuildOptions: ParsableArguments {
     var additionalArguments: [String] = []
 
     func run(_ action: XcodeBuildAction) async throws {
+        let requestedAt = Date()
         let host = try HostInstallation.hostedConfiguration()
         if host == nil, !local, action != .testWithoutBuilding, HostApp.executable() != nil,
            ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] != "true" {
@@ -200,12 +201,18 @@ struct BuildOptions: ParsableArguments {
                 let selected = workload.pool(in: pool)
                 runner.executionPool = try selected.configuration() == nil ? pool : selected
             }
+        } else if local {
+            let base = HostExecutionPool(directory: HostInstallation().poolDirectory)
+            if try base.configuration() != nil {
+                let selected = workload.pool(in: base)
+                runner.executionPool = try selected.configuration() == nil ? base : selected
+            }
         }
         let configuredRunner = runner
         let packageFailure = host.map { PrivatePackageFailure(hostRoot: $0.hostRoot, quiet: request.arguments.contains("-quiet")) }
         let task = Task {
             do {
-                let result = try await configuredRunner.run(action, request: request) { data in
+                let result = try await configuredRunner.run(action, request: request, requestedAt: requestedAt) { data in
                     packageFailure?.observe(data)
                     try FileHandle.standardOutput.write(contentsOf: data)
                 }

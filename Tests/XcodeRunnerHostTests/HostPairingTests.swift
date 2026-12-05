@@ -1592,6 +1592,24 @@ struct HostPairingTests {
         #expect(files.fileExists(atPath: output.appending(path: "Job/Results.xcresult/Info.plist").path))
     }
 
+    @Test func dashboardWaiterSurvivesUntilDispatchCanReturnBusy() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = managedMac(at: root)
+        host.storageDidBecomeAvailable(try host.installation.initializeStorage())
+        try await host.pool.configure(maximumConcurrentJobs: 1)
+        let job = RemoteOperation(repository: "Project", name: "Project", directory: "", action: "build", arguments: [],
+                                  submission: .init(id: UUID(), requestedAt: Date()))
+        try await host.pool.withSlot {
+            try await host.dispatch(job, from: UUID(), includingManagedMacs: false, allowRuntimeDownload: false,
+                next: { throw HostLinkError.unexpectedReply }, reply: { response in
+                    guard case .operation(.busy) = response else { Issue.record("Expected a busy pool"); return }
+                    try await Task.sleep(for: .seconds(6))
+                    #expect(try await host.pool.status()?.waitingJobCount == 1)
+                })
+        }
+    }
+
     @Test func aHostDispatchesAnUncommittedCheckoutToItsNextAvailableRunner() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

@@ -101,7 +101,8 @@ tests that change system data or require a new device.
 
 ## Shared execution limit
 
-A host supplies its own pool. For standalone builds, configure a directory
+On a configured host, `--local` builds and tests join that Mac's pool for
+the requested destination. To use a separate pool for standalone builds, configure a directory
 shared by the processes on this Mac that should use the same limit.
 
 ```sh

@@ -7,7 +7,7 @@ import XcodeRunnerKit
 /// A local timeline of what the host could observe before a GitHub job started.
 final class GitHubJobTimeline: Sendable {
     enum Event: String, Encodable, Sendable {
-        case poolSample
+        case poolSample, queueUnavailable, capacityOffered, availableJobsLookupFailed
         case listenerConnecting, listenerUnavailable, sessionOpened, sessionStopped
         case pollSent, pollResponded, pollInterrupted, messageUndecodable
         case offerReceived, assignmentReceived, jobStarted, jobCompleted
@@ -74,6 +74,10 @@ final class GitHubJobTimeline: Sendable {
         var workflowRunID: Int64?
         var jobID: UUID?
         var requestedLabels: [String]?
+        var requestedAt: Date?
+        var prioritySource: String?
+        var candidateJobID: Int64?
+        var submissionID: UUID?
         var queueTime: Date?
         var scaleSetAssignTime: Date?
         var runnerAssignTime: Date?

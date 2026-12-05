@@ -51,10 +51,17 @@ public struct XcodeRunner: Sendable {
         request: XcodeBuildRequest,
         onOutput: (@Sendable (Data) throws -> Void)? = nil
     ) async throws -> XcodeBuildResult {
+        try await run(action, request: request, requestedAt: Date(), onOutput: onOutput)
+    }
+
+    package func run(
+        _ action: XcodeBuildAction, request: XcodeBuildRequest, requestedAt: Date,
+        onOutput: (@Sendable (Data) throws -> Void)? = nil
+    ) async throws -> XcodeBuildResult {
         guard let executionPool else {
             return try await runManaged(action, request: request, onOutput: onOutput).get()
         }
-        let slot = await executionPool.slotOutcome {
+        let slot = await executionPool.slotOutcome(requestedAt: requestedAt) {
             await runManaged(action, request: request, onOutput: onOutput)
         }
         let outcome: XcodeBuildOutcome

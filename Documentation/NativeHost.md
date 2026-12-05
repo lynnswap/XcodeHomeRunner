@@ -230,6 +230,21 @@ select a queue per job with a `runs-on` label:
 Use the workload label with any OS, architecture or tool version the job requires. When its queue is full, a
 GitHub job waits on GitHub. Each accepted job holds its slot through cleanup.
 
+With **Actions: read** access to the repository, the managing host reads queued
+jobs and shares their labels and timestamps with its runners. Each Mac offers its
+free slots to the oldest matching workflow attempts and dashboard requests.
+A job released by a dependency keeps its attempt's age. The dashboard retains
+its submission time when it retries on another Mac. GitHub chooses the job a
+runner picks up within a scale set and can requeue an expired assignment.
+
+For private repositories the GitHub App owner must request read access to
+Actions, and the installation owner must approve it. Until a queue can be read,
+the host rotates free slots among listeners. Under local load one listener at a
+time gets a turn to discover work. An older managing host also uses this path
+with an updated runner. Update the managing host first, then each runner and the
+dashboards that submit work. Existing scale sets and runner registrations carry
+over.
+
 Each managed registration has a GitHub runner scale set with its routing
 labels. The host starts a one-job runner for an accepted job. It uses the
 registration’s work folder and has a stable job runner name, recorded in
@@ -504,7 +519,20 @@ if you need to archive them while the host is writing.
    for GitHub. If eligible slots are already offered to other sets, the listener
    can wait for its turn. Positive capacity marked `holdingSlot` belongs to a
    job already in admission.
-3. Compare `admissionQueued` and `slotAcquired` for local admission wait. GitHub
+3. A `capacityOffered` record identifies the REST candidate by
+   `candidateJobID`, its job creation time by `queueTime`, and the time used
+   to rank it by `requestedAt`. A `queueUnavailable` record means that Mac
+   could not read a repository's backlog. `discoveryTurn` and `idleDiscovery`
+   identify offers made without a known candidate. Compare the candidate with
+   the actual `jobStarted` record and the Actions job history on both Macs.
+4. Compare `admissionQueued` and `slotAcquired` for local admission wait.
+   Their `prioritySource` identifies a matched workflow run, the advertised
+   candidate for an unidentified assignment, a GitHub queue time, a discovery
+   turn, or the first local observation. A missing `queueTime` means the
+   actual job's queue time was unavailable. Dashboard admissions carry a
+   `submissionID`. Each workload pool also writes `slot-admissions.jsonl`
+   with request and slot timestamps for waiting processes, including local CLI
+   jobs. The previous file is retained on rotation at 1 MiB. GitHub
    can redeliver a message if a capacity change made the listener reissue its
    poll before starting admission. For an offer the host also records the
    acquire request and whether GitHub granted it. `runnerLaunched` marks the
