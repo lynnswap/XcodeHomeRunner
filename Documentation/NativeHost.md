@@ -362,6 +362,9 @@ Xcode. **System selection** uses `xcode-select`.
 
 Before starting `xcodebuild` for a hosted GitHub Actions or dashboard job,
 the CLI moves obsolete generations out of that job’s `builtin` cache.
+This pre-build move applies to the cache location the runner selects and
+passes to `xcodebuild`. A location set by overriding
+`COMPILATION_CACHE_CAS_PATH` in the build settings is outside this step’s scope.
 The CLI retries busy cache locks for up to one second before starting
 the build. The host watches the entire cache tree for changes and scans all
 namespaces every 30 seconds. It keeps the two newest `v1` generations in each cache
