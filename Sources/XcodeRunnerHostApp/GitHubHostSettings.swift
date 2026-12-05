@@ -122,6 +122,28 @@ final class GitHubHostSettings {
         return combined.values.sorted { $0.fullName.localizedStandardCompare($1.fullName) == .orderedAscending }
     }
 
+    func compilationCacheRepositoryID(for name: String?) async -> Int? {
+        guard let name, PackageFetch.validRepository(name) else { return nil }
+        if let repository = (repositories + configuration.repositories).first(where: {
+            $0.fullName.caseInsensitiveCompare(name) == .orderedSame
+        }) { return repository.id }
+        // A dashboard can pair directly with a managed Mac. Such a Mac has
+        // the manager's runner registrations but does not share its GitHub sign-in.
+        guard management?.manager != nil else { return nil }
+        return await Self.runnerRepositoryID(for: name, installation: installation)
+    }
+
+    @concurrent private nonisolated static func runnerRepositoryID(for name: String, installation: HostInstallation) async -> Int? {
+        guard let runners = try? installation.runnerDirectories() else { return nil }
+        for runner in runners.directories {
+            guard let registration = try? runner.registration(as: RunnerFolder.Registration.self),
+                  registration.repositoryFullName?.caseInsensitiveCompare(name) == .orderedSame,
+                  let job = try? runner.jobRegistration() else { continue }
+            return job.repositoryID
+        }
+        return nil
+    }
+
     func packageManagerChanged() {
         Task { await preparePackageAccess() }
     }

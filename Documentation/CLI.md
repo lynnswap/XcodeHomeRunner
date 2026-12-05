@@ -119,12 +119,42 @@ idle devices.
 
 ## Shared compilation cache
 
-Pass `--compilation-cache <directory>` to a local operation to reuse compiler
-output across builds with separate DerivedData. GitHub jobs on an installed
-host share a cache by repository ID. Add `--map-source-directory` to reuse
-entries across checkout paths. This changes paths in debug information,
-coverage, and `#filePath`, so leave the option off for tests that locate fixtures
-through those paths. `--cache-diagnostics` reports cache hits and misses.
+On the same Mac, GitHub Actions jobs and dashboard jobs, including workflows,
+share `CompilationCache/<repository-ID>` when the host recognizes the
+dashboard checkout's GitHub remote. The runner prefers a GitHub `origin`
+and otherwise uses the only GitHub repository named by the remotes. If the
+host cannot identify the repository, it keeps a cache for that dashboard's
+local Git repository. DerivedData is per operation by default.
+
+For known repositories, the CLI maps the checkout and Swift package checkouts
+to `/^xcodeRunnerRepository` and `/^xcodeRunnerPackages`. Existing
+`--prefix-mapping` values for those paths take precedence. The Xcode build
+service, toolchain, destination architecture and other compiler inputs must
+agree for the jobs to reuse results. Use `--cache-diagnostics` to see hits and misses.
+
+Mapped paths also appear in debug information, coverage, `#filePath` and
+`__FILE__`. A test that opens a source file can read the live checkout root
+from the same environment variable it uses in CI. For example, if the test
+reads `MY_SOURCE_ROOT`, run this from the dashboard checkout.
+
+```sh
+xcode-runner test --package . --scheme MyLibrary \
+  --test-source-root-variable MY_SOURCE_ROOT
+```
+
+The CLI passes `TEST_RUNNER_MY_SOURCE_ROOT` to Xcode, which forwards it to
+the tests as `MY_SOURCE_ROOT`. The value names the repository root on the
+runner, including dashboard jobs submitted from a subdirectory and Actions
+jobs that build a separate Git worktree. For code that needs real
+paths to repository or package sources, pass `--no-map-source-directory`
+and omit any explicit `--prefix-mapping` for those paths. Compiler results
+that name source files can then be reused at the same checkout path.
+
+`--map-source-directory` still opts in to the original project-relative
+mapping as well as source-directory mapping. Use the default mapping to
+share with GitHub Actions jobs that use the repository prefixes above.
+For a standalone local operation, pass `--compilation-cache <directory>`
+to use a cache, with `--map-source-directory` or `--prefix-mapping` if needed.
 
 ## Logs and result bundles
 

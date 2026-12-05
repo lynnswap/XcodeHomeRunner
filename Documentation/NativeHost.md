@@ -480,9 +480,15 @@ The job data folder you select at installation holds these directories.
 | Directory | Contents |
 | --- | --- |
 | `Work/<runner-name>` | Checkouts and temporary job files |
-| `CompilationCache/<repository-ID>` | Compiler cache shared by jobs of that repository |
+| `CompilationCache/<repository-ID>` | Compiler cache shared by GitHub Actions and dashboard jobs of that repository |
+| `CompilationCache/remote-<key>` | Compiler cache for dashboard checkouts the host cannot match to a GitHub repository |
 | `RemotePackages/<key>` | Swift package seed and writable copies for a dashboard project. Rebuilt after moving storage. |
 | `Build/<operation-UUID>` | DerivedData, logs, and result bundles |
+
+Older hosts put dashboard jobs in `CompilationCache/remote`. Once this Mac
+and its dashboard jobs are using the new cache locations and all jobs from
+the old version have finished, you can remove that old directory to reclaim
+space. Rollback to an older host can recreate the directory as needed.
 
 Tools and service logs live under `~/Library/Application Support/XcodeRunnerKit`.
 Runner installations live under `~/Library/XcodeRunnerKit/runners`.

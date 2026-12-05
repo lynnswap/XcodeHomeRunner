@@ -42,6 +42,21 @@ You can repeat `--include-path` on dashboard `build`, `build-for-testing`, and `
 
 Direct builds and tests have no Git metadata on the runner. If a build script needs a revision or version, resolve it in the dashboard checkout and pass the input the script expects, for example `--environment "BUILD_REVISION=$(git rev-parse HEAD)"` for a script that reads `BUILD_REVISION`.
 
+## Run tests that open source files
+
+On a host that recognizes the checkout's GitHub remote, dashboard builds
+and workflows share compiler results with GitHub Actions on that Mac. The
+checkout path in `#filePath` and `__FILE__` is mapped to a stable prefix.
+
+If a test reads a checkout-root variable in CI, pass its name without the
+`TEST_RUNNER_` prefix. For example, add `--test-source-root-variable MY_SOURCE_ROOT`
+to a dashboard test whose code reads `MY_SOURCE_ROOT`. The runner supplies
+the actual path on its Mac, including for jobs submitted from subdirectories.
+If a test must open the path recorded by the compiler itself, use
+`--no-map-source-directory` and omit explicit source prefix mappings.
+`--map-source-directory` explicitly selects the original project-relative
+mapping. Leave that flag out to use repository mapping and share with CI.
+
 ## Run a whole workflow
 
 ```sh

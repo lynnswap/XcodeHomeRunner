@@ -13,11 +13,54 @@ struct Checkout: Equatable, Sendable {
     let root: URL
     /// The directory inside the checkout that the command ran in, or an empty string for `root`.
     let directory: String
-    /// Identifies the checkout's repository. Every worktree of a repository has the same value, so a host unpacks
-    /// them at one path and their builds share compiler cache entries.
+    /// Identifies the local Git repository. Its worktrees share a workspace allocation key on the host.
     let repository: String
     /// The repository's folder name.
     let name: String
+    /// The GitHub name used to look up the compilation cache on the host.
+    let githubRepository: String?
+
+    private static func githubRepository(at root: URL) async throws -> String? {
+        if let origin = try await githubRepository(forRemote: "origin", at: root) { return origin }
+        let remotes = try? await Self.git(["remote"], in: root)
+        try Task.checkCancellation()
+        var repositories: [String: String] = [:]
+        for remote in (remotes ?? "").split(separator: "\n") where remote != "origin" {
+            guard let name = try await githubRepository(forRemote: String(remote), at: root) else { continue }
+            repositories[name.lowercased()] = name
+        }
+        return repositories.count == 1 ? repositories.values.first : nil
+    }
+
+    private static func githubRepository(forRemote remote: String, at root: URL) async throws -> String? {
+        let expanded = try? await git(["remote", "get-url", "--", remote], in: root)
+        try Task.checkCancellation()
+        if let name = expanded.flatMap(Self.githubRepository(from:)) { return name }
+        // Git may rewrite a GitHub URL into an SSH alias for the account on this Mac.
+        let configured = try? await git(["config", "--get-all", "remote.\(remote).url"], in: root)
+        try Task.checkCancellation()
+        return configured?.split(separator: "\n").first.flatMap { githubRepository(from: String($0)) }
+    }
+
+    static func githubRepository(from remote: String) -> String? {
+        let remote = remote.trimmingCharacters(in: .whitespacesAndNewlines)
+        let path: String
+        if let url = URLComponents(string: remote), let host = url.host?.lowercased() {
+            let scheme = url.scheme?.lowercased() ?? ""
+            let sshSchemes = ["ssh", "git+ssh", "ssh+git"]
+            guard (host == "github.com" && (["https", "http", "git"] + sshSchemes).contains(scheme))
+                || (host == "ssh.github.com" && sshSchemes.contains(scheme)) else { return nil }
+            path = url.path
+        } else {
+            let parts = remote.split(separator: ":", maxSplits: 1)
+            guard parts.count == 2,
+                  parts[0].lowercased() == "git@github.com" || parts[0].lowercased() == "github.com" else { return nil }
+            path = String(parts[1])
+        }
+        var name = path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if name.hasSuffix(".git") { name.removeLast(4) }
+        return PackageFetch.validRepository(name) ? name : nil
+    }
 
     /// Finds the checkout that contains `directory`.
     static func containing(_ directory: URL) async throws -> Checkout {
@@ -36,7 +79,7 @@ struct Checkout: Equatable, Sendable {
         return Checkout(
             root: root, directory: prefix,
             repository: SHA256.hash(data: Data(common.path(percentEncoded: false).utf8)).map { String(format: "%02x", $0) }.joined(),
-            name: name
+            name: name, githubRepository: try await githubRepository(at: root)
         )
     }
 
@@ -828,7 +871,8 @@ enum RemoteOperationClient {
             repository: checkout.repository, name: checkout.name, directory: checkout.directory, action: action,
             arguments: arguments, workflow: workflow, submission: submission,
             supportsKeepalive: version >= RemoteOperation.keepaliveVersion ? true : nil,
-            submissionHold: await hold?.token
+            submissionHold: await hold?.token,
+            githubRepository: checkout.githubRepository
         )
         let request: RemoteOperationRequest
         if action == "workflow" { request = .workflow(operation, dispatch: true) }

@@ -3,6 +3,7 @@
 import argparse
 import concurrent.futures
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -19,6 +20,134 @@ def replace(path, old, new):
     text = path.read_text()
     assert old in text, (path, old)
     path.write_text(text.replace(old, new))
+
+
+def hosted_sharing(root, tool):
+    # Give the package a pinned Git dependency so this exercises the real dashboard
+    # package workspace as well as a CI job's explicit source-packages directory.
+    dependency = root / "FixtureDependency"
+    source = dependency / "Sources/FixtureDependency"
+    source.mkdir(parents=True)
+    (dependency / "Package.swift").write_text("""// swift-tools-version: 6.4
+import PackageDescription
+let package = Package(name: "FixtureDependency",
+    products: [.library(name: "FixtureDependency", targets: ["FixtureDependency"])],
+    targets: [.target(name: "FixtureDependency")])
+""")
+    (source / "Value.swift").write_text("public let fixtureValue = 17\npublic let fixturePath = #filePath\n")
+    for arguments in (["init", "-q"], ["add", "."], ["commit", "-qm", "Fixture"], ["tag", "1.0.0"]):
+        subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.com", *arguments],
+                       cwd=dependency, check=True, capture_output=True)
+    package = root / "template/BuildProbe"
+    shutil.copytree(REPO / "Tests/Fixtures/BuildProbe", package, ignore=shutil.ignore_patterns(".build", ".swiftpm"))
+    location = json.dumps(str(dependency), ensure_ascii=False)
+    replace(package / "Package.swift", "    targets: [",
+            f'    dependencies: [.package(url: {location}, from: "1.0.0")],\n    targets: [')
+    replace(package / "Package.swift", 'dependencies: ["BuildProbe"]',
+            'dependencies: ["BuildProbe", "FixtureDependency"]')
+    replace(package / "Tests/BuildProbeTests/BuildProbeTests.swift", "import BuildProbe",
+            "import BuildProbe\nimport FixtureDependency")
+    replace(package / "Tests/BuildProbeTests/BuildProbeTests.swift", "#expect(doubled(4) == 8)",
+            """#expect(doubled(4) == 8)
+    #expect(fixtureValue == 17)
+    if ProcessInfo.processInfo.environment["PROBE_MODE"] == "source" {
+        #expect(FileManager.default.fileExists(atPath: fixturePath))
+    }""")
+    subprocess.run(["xcrun", "swift", "package", "--disable-dependency-cache", "resolve"],
+                   cwd=package, check=True, stdout=subprocess.DEVNULL, timeout=180)
+
+    host, storage = root / "Host", root / "Storage"
+    (storage / "Build").mkdir(parents=True)
+    work = storage / "Work"
+    work.mkdir()
+    subprocess.run([tool, "pool", "configure", "--pool-directory", str(host / "Pool"),
+                    "--maximum-concurrent-jobs", "2"], check=True, capture_output=True)
+    environment = {**os.environ, "XCODE_RUNNER_HOST_ROOT": str(host),
+                   "XCODE_RUNNER_HOST_STORAGE_DIRECTORY": str(storage)}
+    # Use the same Xcode build service in every job, including a clean workflow environment.
+    for key in ("XCBBUILDSERVICE_PATH", "SWBBUILDSERVICE_PATH", "XCODE_RUNNER_GITHUB_JOB",
+                "XCODE_RUNNER_WORKFLOW_DIRECTORY", "XCODE_RUNNER_REMOTE_OPERATION_LEASE",
+                "XCODE_RUNNER_DASHBOARD_CACHE_NAMESPACE", "XCODE_RUNNER_DASHBOARD_CHECKOUT", "XCODE_RUNNER_PACKAGE_WORKSPACES"):
+        environment.pop(key, None)
+
+    def run(name, checkout, repository, kind, legacy=False, test_mode=None, actions_workspace=None):
+        if not checkout.exists():
+            shutil.copytree(package, checkout / "BuildProbe", ignore=shutil.ignore_patterns(".build", ".swiftpm"))
+        env = environment.copy()
+        options = []
+        xcode_options = ["-disablePackageRepositoryCache", "-onlyUsePackageVersionsFromResolvedFile",
+                         "-parallel-testing-enabled", "NO", "-jobs", "2"]
+        if kind == "actions":
+            # actions/checkout with a path places the Git root below GITHUB_WORKSPACE.
+            if actions_workspace is None:
+                subprocess.run(["git", "init", "-q"], cwd=checkout, check=True, capture_output=True)
+            env.update(GITHUB_WORKSPACE=str(actions_workspace or checkout.parent), GITHUB_REPOSITORY_ID=repository,
+                       GITHUB_ACTIONS="true", CI="true")
+            if legacy:
+                packages = root / name / "SourcePackages"
+                options += ["--derived-data", str(root / name / "DerivedData")]
+                options += ["--prefix-mapping", f"{checkout}=/^xcodeRunnerRepository",
+                            "--prefix-mapping", f"{packages}=/^xcodeRunnerPackages"]
+                xcode_options += ["-clonedSourcePackagesDirPath", str(packages)]
+            else:
+                options += ["--derived-data", "RelativeDerivedData"]
+                xcode_options += ["-clonedSourcePackagesDirPath", "RelativePackages"]
+        else:
+            env["XCODE_RUNNER_DASHBOARD_CACHE_NAMESPACE"] = repository
+            if kind == "workflow":
+                scratch = work / name
+                scratch.mkdir()
+                env.update(GITHUB_WORKSPACE=str(checkout), XCODE_RUNNER_WORKFLOW_DIRECTORY=str(scratch))
+            else:
+                env.update(XCODE_RUNNER_DASHBOARD_CHECKOUT=str(checkout),
+                           XCODE_RUNNER_PACKAGE_WORKSPACES=str(storage / "RemotePackages" / name))
+        if test_mode:
+            options += ["--environment", "TEST_RUNNER_PROBE_MODE=" + test_mode]
+        if test_mode == "checkout":
+            options += ["--test-source-root-variable", "PROBE_CHECKOUT",
+                        "--environment", "TEST_RUNNER_PROBE_EXPECTED_CHECKOUT=" + str(checkout)]
+        if test_mode == "source":
+            options += ["--no-map-source-directory"]
+        result = subprocess.run([tool, "test" if test_mode else "build-for-testing",
+                                 "--package", ".", "--scheme", "BuildProbe", "--cache-diagnostics",
+                                 "--destination", "platform=macOS,arch=arm64", *options, "--", *xcode_options],
+                                cwd=checkout / "BuildProbe", env=env, capture_output=True, text=True, timeout=300)
+        log = result.stdout
+        errors = [line for line in log.splitlines() if "error:" in line or "Expectation failed" in line]
+        assert result.returncode == 0, (name, result.stderr, errors, log[-4000:])
+        assert str(storage / "CompilationCache" / repository) in log, name
+        if test_mode:
+            assert "Test controlledPayload() passed" in log, log[-4000:]
+        lines = log.splitlines()
+        return {"name": name, "hitNotes": log.lower().count("replay cache hit"),
+                "missNotes": log.lower().count("replay cache miss"),
+                "hits": lines.count("Cache hit"), "misses": lines.count("Cache miss")}
+
+    actions = run("actions-explicit", work / "actions" / "checkout", "101", "actions", legacy=True)
+    dashboard = run("dashboard-test", work / "Remote" / "clone1" / "1" / "Checkout", "101", "direct",
+                    test_mode="checkout")
+    direct = run("dashboard-first", work / "Remote" / "clone2" / "2" / "AnotherCheckout", "202", "direct")
+    actions_checkout = work / "actions2" / "checkout"
+    reverse = run("actions-default", actions_checkout, "202", "actions", test_mode="checkout")
+    separate_worktree = work / "RunnerTemp" / "worktree"
+    separate_worktree.parent.mkdir()
+    for arguments in (["add", "BuildProbe/Package.swift", "BuildProbe/Package.resolved", "BuildProbe/Sources", "BuildProbe/Tests"],
+                      ["commit", "-qm", "Fixture"], ["worktree", "add", "--detach", str(separate_worktree)]):
+        subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.com", *arguments],
+                       cwd=actions_checkout, check=True, capture_output=True)
+    outside = run("actions-external-worktree", separate_worktree, "202", "actions", test_mode="checkout",
+                  actions_workspace=actions_checkout)
+    workflow = run("workflow", work / "Remote" / "clone3" / "3" / "WorkflowCheckout", "101", "workflow")
+    relocated = run("dashboard-relocated", work / "Remote" / "clone4" / "4" / "RelocatedCheckout", "101", "direct")
+    opted_out = run("dashboard-unmapped", work / "Remote" / "clone5" / "5" / "UnmappedCheckout", "101", "direct",
+                    test_mode="source")
+    workflow_opted_out = run("workflow-unmapped", work / "Remote" / "clone6" / "6" / "WorkflowCheckout", "101", "workflow",
+                             test_mode="source")
+    runs = [actions, dashboard, direct, reverse, outside, workflow, relocated, opted_out, workflow_opted_out]
+    assert actions["missNotes"] > 0 and direct["missNotes"] > 0, runs
+    assert all(r["hitNotes"] > 0 and r["missNotes"] == 0 for r in (dashboard, reverse, outside, workflow, relocated)), runs
+    assert opted_out["missNotes"] > 0, runs
+    return runs
 
 
 def main():
@@ -91,8 +220,9 @@ def main():
         run("linked", sharing="link")
         relinked = run("relinked", sharing="link")
         assert relinked["hitNotes"] > 0 and relinked["missNotes"] == 0, relinked
+        hosted = hosted_sharing(root, str(args.executable.resolve()))
         print(json.dumps({"passed": True,
-                          "runs": [cold, relocated, *parallel, changed, unmapped, repeated, relinked],
+                          "runs": [cold, relocated, *parallel, changed, unmapped, repeated, relinked, *hosted],
                           "fixture": "Swift, Clang, SDK Observation macro; stable BuildProbe package identity"}))
 
 

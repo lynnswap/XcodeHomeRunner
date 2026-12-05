@@ -63,8 +63,8 @@ struct BuildOptions: ParsableArguments {
     var compilationCache: String?
     @Flag(help: "Emit compilation cache diagnostic remarks.")
     var cacheDiagnostics = false
-    @Flag(help: "Share cache entries between checkouts at different paths. #filePath, __FILE__, test failure locations, debug information, and coverage data then name a placeholder instead of the checkout.")
-    var mapSourceDirectory = false
+    @Flag(inversion: .prefixedNo, help: "Enable project and source mapping explicitly, or disable automatic checkout and package mapping with --no-map-source-directory.")
+    var mapSourceDirectory: Bool?
     @Option(name: .customLong("prefix-mapping"), help: "Extra path=canonical-prefix mapping. May be repeated.")
     var prefixMappings: [String] = []
     @Option(help: "Runtime identifier for a Simulator reused between operations.")
@@ -79,11 +79,14 @@ struct BuildOptions: ParsableArguments {
     var settings: [String] = []
     @Option(name: .customLong("environment"), help: "A child environment value in NAME=VALUE form. May be repeated.")
     var environment: [String] = []
+    @Option(help: "Pass the runner's checkout root to the tests as this environment variable (without the TEST_RUNNER_ prefix).")
+    var testSourceRootVariable: String?
     @Argument(parsing: .remaining, help: "Additional xcodebuild arguments after --.")
     var additionalArguments: [String] = []
 
     func run(_ action: XcodeBuildAction) async throws {
         let requestedAt = Date()
+        let processEnvironment = ProcessInfo.processInfo.environment
         let host = try HostInstallation.hostedConfiguration()
         if host == nil, !local, action != .testWithoutBuilding, HostApp.executable() != nil,
            ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] != "true" {
@@ -105,13 +108,28 @@ struct BuildOptions: ParsableArguments {
             outputDirectory: outputDirectory.map(Self.url) ?? host?.storage.buildDirectory ?? Self.url("XcodeRunnerOutput")
         )
         request.derivedDataDirectory = derivedData.map(Self.url)
+        let dashboardCheckout = host == nil ? nil : processEnvironment["XCODE_RUNNER_DASHBOARD_CHECKOUT"]
+        let isDashboardJob = dashboardCheckout != nil || host?.isWorkflow == true
+        let dashboardNamespace = isDashboardJob ? processEnvironment["XCODE_RUNNER_DASHBOARD_CACHE_NAMESPACE"] : nil
+        let usesRepositoryMapping = isDashboardJob ? dashboardNamespace.flatMap(Int.init) != nil : host != nil
+        let checkoutRoot: URL?
+        if let dashboardCheckout {
+            checkoutRoot = Self.url(dashboardCheckout)
+        } else if let workspace = processEnvironment["GITHUB_WORKSPACE"].map(Self.url),
+                  (usesRepositoryMapping && mapSourceDirectory == nil) || testSourceRootVariable != nil {
+            checkoutRoot = try await Self.checkoutRoot(for: source, in: workspace)
+        } else {
+            checkoutRoot = nil
+        }
         let cache: CompilationCache?
         if let compilationCache {
             cache = CompilationCache(directory: Self.url(compilationCache))
+        } else if let host, let dashboardNamespace {
+            cache = CompilationCache(directory: host.storage.compilationCacheDirectory, namespace: dashboardNamespace)
         } else if let host, host.isWorkflow {
             cache = CompilationCache(directory: host.storage.compilationCacheDirectory.appending(path: "remote"))
         } else if let host {
-            guard let value = ProcessInfo.processInfo.environment["GITHUB_REPOSITORY_ID"],
+            guard let value = processEnvironment["GITHUB_REPOSITORY_ID"],
                   let identifier = Int(value), identifier > 0 else {
                 throw ValidationError("GITHUB_REPOSITORY_ID must be a positive integer to select the host's repository compilation cache.")
             }
@@ -121,7 +139,11 @@ struct BuildOptions: ParsableArguments {
         }
         if var cache {
             cache.enablesDiagnosticRemarks = cacheDiagnostics
-            cache.mapsSourceDirectory = mapSourceDirectory
+            cache.mapsSourceDirectory = mapSourceDirectory == true
+            cache.keepsPackageSourcePaths = mapSourceDirectory == false
+            if mapSourceDirectory == nil, usesRepositoryMapping {
+                cache.repositoryRoot = checkoutRoot
+            }
             cache.prefixMappings = try Self.assignments(prefixMappings).sorted(by: { $0.key < $1.key }).map {
                 CompilationCache.PrefixMapping(
                     source: URL(filePath: $0.key, relativeTo: URL.currentDirectory()).absoluteURL,
@@ -129,7 +151,7 @@ struct BuildOptions: ParsableArguments {
                 )
             }
             request.compilationCache = cache
-        } else if cacheDiagnostics || mapSourceDirectory || !prefixMappings.isEmpty {
+        } else if cacheDiagnostics || mapSourceDirectory == true || !prefixMappings.isEmpty {
             throw ValidationError("Specify --compilation-cache with cache diagnostics, source directory mapping, or prefix mappings.")
         }
         request.environment = try Self.assignments(environment)
@@ -153,6 +175,15 @@ struct BuildOptions: ParsableArguments {
             let manager = try JSONDecoder().decode(UUID?.self, from: Data(owner.standardOutput))
             try host.jobOptions.options(managedBy: manager).apply(to: &request)
             if pinsXcode { request.environment["DEVELOPER_DIR"] = explicitXcode }
+        }
+        if let testSourceRootVariable {
+            guard !testSourceRootVariable.isEmpty, !testSourceRootVariable.contains("=") else {
+                throw ValidationError("--test-source-root-variable requires an environment variable name.")
+            }
+            guard let checkoutRoot else {
+                throw ValidationError("--test-source-root-variable requires a dashboard or GitHub Actions checkout.")
+            }
+            request.environment["TEST_RUNNER_" + testSourceRootVariable] = checkoutRoot.path(percentEncoded: false)
         }
         if host?.usesPackageAccess == true, !additionalArguments.contains("-scmProvider") {
             request.arguments += ["-scmProvider", "system"]
@@ -320,13 +351,16 @@ struct BuildOptions: ParsableArguments {
         add("destination", destination)
         add("developer-directory", developerDirectory)
         if cacheDiagnostics { arguments.append("--cache-diagnostics") }
-        if mapSourceDirectory { arguments.append("--map-source-directory") }
+        if let mapSourceDirectory {
+            arguments.append(mapSourceDirectory ? "--map-source-directory" : "--no-map-source-directory")
+        }
         for mapping in prefixMappings { add("prefix-mapping", mapping) }
         add("simulator-runtime", simulatorRuntime)
         add("simulator-device-type", simulatorDeviceType)
         if freshSimulator { arguments.append("--fresh-simulator") }
         for setting in settings { add("setting", setting) }
         for value in environment { add("environment", value) }
+        add("test-source-root-variable", testSourceRootVariable)
         if !additionalArguments.isEmpty { arguments += ["--"] + additionalArguments }
         return arguments
     }
@@ -351,6 +385,38 @@ struct BuildOptions: ParsableArguments {
         var configuration = SimulatorConfiguration(runtimeIdentifier: simulatorRuntime, deviceTypeIdentifier: simulatorDeviceType)
         configuration.reusesDevice = !freshSimulator
         return .managedSimulator(configuration)
+    }
+
+    private static func checkoutRoot(for source: XcodeBuildSource, in workspace: URL) async throws -> URL? {
+        // The build may use a checkout below GITHUB_WORKSPACE or a separate worktree.
+        let workspacePath = workspace.resolvingSymlinksInPath().pathComponents
+        var directory = source.workingDirectory
+        let isInWorkspace = directory.resolvingSymlinksInPath().pathComponents.starts(with: workspacePath)
+        // A workflow can copy sources into its workspace without Git metadata.
+        var checkout = isInWorkspace ? workspace : nil
+        while true {
+            let result = try? await Subprocess.run(
+                .path("/usr/bin/git"),
+                arguments: ["-C", directory.path(percentEncoded: false),
+                            "rev-parse", "--show-toplevel", "--show-superproject-working-tree"],
+                output: .string(limit: 8192), error: .discarded
+            )
+            try Task.checkCancellation()
+            guard let result, result.terminationStatus.isSuccess else { break }
+            let paths = result.standardOutput.split(separator: "\n")
+            guard let path = paths.first, path.hasPrefix("/") else { break }
+            let root = URL(filePath: String(path))
+            let rootPath = root.resolvingSymlinksInPath().pathComponents
+            if isInWorkspace, !rootPath.starts(with: workspacePath) { break }
+            checkout = root
+            guard paths.count == 2, paths[1].hasPrefix("/") else { break }
+            let parent = URL(filePath: String(paths[1]))
+            let parentPath = parent.resolvingSymlinksInPath().pathComponents
+            guard rootPath.starts(with: parentPath), parentPath.count < rootPath.count else { break }
+            if isInWorkspace, !parentPath.starts(with: workspacePath) { break }
+            directory = parent
+        }
+        return checkout
     }
 
     private static func url(_ path: String) -> URL {
