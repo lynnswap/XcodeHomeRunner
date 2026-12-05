@@ -9,7 +9,9 @@ import queue
 from pathlib import Path
 import re
 import secrets
+import select
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
@@ -261,6 +263,69 @@ def copy_stream(source, destination):
         destination.flush()
 
 
+def watch_transport_owner():
+    # Git can still prompt on /dev/tty with pipes on its standard streams.
+    # Leave terminal-backed traffic in the caller's process group.
+    try:
+        terminal = os.open("/dev/tty", os.O_RDONLY | os.O_NOCTTY)
+    except OSError:
+        pass
+    else:
+        os.close(terminal)
+        return
+
+    parent = os.getppid()
+    # Keep the request relay, native transport, and its children in a group this
+    # adapter can stop without signaling the calling Git or unrelated jobs.
+    if os.getpgrp() != os.getpid():
+        os.setpgid(0, 0)
+    group = os.getpgrp()
+
+    def stop(*_):
+        os.killpg(group, signal.SIGKILL)
+
+    signal.signal(signal.SIGINT, stop)
+    signal.signal(signal.SIGTERM, stop)
+
+    # SwiftPM gives Git a separate group. The Git parent can stay alive waiting
+    # for the adapter after xcodebuild dies, so watch the build as well.
+    processes = {}
+    try:
+        rows = subprocess.check_output(["/bin/ps", "-axww", "-o", "pid=,ppid=,comm="], stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.CalledProcessError):
+        # Sandboxed steps can use Git even when they cannot enumerate processes.
+        rows = b""
+    for line in rows.split(b"\n"):
+        if not line:
+            continue
+        pid, upstream, *command = line.split(None, 2)
+        processes[int(pid)] = int(upstream), os.path.basename(command[0]) if command else b""
+    owners = {parent}
+    if supervisor := os.environ.get("XCODE_RUNNER_BUILD_SUPERVISOR_PID"):
+        owners.add(int(supervisor))
+    ancestor = parent
+    while ancestor > 1 and ancestor in processes:
+        upstream, name = processes[ancestor]
+        if name in (b"xcodebuild", b"Runner.Worker"):
+            owners.add(ancestor)
+        ancestor = upstream
+    if parent == 1 or os.getppid() != parent:
+        stop()
+
+    queue = select.kqueue()
+    try:
+        queue.control([select.kevent(pid, filter=select.KQ_FILTER_PROC, flags=select.KQ_EV_ADD,
+                                     fflags=select.KQ_NOTE_EXIT) for pid in owners], 0)
+    except ProcessLookupError:
+        stop()
+
+    def wait_for_exit():
+        queue.control(None, 1)
+        stop()
+
+    threading.Thread(target=wait_for_exit, daemon=True).start()
+
+
 def finish_transport(child):
     # Git can keep its request descriptor open until the transport exits.
     with subprocess.Popen(["/bin/cat"], stdout=child.stdin) as requests:
@@ -297,6 +362,7 @@ def remote(config, native, *arguments):
             or parsed.fragment or not valid_repository(repository) or not config.is_file()):
         os.execv(native, direct)
 
+    watch_transport_owner()
     # Keep Git's capabilities and option replies. Only a read that fails before its first
     # response can be retried. Pushes and established pack streams run to completion once.
     commands = os.fdopen(sys.stdin.fileno(), "rb", buffering=0, closefd=False)
