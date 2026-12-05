@@ -18,8 +18,10 @@ struct Checkout: Equatable, Sendable {
     let repository: String
     /// The repository's folder name.
     let name: String
+    /// The GitHub name used to look up the compilation cache on the host.
+    let githubRepository: String?
 
-    func githubRepository() async throws -> String? {
+    private static func githubRepository(at root: URL) async throws -> String? {
         let origin = try? await Self.git(["remote", "get-url", "origin"], in: root)
         try Task.checkCancellation()
         if let name = origin.flatMap(Self.githubRepository(from:)) { return name }
@@ -74,7 +76,7 @@ struct Checkout: Equatable, Sendable {
         return Checkout(
             root: root, directory: prefix,
             repository: SHA256.hash(data: Data(common.path(percentEncoded: false).utf8)).map { String(format: "%02x", $0) }.joined(),
-            name: name
+            name: name, githubRepository: try await githubRepository(at: root)
         )
     }
 
@@ -867,7 +869,7 @@ enum RemoteOperationClient {
             arguments: arguments, workflow: workflow, submission: submission,
             supportsKeepalive: version >= RemoteOperation.keepaliveVersion ? true : nil,
             submissionHold: await hold?.token,
-            githubRepository: try await checkout.githubRepository()
+            githubRepository: checkout.githubRepository
         )
         let request: RemoteOperationRequest
         if action == "workflow" { request = .workflow(operation, dispatch: true) }
