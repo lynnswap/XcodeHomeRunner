@@ -202,6 +202,10 @@ struct HostStorageMigrationTests {
         for directory in [source.workDirectory, source.compilationCacheDirectory, source.buildDirectory] {
             try Data("retained job data".utf8).write(to: directory.appending(path: "data"))
         }
+        let queued = "101/.obsolete-generations/\(UUID().uuidString)"
+        let pendingDeletion = source.compilationCacheDirectory.appending(path: queued)
+        try FileManager.default.createDirectory(at: pendingDeletion, withIntermediateDirectories: true)
+        try Data().write(to: pendingDeletion.appending(path: "data"))
         try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: source.compilationCacheDirectory.path(percentEncoded: false))
         defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: source.compilationCacheDirectory.path(percentEncoded: false)) }
         let environment = installation.environment(for: source)
@@ -222,6 +226,11 @@ struct HostStorageMigrationTests {
         }
         let originalCacheAttributes = try FileManager.default.attributesOfItem(atPath: source.compilationCacheDirectory.path(percentEncoded: false))
         #expect((originalCacheAttributes[.posixPermissions] as? NSNumber)?.intValue == 0o555)
+        let migratedDeletion = migrated.compilationCacheDirectory.appending(path: queued)
+        #expect(FileManager.default.fileExists(atPath: migratedDeletion.appending(path: "data").path))
+        try CompilationCacheMaintenance(directory: migrated.compilationCacheDirectory) { _ in }.deleteStaged()
+        #expect(!FileManager.default.fileExists(atPath: migratedDeletion.path))
+        #expect(FileManager.default.fileExists(atPath: pendingDeletion.appending(path: "data").path))
         let updated = try Data(contentsOf: registration.appending(path: ".runner"))
         #expect(updated.starts(with: [0xEF, 0xBB, 0xBF]))
         let object = try #require(JSONSerialization.jsonObject(with: updated) as? [String: Any])
@@ -241,6 +250,16 @@ struct HostStorageMigrationTests {
         try FileManager.default.createDirectory(at: physicalCache, withIntermediateDirectories: true)
         try Data("cached output".utf8).write(to: physicalCache.appending(path: "output"))
         try FileManager.default.createSymbolicLink(at: source.compilationCacheDirectory, withDestinationURL: physicalCache)
+        let obsolete = physicalCache.appending(path: "101/builtin/corrupt.0.v1.1")
+        try FileManager.default.createDirectory(at: obsolete, withIntermediateDirectories: true)
+        let maintenance = CompilationCacheMaintenance(directory: source.compilationCacheDirectory) { _ in }
+        await maintenance.stageBeforeBuild(physicalCache.appending(path: "101"))
+        #expect(!FileManager.default.fileExists(atPath: obsolete.path))
+        let queue = physicalCache.appending(path: "101/.obsolete-generations")
+        #expect(try FileManager.default.contentsOfDirectory(atPath: queue.path).count == 1)
+        try maintenance.deleteStaged()
+        #expect(try FileManager.default.contentsOfDirectory(atPath: queue.path).isEmpty)
+
         let target = try await choose(root.appending(path: "Second"), installation: installation)
         let migrated = try await installation.prepareStorageForLaunch()
         #expect(migrated.directory == target)

@@ -194,6 +194,10 @@ struct BuildOptions: ParsableArguments {
         var runner = XcodeRunner(
             developerDirectory: developerDirectory.map(Self.url) ?? (inheritsXcode ? nil : host?.developerDirectory)
         )
+        if let host, let cache {
+            let maintenance = CompilationCacheMaintenance(directory: host.storage.compilationCacheDirectory)
+            runner.prepareHostedCompilationCache = { await maintenance.stageBeforeBuild(cache.directory) }
+        }
         runner.removesImplicitDerivedData = action == .test || action == .testWithoutBuilding
         let operationLease: FileHandle?
         if host != nil, let path = ProcessInfo.processInfo.environment["XCODE_RUNNER_REMOTE_OPERATION_LEASE"] {

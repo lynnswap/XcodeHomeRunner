@@ -358,6 +358,36 @@ directory and optional build service for subsequent jobs. An explicit
 `--developer-directory` or `DEVELOPER_DIR` takes precedence over the saved
 Xcode. **System selection** uses `xcode-select`.
 
+### Obsolete compilation cache generations
+
+Before starting `xcodebuild` for a hosted GitHub Actions or dashboard job,
+the CLI moves obsolete generations out of that job’s `builtin` cache.
+This pre-build move applies to the cache location the runner selects and
+passes to `xcodebuild`. A location set by overriding
+`COMPILATION_CACHE_CAS_PATH` in the build settings is outside this step’s scope.
+The CLI retries busy cache locks for up to one second before starting
+the build. The host watches the entire cache tree for changes and scans all
+namespaces every 30 seconds. It keeps the two newest `v1` generations in each cache
+and stages older `v1` generations and recognized `corrupt.*` generations.
+If native pruning already opened a directory during a build, the pruner
+can continue scanning its remaining entries after the move.
+
+Staged directories have UUID names under
+`CompilationCache/<repository ID or remote namespace>/.obsolete-generations`.
+The host's deletion helper removes them with throttled disk I/O independently
+of the job pool. It picks up directories already in the queue after a restart.
+Moves or deletions that fail are reported and retried by later passes.
+An explicit `--compilation-cache` location outside host storage is managed
+by Xcode as usual.
+
+Inspect the queue under the active storage folder and check the host Mac’s
+unified log for staged and deleted counts, errors, and removals that take
+more than five minutes.
+
+```sh
+log show --last 1h --predicate 'subsystem == "lynnpd.xcodehomerunner" AND category == "Compilation cache"'
+```
+
 ### Private SwiftPM dependencies
 
 1. Install the XcodeHomeRunner GitHub App on the dependency repositories and grant **Contents: read**.

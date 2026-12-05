@@ -149,7 +149,11 @@ extension HostInstallation {
                 try Task.checkCancellation()
                 let staged = journal.staging.appending(path: name)
                 if let physical {
-                    try manager.copyItem(at: physical, to: staged)
+                    if name == "CompilationCache" {
+                        try CompilationCacheMaintenance.copyCache(from: physical, to: staged)
+                    } else {
+                        try manager.copyItem(at: physical, to: staged)
+                    }
                     try manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: staged.path(percentEncoded: false))
                     if name == "Work" {
                         for work in runnerWorkCopies {

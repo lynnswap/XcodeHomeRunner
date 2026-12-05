@@ -13,6 +13,7 @@ public struct XcodeRunner: Sendable {
     public var buildServiceExecutableURL: URL?
     package var packageWorkspacesDirectory: URL?
     package var remoteOperationLease: Int32?
+    package var prepareHostedCompilationCache: (@Sendable () async -> Void)?
     package var removesImplicitDerivedData = false
     public var executionPool: HostExecutionPool?
     /// A shared Simulator pool. When nil, runs use executionPool.simulatorPool,
@@ -264,6 +265,7 @@ public struct XcodeRunner: Sendable {
             var retriedWithoutCaching = false
             var downloadedMetalToolchain = false
             while true {
+                await prepareHostedCompilationCache?()
                 try Task.checkCancellation()
                 let execution = try await Subprocess.run(
                     .path(.init(executableURL.path(percentEncoded: false))),

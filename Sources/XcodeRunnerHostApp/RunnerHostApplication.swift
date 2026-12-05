@@ -22,6 +22,7 @@ struct HostOptions: ParsableCommand {
     @Option(help: .hidden) var fetchPackage: String?
     @Option(help: .hidden) var packageManager: String?
     @Option(help: .hidden) var packageRoot: String?
+    @Option(help: .hidden) var deleteObsoleteCompilationCache: String?
 
     @Option(help: .hidden) var serviceDirectory: String?
     @Option(help: .hidden) var parentProcessID: Int32?
@@ -113,6 +114,29 @@ public enum RunnerHostApplication {
                 let pairing = try store.read().map { try JSONDecoder().decode(HostManagement.Record.self, from: $0) }
                 try FileHandle.standardOutput.write(contentsOf: JSONEncoder().encode(pairing?.manager?.id))
                 return
+            }
+            if let cache = options.deleteObsoleteCompilationCache {
+                guard let parent = options.parentProcessID, parent == getppid() else {
+                    throw ValidationError("The compilation cache deletion helper requires its host's process ID.")
+                }
+                let source = DispatchSource.makeProcessSource(identifier: parent, eventMask: .exit, queue: .main)
+                source.setEventHandler { _exit(EXIT_SUCCESS) }
+                source.resume()
+                guard parent == getppid() else { return }
+                DispatchQueue.global(qos: .utility).async {
+                    do {
+                        guard setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS, IOPOL_THROTTLE) == 0 else {
+                            let error = NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                            throw ValidationError("Could not throttle deletion I/O: \(error.localizedDescription)")
+                        }
+                        try CompilationCacheMaintenance(directory: URL(filePath: cache)).deleteStaged()
+                        Darwin.exit(EXIT_SUCCESS)
+                    } catch {
+                        CompilationCacheMaintenance.log("Cache deletion helper failed (1 error): \(error.localizedDescription).")
+                        Darwin.exit(EXIT_FAILURE)
+                    }
+                }
+                withExtendedLifetime(source) { dispatchMain() }
             }
             if let directory = options.serviceDirectory {
                 guard let parent = options.parentProcessID, let ownership = options.ownershipDescriptor,
@@ -510,6 +534,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
     private var volumeMonitoring: Task<Void, Never>?
     private var githubMonitoring: Task<Void, Never>?
     private var remoteOperationMaintenance: Task<Void, Never>?
+    private var compilationCacheMaintenance: Task<Void, Never>?
     private var storagePreparation: Task<Void, Never>?
     private var signals: [any DispatchSourceSignal] = []
     private var stopping = false
@@ -605,6 +630,13 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
                 settings.storageDidBecomeAvailable(storage)
                 settings.hostState = .running
                 startRunnerMonitoring()
+                let cache = storage.compilationCacheDirectory
+                let maintenance = CompilationCacheMaintenance(directory: cache)
+                compilationCacheMaintenance = Task {
+                    async let staging: Void = maintenance.watchForObsoleteGenerations()
+                    async let deletion: Void = deleteObsoleteCompilationCache(in: cache)
+                    _ = await (staging, deletion)
+                }
                 remoteOperationMaintenance = Task {
                     while !Task.isCancelled {
                         await settings.operations.recoverLeftovers()
@@ -871,6 +903,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
         volumeMonitoring?.cancel()
         githubMonitoring?.cancel()
         remoteOperationMaintenance?.cancel()
+        compilationCacheMaintenance?.cancel()
         storagePreparation?.cancel()
         Task {
             for runner in runners.values { runner.task.cancel() }
@@ -887,6 +920,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
             await simulatorMaintenance?.value
             await githubMonitoring?.value
             await remoteOperationMaintenance?.value
+            await compilationCacheMaintenance?.value
             for runner in runners.values { await runner.task.value }
             await githubTimeline.flush()
             stopped = true
@@ -901,6 +935,28 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
             } else {
                 NSApplication.shared.terminate(nil)
             }
+        }
+    }
+
+    private func deleteObsoleteCompilationCache(in cache: URL) async {
+        var options = Subprocess.PlatformOptions()
+        options.createSession = true
+        options.teardownSequence = [.send(signal: .kill, toProcessGroup: true, allowedDurationToNextStep: .zero)]
+        while !Task.isCancelled {
+            do {
+                let result = try await Subprocess.run(.path(.init(executable.path)),
+                    arguments: ["--delete-obsolete-compilation-cache", cache.path, "--parent-process-id", String(getpid())],
+                    platformOptions: options, output: .discarded, error: .currentStandardError
+                )
+                if !Task.isCancelled, !result.terminationStatus.isSuccess {
+                    CompilationCacheMaintenance.log("Cache deletion helper exited with \(result.terminationStatus).")
+                }
+            } catch {
+                if !Task.isCancelled {
+                    CompilationCacheMaintenance.log("Could not run cache deletion helper (1 error): \(error.localizedDescription).")
+                }
+            }
+            do { try await Task.sleep(for: .seconds(30)) } catch { return }
         }
     }
 

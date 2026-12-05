@@ -1,9 +1,109 @@
+import Darwin
 import Foundation
+import Synchronization
 import Testing
 import XcodeRunnerKit
 @testable import XcodeRunnerHostSupport
 
 struct HostInstallationTests {
+    @Test func compilationCacheMaintenancePreservesLiveAndUnrecognizedGenerations() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let files = FileManager.default
+        let obsolete = ["v1.8", "corrupt.0.v1.7"]
+        let retained = ["v1.9", "v1.10", "v2.1", "corrupt.0.v2.1", "corrupt.01.v1.1", "custom"]
+        let namespaces = ["remote", "101", "remote-0123456789abcdef"]
+        for namespace in namespaces {
+            for name in obsolete + retained {
+                let generation = root.appending(path: "\(namespace)/builtin/\(name)")
+                try files.createDirectory(at: generation, withIntermediateDirectories: true)
+                try Data(name.utf8).write(to: generation.appending(path: "data"))
+            }
+            try files.createDirectory(at: root.appending(path: "\(namespace)/generic/corrupt.0.v1.7"),
+                                      withIntermediateDirectories: true)
+        }
+        let validation = root.appending(path: "remote/builtin/v1.validation")
+        let recovery = open(validation.path, O_CREAT | O_RDWR | O_EXLOCK | O_NONBLOCK, 0o600)
+        try #require(recovery >= 0)
+        defer { close(recovery) }
+        let lock = root.appending(path: "101/builtin/lock")
+        let reader = open(lock.path, O_CREAT | O_RDONLY | O_SHLOCK | O_NONBLOCK, 0o600)
+        try #require(reader >= 0)
+        defer { close(reader) }
+        let maintenance = CompilationCacheMaintenance(directory: root) { _ in }
+        #expect(!maintenance.stage("remote"))
+        #expect(files.fileExists(atPath: root.appending(path: "remote/builtin/corrupt.0.v1.7").path))
+        let release = Task {
+            try await Task.sleep(for: .milliseconds(50))
+            try #require(flock(recovery, LOCK_UN) == 0)
+        }
+        await maintenance.stageBeforeBuild(root.appending(path: "remote"))
+        try await release.value
+        #expect(!files.fileExists(atPath: root.appending(path: "remote/builtin/corrupt.0.v1.7").path))
+
+        for namespace in namespaces where namespace != "remote" {
+            maintenance.stage(namespace)
+        }
+        for namespace in namespaces {
+            let location = root.appending(path: namespace)
+            let queue = location.appending(path: ".obsolete-generations")
+            let staged = try files.contentsOfDirectory(at: queue, includingPropertiesForKeys: nil)
+            let stagedNames = try staged.map { try String(contentsOf: $0.appending(path: "data"), encoding: .utf8) }
+            #expect(Set(stagedNames) == Set(obsolete))
+            let expected = Set(retained + ["lock", "v1.validation"])
+            #expect(Set(try files.contentsOfDirectory(atPath: location.appending(path: "builtin").path)) == expected)
+        }
+
+        // Deletion resumes from disk and doesn't need to open even a CAS with an active reader.
+        try CompilationCacheMaintenance(directory: root) { _ in }.deleteStaged()
+        for namespace in namespaces {
+            let location = root.appending(path: namespace)
+            #expect(try files.contentsOfDirectory(atPath: location.appending(path: ".obsolete-generations").path).isEmpty)
+            #expect(try String(contentsOf: location.appending(path: "builtin/v1.9/data"), encoding: .utf8) == "v1.9")
+            #expect(files.fileExists(atPath: location.appending(path: "generic/corrupt.0.v1.7").path))
+        }
+    }
+
+    @Test func compilationCacheMaintenanceReportsFailuresAndRetriesRemainingData() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        let files = FileManager.default
+        let obsolete = root.appending(path: "101/builtin/corrupt.0.v1.1")
+        let queue = root.appending(path: "101/.obsolete-generations")
+        try files.createDirectory(at: obsolete, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: root) }
+        try Data().write(to: queue)
+        let messages = Mutex<[String]>([])
+        let maintenance = CompilationCacheMaintenance(directory: root) { line in messages.withLock { $0.append(line) } }
+        await maintenance.stageBeforeBuild(root.appending(path: "101"))
+        #expect(messages.withLock { $0.contains { $0.contains("Staging in 101 failed (1 error") } })
+        #expect(files.fileExists(atPath: obsolete.path))
+
+        try files.removeItem(at: queue)
+        maintenance.stage("101")
+        let staged = try #require(try files.contentsOfDirectory(at: queue, includingPropertiesForKeys: nil).first)
+        let folder = staged.appending(path: "nested")
+        try files.createDirectory(at: folder.appending(path: "empty"), withIntermediateDirectories: true)
+        let blocked = [folder.appending(path: "data"), folder.appending(path: "other-data")]
+        defer { for entry in blocked { _ = chflags(entry.path, 0) } }
+        for entry in blocked {
+            try Data().write(to: entry)
+            try #require(chflags(entry.path, UInt32(UF_IMMUTABLE)) == 0)
+        }
+        let unrelated = root.appending(path: "unrelated")
+        try files.createDirectory(at: unrelated, withIntermediateDirectories: false)
+        let retained = unrelated.appending(path: "retained")
+        try Data("retained".utf8).write(to: retained)
+        let link = folder.appending(path: "link")
+        try files.createSymbolicLink(at: link, withDestinationURL: unrelated)
+        try maintenance.deleteStaged()
+        #expect(messages.withLock { $0.contains { $0.contains("Deletion in 101 failed (2 error") } })
+        #expect(Set(try files.contentsOfDirectory(atPath: folder.path)) == Set(blocked.map(\.lastPathComponent)))
+        for entry in blocked { try #require(chflags(entry.path, 0) == 0) }
+        try maintenance.deleteStaged()
+        #expect(try files.contentsOfDirectory(atPath: queue.path).isEmpty)
+        #expect(try String(contentsOf: retained, encoding: .utf8) == "retained")
+    }
+
     @Test func hostedJobsUseEnabledDefaultsAndKeepExplicitOverrides() throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
