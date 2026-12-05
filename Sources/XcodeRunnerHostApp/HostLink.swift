@@ -3,6 +3,7 @@ import Foundation
 import XcodeRunnerHostSupport
 import Network
 import Security
+import Synchronization
 
 /// What the Mac that asks to pair does with the other Mac.
 enum PairingRole: String, Codable, Sendable {
@@ -127,12 +128,18 @@ enum RemoteOperationRequest: Codable, Sendable {
     /// A piece of a tar archive of the checkout's files.
     case files(Data)
     case filesEnd
+    /// Check that the accepted operation can still reach its dashboard.
+    case keepalive
     /// The dashboard has every event up to `finished`.
     case received
 }
 
 /// An operation that a dashboard asks a host to run with a snapshot of its checkout.
 struct RemoteOperation: Codable, Equatable, Sendable {
+    static let keepaliveVersion = 24
+    static let keepaliveInterval = Duration.seconds(5)
+    static let keepaliveTimeout = Duration.seconds(60)
+
     /// Identifies the checkout's repository on the dashboard. The host unpacks every checkout of a repository at the
     /// same path, because compiler cache entries name source files by their paths.
     let repository: String
@@ -150,6 +157,7 @@ struct RemoteOperation: Codable, Equatable, Sendable {
         let requestedAt: Date
     }
     var submission: Submission? = nil
+    var supportsKeepalive: Bool? = nil
 }
 
 struct WorkflowInvocation: Codable, Equatable, Sendable {
@@ -175,7 +183,7 @@ enum RemoteOperationEvent: Codable, Sendable {
     case busy
     case unavailable(String)
     /// The host takes the operation. Its output names the checkout and the operation's output by these folders.
-    case accepted(checkoutDirectory: String, outputDirectory: String, runner: String? = nil)
+    case accepted(checkoutDirectory: String, outputDirectory: String, runner: String? = nil, keepalive: Bool? = nil)
     /// A start announcement carries the runner separately so a dashboard can show it outside command output.
     case output(Data, startedOn: String? = nil)
     /// The command's exit status. The log and result bundle follow.
@@ -383,7 +391,7 @@ enum HostLink {
     /// - A new value in a reply or a report is optional.
     /// - A state that a report names is a type that keeps a raw value it does not know, as `HostState` does. Enums
     ///   that reports carry gain no cases.
-    static let version = 23
+    static let version = 24
     /// The oldest version whose messages this version reads. A Mac that runs an earlier one is shown as running
     /// another version, and the Macs do not pair. Versions before 7 answered only their own version.
     ///
@@ -411,9 +419,10 @@ enum HostLink {
         return NWParameters(tls: tls)
     }
 
-    static func clientParameters(key: SymmetricKey, identity: String) -> NWParametersBuilder<ClientProtocol> {
-        .parameters(initialParameters: tlsParameters(key: key, identity: identity)) {
-            Coder(sending: Versioned<HostLinkRequest>.self, receiving: Versioned<HostLinkReply>.self, using: .json) { TCP() }
+    static func clientParameters(key: SymmetricKey, identity: String, operation: Bool = false) -> NWParametersBuilder<ClientProtocol> {
+        let tcp = operation ? TCP().keepalive(idleTimeInSeconds: 5, count: 12, intervalInSeconds: 5).retransmitConnectionDropTime(60) : TCP()
+        return .parameters(initialParameters: tlsParameters(key: key, identity: identity)) {
+            Coder(sending: Versioned<HostLinkRequest>.self, receiving: Versioned<HostLinkReply>.self, using: .json) { tcp }
         }
     }
 
@@ -456,11 +465,11 @@ enum HostLink {
     ///
     /// - Parameter version: The version of this Mac's messages.
     static func exchange<Result: Sendable>(
-        with endpoint: NWEndpoint, key: SymmetricKey, identity: String, version: Int = version,
+        with endpoint: NWEndpoint, key: SymmetricKey, identity: String, version: Int = version, forOperation: Bool = false,
         _ body: @escaping @Sendable (Exchange) async throws -> Result
     ) async throws -> Result {
-        let connection = NetworkConnection(to: endpoint, using: clientParameters(key: key, identity: identity))
-        return try await whileConnected(connection) { connection in
+        let connection = NetworkConnection(to: endpoint, using: clientParameters(key: key, identity: identity, operation: forOperation))
+        return try await whileConnected(connection, waitForPath: forOperation) { connection in
             try await body(Exchange(
                 send: { request in
                     try Task.checkCancellation()
@@ -722,15 +731,19 @@ enum HostLink {
         return .unexpectedReply
     }
 
-    /// Runs `body`, failing as soon as the connection fails or waits, as it does when the other Mac rejects the key.
+    /// An operation has its own deadlines and can wait through a recoverable path change.
     private static func whileConnected<ApplicationProtocol: SendableMetatype, Result: Sendable>(
-        _ connection: NetworkConnection<ApplicationProtocol>,
+        _ connection: NetworkConnection<ApplicationProtocol>, waitForPath: Bool = false,
         _ body: @escaping @Sendable (NetworkConnection<ApplicationProtocol>) async throws -> Result
     ) async throws -> Result {
         let failures = AsyncStream<NWError>.makeStream()
+        let connected = Mutex(false)
         connection.onStateUpdate { _, state in
             switch state {
-            case .waiting(let error), .failed(let error): failures.continuation.yield(error)
+            case .ready: connected.withLock { $0 = true }
+            case .waiting(let error) where !waitForPath || !connected.withLock({ $0 }):
+                failures.continuation.yield(error)
+            case .failed(let error): failures.continuation.yield(error)
             default: break
             }
         }

@@ -369,7 +369,7 @@ struct Checkout: Equatable, Sendable {
 
 /// Shows a host's folders in an operation's output as the matching folders on this Mac, so that the paths in
 /// compiler messages and the paths of the log and result bundle open here.
-struct PathRewriter {
+struct PathRewriter: Sendable {
     private let replacements: [(host: Data, local: Data)]
     /// The end of the output so far, when it is not a whole line. A path can arrive in two pieces.
     private var pending = Data()
@@ -621,7 +621,8 @@ enum RemoteOperationClient {
     ) async throws -> T {
         let accepted = Mutex(false)
         do {
-            return try await HostLink.exchange(with: endpoint, key: host.pairing.symmetricKey, identity: host.id.uuidString, version: version) { link in
+            return try await HostLink.exchange(with: endpoint, key: host.pairing.symmetricKey, identity: host.id.uuidString,
+                                               version: version, forOperation: true) { link in
                 var response = try await HostLink.within(HostLink.requestTimeout) {
                     try await link.send(.operation(request))
                     return try await link.receive()
@@ -649,6 +650,23 @@ enum RemoteOperationClient {
         }
     }
 
+    private static func withKeepalive<Result: Sendable>(
+        to link: HostLink.Exchange, enabled: Bool, _ body: @escaping @Sendable () async throws -> Result
+    ) async throws -> Result {
+        guard enabled else { return try await body() }
+        return try await withThrowingTaskGroup(of: Result.self) { group in
+            group.addTask { try await body() }
+            group.addTask {
+                while true {
+                    try await Task.sleep(for: RemoteOperation.keepaliveInterval)
+                    try await link.send(.operation(.keepalive))
+                }
+            }
+            defer { group.cancelAll() }
+            return try await group.next()!
+        }
+    }
+
     /// Sends the checkout's files to the host and runs the command there. The log and result bundle are copied
     /// into a folder that the host names, inside `outputDirectory`, and the log names this Mac's folders as the
     /// output does.
@@ -668,81 +686,125 @@ enum RemoteOperationClient {
         output: @escaping @Sendable (Data) throws -> Void
     ) async throws -> Int32 {
         let operation = RemoteOperation(
-            repository: checkout.repository, name: checkout.name, directory: checkout.directory, action: action, arguments: arguments, workflow: workflow, submission: submission
+            repository: checkout.repository, name: checkout.name, directory: checkout.directory, action: action,
+            arguments: arguments, workflow: workflow, submission: submission,
+            supportsKeepalive: version >= RemoteOperation.keepaliveVersion ? true : nil
         )
         let request: RemoteOperationRequest
         if action == "workflow" { request = .workflow(operation, dispatch: true) }
         else if automatic { request = .dispatch(operation, allowRuntimeDownload: allowRuntimeDownload) }
         else { request = .start(operation) }
-        return try await exchange(request, with: host, at: endpoint, version: version, progress: progress) { accepted, exchange in
-            guard case .operation(.accepted(let hostCheckout, let hostOutput, let runner)) = accepted else { throw unexpected(accepted) }
-            progress?.show(.transferring(runner))
-            try await send(checkout.files(including: includePaths, excludingResultsIn: outputDirectory),
-                           of: checkout, workflow: workflow, through: exchange)
-            if let runner { progress?.show(.waitingForStart(runner)) }
-            else { progress?.finish() }
-            var rewriter = PathRewriter([
-                (hostCheckout, checkout.root.path(percentEncoded: false)), (hostOutput, outputDirectory.path(percentEncoded: false)),
-            ])
-            var status: Int32?
-            var diagnostic = Data()
-            // The results are unpacked beside their place, and appear there once they are whole.
-            var results: (folder: URL, handle: FileHandle?)?
-            do {
-                events: while true {
-                    switch try await exchange.receive() {
-                    case .operation(.output(_, let runner?)) where progress != nil:
-                        progress?.finish("Running on \(runner)")
-                    case .operation(.output(let data, _)):
-                        let bytes = rewriter.rewrite(data)
-                        if workflow?.output == .json {
-                            diagnostic = (diagnostic + bytes).suffix(2048)
-                        } else { try output(bytes) }
-                    case .operation(.exited(let code)):
-                        let remaining = rewriter.finish()
-                        if workflow?.output == .json { diagnostic = (diagnostic + remaining).suffix(2048) }
-                        else { try output(remaining) }
-                        status = code
-                    case .operation(.results(let data)):
-                        if results == nil {
-                            let folder = outputDirectory.appending(path: ".results-\(UUID().uuidString)")
-                            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-                            let archive = folder.appending(path: resultsArchiveName)
-                            results = (folder, nil)
-                            guard FileManager.default.createFile(atPath: archive.path(percentEncoded: false), contents: nil) else {
-                                throw CocoaError(.fileWriteUnknown, userInfo: [NSURLErrorKey: archive])
-                            }
-                            results?.handle = try FileHandle(forWritingTo: archive)
+        let completedTransfer = Mutex<ReceivedResults?>(nil)
+        let results: ReceivedResults
+        do {
+            results = try await exchange(request, with: host, at: endpoint, version: version, progress: progress) { accepted, exchange in
+                guard case .operation(.accepted(let hostCheckout, let hostOutput, let runner, let keepalive)) = accepted else {
+                    throw unexpected(accepted)
+                }
+                let received = try await withKeepalive(to: exchange, enabled: keepalive == true) {
+                    let received = try await receiveResults(
+                        afterSending: checkout, to: exchange, hostCheckout: hostCheckout, hostOutput: hostOutput, runner: runner,
+                        workflow: workflow, outputDirectory: outputDirectory, includePaths: includePaths, progress: progress, output: output
+                    )
+                    completedTransfer.withLock { $0 = received }
+                    return received
+                }
+                try? await exchange.send(.operation(.received))
+                return received
+            }
+        } catch {
+            // The runner can close the connection as we acknowledge a result that is already on disk.
+            guard let received = completedTransfer.withLock({ $0 }) else { throw error }
+            results = received
+        }
+        do {
+            try Task.checkCancellation()
+        } catch {
+            if let folder = results.archiveFolder {
+                do { try FileManager.default.removeItem(at: folder) }
+                catch { warning("Could not remove the staged results in \(folder.path): \(error.localizedDescription)") }
+            }
+            throw error
+        }
+        if let cleanupWarning = results.cleanupWarning { warning(cleanupWarning) }
+        var folders: [URL] = []
+        if let folder = results.archiveFolder {
+            folders = try await unpackResults(in: folder, into: outputDirectory, rewriter: results.rewriter, workflow: workflow != nil)
+        }
+        if let workflow {
+            guard let folder = folders.first, folders.count == 1 else {
+                throw RemoteOperationFailure("No workflow results were received. " + String(decoding: results.diagnostic, as: UTF8.self))
+            }
+            try output(WorkflowSummary.report(in: folder, format: workflow.output, exitCode: results.status))
+        }
+        return results.status
+    }
+
+    private struct ReceivedResults: Sendable {
+        let status: Int32
+        let archiveFolder: URL?
+        let rewriter: PathRewriter
+        let diagnostic: Data
+        let cleanupWarning: String?
+    }
+
+    private static func receiveResults(
+        afterSending checkout: Checkout, to exchange: HostLink.Exchange, hostCheckout: String, hostOutput: String, runner: String?,
+        workflow: WorkflowInvocation?, outputDirectory: URL, includePaths: [String], progress: RemoteOperationProgress?,
+        output: @Sendable (Data) throws -> Void
+    ) async throws -> ReceivedResults {
+        progress?.show(.transferring(runner))
+        try await send(checkout.files(including: includePaths, excludingResultsIn: outputDirectory),
+                       of: checkout, workflow: workflow, through: exchange)
+        if let runner { progress?.show(.waitingForStart(runner)) }
+        else { progress?.finish() }
+        var rewriter = PathRewriter([
+            (hostCheckout, checkout.root.path(percentEncoded: false)), (hostOutput, outputDirectory.path(percentEncoded: false)),
+        ])
+        var status: Int32?
+        var diagnostic = Data()
+        // The results are unpacked beside their place, and appear there once they are whole.
+        var results: (folder: URL, handle: FileHandle?)?
+        do {
+            while true {
+                switch try await exchange.receive() {
+                case .operation(.output(_, let runner?)) where progress != nil:
+                    progress?.finish("Running on \(runner)")
+                case .operation(.output(let data, _)):
+                    let bytes = rewriter.rewrite(data)
+                    if workflow?.output == .json {
+                        diagnostic = (diagnostic + bytes).suffix(2048)
+                    } else { try output(bytes) }
+                case .operation(.exited(let code)):
+                    let remaining = rewriter.finish()
+                    if workflow?.output == .json { diagnostic = (diagnostic + remaining).suffix(2048) }
+                    else { try output(remaining) }
+                    status = code
+                case .operation(.results(let data)):
+                    if results == nil {
+                        let folder = outputDirectory.appending(path: ".results-\(UUID().uuidString)")
+                        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                        let archive = folder.appending(path: resultsArchiveName)
+                        results = (folder, nil)
+                        guard FileManager.default.createFile(atPath: archive.path(percentEncoded: false), contents: nil) else {
+                            throw CocoaError(.fileWriteUnknown, userInfo: [NSURLErrorKey: archive])
                         }
-                        try results?.handle?.write(contentsOf: data)
-                    case .operation(.finished(let cleanupWarning)):
-                        guard status != nil else { throw HostLinkError.unexpectedReply }
-                        try results?.handle?.close()
-                        if let cleanupWarning { warning(cleanupWarning) }
-                        break events
-                    case let reply:
-                        throw unexpected(reply)
+                        results?.handle = try FileHandle(forWritingTo: archive)
                     }
+                    try results?.handle?.write(contentsOf: data)
+                case .operation(.finished(let cleanupWarning)):
+                    guard let status else { throw HostLinkError.unexpectedReply }
+                    try results?.handle?.close()
+                    return ReceivedResults(status: status, archiveFolder: results?.folder, rewriter: rewriter, diagnostic: diagnostic,
+                                           cleanupWarning: cleanupWarning)
+                case let reply:
+                    throw unexpected(reply)
                 }
-            } catch {
-                // An archive that did not arrive whole has nothing to unpack.
-                if let results { try? FileManager.default.removeItem(at: results.folder) }
-                throw error
             }
-            guard let status else { throw HostLinkError.unexpectedReply }
-            var folders: [URL] = []
-            if let results {
-                folders = try await unpackResults(in: results.folder, into: outputDirectory, rewriter: rewriter, workflow: workflow != nil)
-            }
-            // The host has nothing more to send.
-            try? await exchange.send(.operation(.received))
-            if let workflow {
-                guard let folder = folders.first, folders.count == 1 else {
-                    throw RemoteOperationFailure("No workflow results were received. " + String(decoding: diagnostic, as: UTF8.self))
-                }
-                try output(WorkflowSummary.report(in: folder, format: workflow.output, exitCode: status))
-            }
-            return status
+        } catch {
+            // An archive that did not arrive whole has nothing to unpack.
+            if let results { try? FileManager.default.removeItem(at: results.folder) }
+            throw error
         }
     }
 

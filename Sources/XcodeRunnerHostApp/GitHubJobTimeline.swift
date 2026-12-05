@@ -13,6 +13,7 @@ final class GitHubJobTimeline: Sendable {
         case offerReceived, assignmentReceived, jobStarted, jobCompleted
         case admissionQueued, slotAcquired, githubAcquireStarted, githubAcquireFinished
         case runnerLaunched, workerObserved, admissionEnded
+        case dashboardOperationStopped
     }
 
     enum Capacity: String, Encodable, Sendable {
@@ -90,6 +91,7 @@ final class GitHubJobTimeline: Sendable {
         var source: AdmissionSource?
         var acquired: Bool?
         var outcome: Outcome?
+        var reason: String?
     }
 
     struct Context: Sendable {

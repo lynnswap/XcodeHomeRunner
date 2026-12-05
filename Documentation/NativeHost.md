@@ -135,6 +135,21 @@ Name the project, workspace or package relative to the current directory. The ru
 result bundle back to `XcodeRunnerOutput` on the dashboard. Pass
 `--output-directory` to change that location. Interrupt the CLI to cancel.
 
+Builds, tests, and workflows submitted from a dashboard stay attached to the
+CLI that submitted them. If the connection closes, the runner stops the job.
+With keepalive support on all Macs in the connection, the runner also stops
+after 60 seconds without a message from the client. Brief interruptions can
+recover on the same connection. Closing the dashboard window leaves a separate
+CLI invocation running, as does quitting the dashboard GUI.
+
+The executing Mac records `dashboardOperationStopped` and its reason in
+`github-job-timeline.jsonl`. The reason `keepaliveExpired` means the operation
+stopped receiving messages from the client. Cancellation also stops child
+processes that the runner observed, including those that changed process
+groups. The runner releases the slot after stopping the command and can
+remove its files in the background. Services launched independently by macOS
+can outlive the operation.
+
 The executing Mac supplies the Xcode, build service, pool and compiler cache.
 It keeps Swift package working copies for repeat builds when the submitted project has the same `Package.resolved` pins.
 The first successful build with clean dependency checkouts supplies a seed. New concurrent builds get separate
