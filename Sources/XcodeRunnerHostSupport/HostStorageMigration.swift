@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 extension HostInstallation {
@@ -33,6 +34,7 @@ extension HostInstallation {
     }
 
     @concurrent package func waitForStorageForLaunch(
+        onRetry: @Sendable () async -> Void = {},
         onUnavailable: @Sendable (any Error) async -> Void
     ) async throws -> Storage {
         let requested = try await withStorageLock { try requestedStorageDirectory() }
@@ -49,6 +51,7 @@ extension HostInstallation {
                 }
                 await onUnavailable(error)
                 try await Task.sleep(for: .seconds(2))
+                await onRetry()
             }
         }
     }
@@ -178,7 +181,6 @@ extension HostInstallation {
                 if registration.data.starts(with: [0xEF, 0xBB, 0xBF]) { data = Data([0xEF, 0xBB, 0xBF]) + data }
                 try data.write(to: registration.file, options: .atomic)
             }
-            try manager.removeItem(at: journal.staging)
             try Task.checkCancellation()
             let committed: Storage
             do { committed = try commitStorageDirectory(target.directory, creatingParent: false) }
@@ -303,7 +305,8 @@ extension HostInstallation {
                 guard token == journal.token else {
                     throw StorageMigrationError("The destination \(name) folder could not be identified as this host's copy.")
                 }
-                try removeOwnedCopy(at: directory)
+                // A restart can remove a parked copy even if its marker was deleted during interrupted cleanup.
+                try parkRollbackCopy(directory, in: journal.staging)
             } catch { failures.append(error.localizedDescription) }
         }
         do {
@@ -313,6 +316,22 @@ extension HostInstallation {
         catch { failures.append(error.localizedDescription) }
         guard failures.isEmpty else { throw StorageMigrationError(failures.joined(separator: " ")) }
         try FileManager.default.removeItem(at: migrationRecord)
+    }
+
+    private func parkRollbackCopy(_ directory: URL, in staging: URL) throws {
+        let path = staging.path(percentEncoded: false)
+        if mkdir(path, 0o700) != 0, errno != EEXIST {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [NSURLErrorKey: staging])
+        }
+        let stagingDescriptor = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard stagingDescriptor >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [NSURLErrorKey: staging])
+        }
+        defer { close(stagingDescriptor) }
+        guard renameat(AT_FDCWD, directory.path(percentEncoded: false), stagingDescriptor,
+                       "rollback-\(directory.lastPathComponent)") == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [NSURLErrorKey: directory])
+        }
     }
 
     private func migrationItemExists(at location: URL) throws -> Bool {

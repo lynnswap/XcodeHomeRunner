@@ -535,7 +535,8 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
     private var githubMonitoring: Task<Void, Never>?
     private var remoteOperationMaintenance: Task<Void, Never>?
     private var compilationCacheMaintenance: Task<Void, Never>?
-    private var storagePreparation: Task<Void, Never>?
+    private var storagePreparation: (task: Task<Void, Never>, completion: AsyncStream<Void>)?
+    private var storageWarning: Task<Void, Never>?
     private var signals: [any DispatchSourceSignal] = []
     private var stopping = false
     private var restartsAfterStopping = false
@@ -614,17 +615,13 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
             source.resume()
             signals.append(source)
         }
-        storagePreparation = Task {
+        let (storageCompletion, storageFinished) = AsyncStream<Void>.makeStream()
+        let prepareStorage = Task {
+            defer { storageFinished.finish() }
             do {
                 await settings.github.preparePackageAccess()
                 try Task.checkCancellation()
-                let storage = try await installation.waitForStorageForLaunch { @MainActor error in
-                    guard !Task.isCancelled else { return }
-                    if self.settings.hostState != .waitingForStorage {
-                        print("Waiting for runner storage: \(error)")
-                    }
-                    self.settings.storageDidBecomeUnavailable(error)
-                }
+                let storage = try await waitForStorageForLaunch()
                 try Task.checkCancellation()
                 environment = installation.environment(for: storage, hostExecutable: executable)
                 settings.storageDidBecomeAvailable(storage)
@@ -643,9 +640,8 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
                         do { try await Task.sleep(for: .seconds(300)) } catch { break }
                     }
                 }
-                await settings.github.restore()
-                try Task.checkCancellation()
                 githubMonitoring = Task {
+                    await settings.github.restore()
                     while !Task.isCancelled {
                         await settings.github.preparePackageAccess()
                         guard !Task.isCancelled else { break }
@@ -661,6 +657,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
                 showSettings(nil)
             }
         }
+        storagePreparation = (prepareStorage, storageCompletion)
         resourceMonitoring = Task {
             while !Task.isCancelled {
                 settings.sampleResources()
@@ -755,6 +752,32 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
             }
         }
         print("Runner host started for \(root.path(percentEncoded: false)).")
+    }
+
+    private func waitForStorageForLaunch() async throws -> HostInstallation.Storage {
+        startStorageWarning()
+        defer { storageWarning?.cancel() }
+        return try await installation.waitForStorageForLaunch(onRetry: { @MainActor in
+            self.startStorageWarning()
+        }) { @MainActor error in
+            self.storageWarning?.cancel()
+            guard !self.stopping, !Task.isCancelled else { return }
+            if self.settings.hostState != .waitingForStorage {
+                print("Waiting for runner storage: \(error)")
+            }
+            self.settings.storageDidBecomeUnavailable(error)
+        }
+    }
+
+    private func startStorageWarning() {
+        storageWarning?.cancel()
+        guard !stopping, !Task.isCancelled else { return }
+        storageWarning = Task {
+            do { try await Task.sleep(for: .seconds(15)) } catch { return }
+            guard !stopping, !Task.isCancelled else { return }
+            settings.storagePreparationIsTakingLonger()
+            githubTimeline.record(.init(event: .storagePreparationDelayed, workload: "all"))
+        }
     }
 
     private func refreshQueue(_ repository: Int) {
@@ -904,7 +927,8 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
         githubMonitoring?.cancel()
         remoteOperationMaintenance?.cancel()
         compilationCacheMaintenance?.cancel()
-        storagePreparation?.cancel()
+        storagePreparation?.task.cancel()
+        storageWarning?.cancel()
         Task {
             for runner in runners.values { runner.task.cancel() }
             // Registration and management requests can both be waiting for a read from a managed Mac.
@@ -914,7 +938,17 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
             await settings.managedMacsRelay.shutDown()
             await stopManagedMacs
             await dashboardPairing.shutDown()
-            await storagePreparation?.value
+            if let completion = storagePreparation?.completion {
+                do {
+                    try await HostLink.within(.seconds(5)) {
+                        for await _ in completion {} // The startup task closes the stream when it finishes.
+                    }
+                } catch {
+                    // A synchronous filesystem call can survive cancellation. The host keeps its locks until
+                    // exit, and the next launch can recover an interrupted migration from its journal.
+                    print("Runner storage preparation did not finish during shutdown.")
+                }
+            }
             await monitoring?.value
             await poolMonitoring?.value
             await simulatorMaintenance?.value

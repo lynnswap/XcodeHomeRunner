@@ -74,7 +74,7 @@ private extension HostState {
         switch self {
         case .running: "checkmark.circle.fill"
         case .starting, .preparingStorage: "circle.dotted"
-        case .waitingForStorage: "clock"
+        case .waitingForStorage, .stillPreparingStorage: "clock"
         case .needsAttention: "exclamationmark.triangle.fill"
         case .stopping: "stop.circle"
         // A state of a newer version.

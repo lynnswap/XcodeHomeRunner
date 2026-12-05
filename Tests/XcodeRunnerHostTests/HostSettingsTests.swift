@@ -470,6 +470,18 @@ struct HostSettingsTests {
         #expect(try installation.storage()?.directory == active.directory)
     }
 
+    @Test func delayedStoragePreparationDoesNotSaveTheStorageSelection() {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let settings = model(at: root)
+        let pane = MacPaneModel(settings: settings)
+        settings.storageDidBecomeUnavailable(CocoaError(.fileReadNoSuchFile))
+        #expect(pane.canSaveStorageDirectory)
+        settings.storagePreparationIsTakingLonger()
+        #expect(pane.report?.hostState == .stillPreparingStorage)
+        #expect(!pane.canSaveStorageDirectory)
+    }
+
     @Test func storageSelectionRemainsUsableAfterStartupFailure() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

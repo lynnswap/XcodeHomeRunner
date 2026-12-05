@@ -7,6 +7,7 @@ import http.server
 import os
 from pathlib import Path
 import plistlib
+import pwd
 import runpy
 import shutil
 import signal
@@ -486,7 +487,8 @@ with tempfile.TemporaryDirectory(prefix="XcodeRunnerKit host setup ") as tempora
     work.mkdir(parents=True)
     (work / "retained").write_text("work data")
     existing_modes = {path: stat.S_IMODE(path.stat().st_mode) for path in (storage, cache, work.parent)}
-    command = ["bash", str(scripts / "install-runner-host.sh"), str(host_app(root / "input")), str(storage)]
+    home_relative = "~/" + os.path.relpath(storage.resolve(), pwd.getpwuid(os.getuid()).pw_dir)
+    command = ["bash", str(scripts / "install-runner-host.sh"), str(host_app(root / "input")), home_relative]
     subprocess.run(command, env=environment, check=True, capture_output=True)
     assert (host / "CompilationCache").is_symlink()
     assert (host / "CompilationCache").resolve() == cache.resolve()
@@ -496,7 +498,21 @@ with tempfile.TemporaryDirectory(prefix="XcodeRunnerKit host setup ") as tempora
     assert layout["storageDirectory"] == str(storage.resolve())
     assert layout["buildDirectory"] == str((storage / "Build").resolve())
     assert layout["workDirectory"] == str((storage / "Work").resolve())
-    subprocess.run(command, env=environment, check=True, capture_output=True)
+    storage_alias = root / "Storage alias"
+    storage_alias.symlink_to(storage, target_is_directory=True)
+    build_alias = root / "Build alias"
+    build_alias.symlink_to(storage / "Build", target_is_directory=True)
+    with (host / "storage.lock").open("rb") as coordinator:
+        fcntl.flock(coordinator, fcntl.LOCK_EX)
+        for path in (home_relative, layout["storageDirectory"], str(storage_alias), str(build_alias / "..")):
+            subprocess.run(command[:-1] + [path], env=environment, check=True, capture_output=True, timeout=HANG_LIMIT)
+        disconnected = root / "Disconnected storage"
+        storage.rename(disconnected)
+        try:
+            subprocess.run(command[:-1] + [layout["storageDirectory"] + "/."], env=environment,
+                           check=True, capture_output=True, timeout=HANG_LIMIT)
+        finally:
+            disconnected.rename(storage)
     assert (cache / "retained").read_text() == "cache data"
     assert (work / "retained").read_text() == "work data"
     failure = subprocess.run(command[:-1] + [str(root / "Different storage")], env=environment, capture_output=True)
@@ -1086,7 +1102,9 @@ with tempfile.TemporaryDirectory(prefix="RunnerHost installer ") as temporary:
     tools.mkdir()
     launchctl_log = root / "launchctl.log"
     # Only the pre-rename service reports as loaded, so the installer must stop it.
-    fake_launchctl = 'echo "$*" >> "$LAUNCHCTL_LOG"\nif [[ "$1" == print ]]; then [[ "$2" == */dev.lynnswap.XcodeRunnerHost ]]; fi'
+    fake_launchctl = ('echo "$*" >> "$LAUNCHCTL_LOG"\n'
+                      'if [[ "$1" == bootout && -n "$NEXT_STORAGE" ]]; then printf "%s" "$NEXT_STORAGE" > "$STORAGE_RECORD"; fi\n'
+                      'if [[ "$1" == print ]]; then [[ "$2" == */"${ACTIVE_SERVICE:-dev.lynnswap.XcodeRunnerHost}" ]]; fi')
     for name, body in {"codesign": "exit 0", "launchctl": fake_launchctl}.items():
         tool = tools / name
         tool.write_text("#!/bin/bash\n" + body + "\n")
@@ -1130,13 +1148,37 @@ with tempfile.TemporaryDirectory(prefix="RunnerHost installer ") as temporary:
     assert awake["ProgramArguments"] == ["/usr/bin/caffeinate", "-i", "-s"]
     (app / "Contents/MacOS/XcodeHomeRunner").write_text("updated executable")
     (setup / "install-github-runner.sh").write_text("updated setup script")
-    subprocess.run(command, env=env, check=True, capture_output=True)
+    with (host / "storage.lock").open("rb") as coordinator:
+        fcntl.flock(coordinator, fcntl.LOCK_EX)
+        subprocess.run(command, env=env, check=True, capture_output=True, timeout=HANG_LIMIT)
     assert (applications / "XcodeHomeRunner.previous.app/Contents/MacOS/XcodeHomeRunner").read_text() == "first executable"
     assert (applications / "XcodeHomeRunner.app/Contents/MacOS/XcodeHomeRunner").read_text() == "updated executable"
     assert (applications / "XcodeHomeRunner.previous.app/Contents/Resources/HostSetup/install-github-runner.sh").read_text() == "first setup script"
     assert (applications / "XcodeHomeRunner.app/Contents/Resources/HostSetup/install-github-runner.sh").read_text() == "updated setup script"
     assert (host / "bin/xcode-runner").resolve() == installed_cli
     assert (host / "bin/xcode-runner.previous").read_text() == "separate CLI"
+    launchctl_log.write_text("")
+    record = host / "storage-directory"
+    old_storage = record.read_text()
+    nearly_matching = root / "Migrated storage"
+    nearly_matching.mkdir()
+    new_storage = root / "Migrated storage\n"
+    new_storage.mkdir()
+    failure = subprocess.run(command + [old_storage], capture_output=True, timeout=HANG_LIMIT,
+                             env={**env, "ACTIVE_SERVICE": "lynnpd.xcodehomerunner",
+                                  "STORAGE_RECORD": str(record), "NEXT_STORAGE": str(new_storage.resolve())})
+    assert failure.returncode != 0
+    assert record.read_text() == str(new_storage.resolve())
+    calls = launchctl_log.read_text().splitlines()
+    assert f"bootout gui/{os.getuid()}/lynnpd.xcodehomerunner" in calls
+    assert calls[-1] == f"bootstrap gui/{os.getuid()} {home}/Library/LaunchAgents/lynnpd.xcodehomerunner.plist"
+    assert (applications / "XcodeHomeRunner.app/Contents/MacOS/XcodeHomeRunner").read_text() == "updated executable"
+    launchctl_log.write_text("")
+    failure = subprocess.run(command + [str(nearly_matching)], capture_output=True, timeout=HANG_LIMIT,
+                             env={**env, "ACTIVE_SERVICE": "lynnpd.xcodehomerunner"})
+    assert failure.returncode != 0
+    assert not any(call.startswith("bootout ") for call in launchctl_log.read_text().splitlines())
+    assert record.read_text() == str(new_storage.resolve())
     (tools / "codesign").write_text("#!/bin/bash\nif [[ \"$1\" == -dv ]]; then echo Signature=adhoc >&2; fi\n")
     failure = subprocess.run(command, env=env, capture_output=True)
     assert failure.returncode != 0 and b"certificate signing identity" in failure.stderr

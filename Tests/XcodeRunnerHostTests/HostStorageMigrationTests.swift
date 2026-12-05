@@ -492,9 +492,10 @@ struct HostStorageMigrationTests {
         let copy = target.appending(path: "Work")
         try FileManager.default.createDirectory(at: copy, withIntermediateDirectories: true)
         try Data(token.utf8).write(to: copy.appending(path: ".xcode-runner-migration-\(token)"))
+        let staging = target.appending(path: ".xcode-runner-migration-\(token)")
         let journal: [String: Any] = [
             "source": source.directory.absoluteString, "target": target.absoluteString,
-            "staging": target.appending(path: ".xcode-runner-migration-\(token)").absoluteString,
+            "staging": staging.absoluteString,
             "token": token, "registrations": [["file": file.absoluteString, "data": original.base64EncodedString()]],
         ]
         let record = installation.hostRoot.appending(path: "storage-migration.json")
@@ -511,10 +512,21 @@ struct HostStorageMigrationTests {
         #expect(try Data(contentsOf: record) == recorded)
         #expect(try String(contentsOf: unavailable.appending(path: "Work/.xcode-runner-migration-\(token)"), encoding: .utf8) == token)
         try FileManager.default.moveItem(at: unavailable, to: target)
+        let outside = root.appending(path: "Outside staging")
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: false)
+        try FileManager.default.createSymbolicLink(at: staging, withDestinationURL: outside)
+        await #expect(throws: (any Error).self) { try await installation.prepareStorageForLaunch() }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: outside.path).isEmpty)
+        #expect(try Data(contentsOf: record) == recorded)
+
+        let partialRollback = staging.appending(path: "rollback-Build")
+        try FileManager.default.createDirectory(at: partialRollback, withIntermediateDirectories: true)
+        try Data().write(to: partialRollback.appending(path: "remaining-copy"))
         await #expect(throws: (any Error).self) { try await installation.prepareStorageForLaunch() }
         #expect(try Data(contentsOf: file) == original)
         #expect(try installation.storage()?.directory == source.directory)
         #expect(!FileManager.default.fileExists(atPath: copy.path(percentEncoded: false)))
+        #expect(!FileManager.default.fileExists(atPath: staging.path(percentEncoded: false)))
         #expect(!FileManager.default.fileExists(atPath: record.path(percentEncoded: false)))
         #expect(try await installation.prepareStorageForLaunch().directory == source.directory)
         _ = try await installation.requestStorageDirectory(target)
