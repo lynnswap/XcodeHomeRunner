@@ -6,7 +6,7 @@ import XcodeRunnerKit
 @testable import XcodeRunnerHostSupport
 
 struct HostInstallationTests {
-    @Test func compilationCacheMaintenancePreservesLiveAndUnrecognizedGenerations() throws {
+    @Test func compilationCacheMaintenancePreservesLiveAndUnrecognizedGenerations() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let files = FileManager.default
@@ -33,10 +33,18 @@ struct HostInstallationTests {
         let maintenance = CompilationCacheMaintenance(directory: root) { _ in }
         #expect(!maintenance.stage("remote"))
         #expect(files.fileExists(atPath: root.appending(path: "remote/builtin/corrupt.0.v1.7").path))
-        try #require(flock(recovery, LOCK_UN) == 0)
+        let release = Task {
+            try await Task.sleep(for: .milliseconds(50))
+            try #require(flock(recovery, LOCK_UN) == 0)
+        }
+        await maintenance.stageBeforeBuild("remote")
+        try await release.value
+        #expect(!files.fileExists(atPath: root.appending(path: "remote/builtin/corrupt.0.v1.7").path))
 
-        for namespace in namespaces {
+        for namespace in namespaces where namespace != "remote" {
             maintenance.stage(namespace)
+        }
+        for namespace in namespaces {
             let location = root.appending(path: namespace)
             let queue = location.appending(path: ".obsolete-generations")
             let staged = try files.contentsOfDirectory(at: queue, includingPropertiesForKeys: nil)

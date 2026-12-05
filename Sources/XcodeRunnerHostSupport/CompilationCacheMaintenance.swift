@@ -2,6 +2,7 @@ import Darwin
 import Dispatch
 import Foundation
 import OSLog
+import Synchronization
 
 /// Moves retired builtin LLVM CAS generations to a persistent queue on the same volume.
 package struct CompilationCacheMaintenance: Sendable {
@@ -27,18 +28,27 @@ package struct CompilationCacheMaintenance: Sendable {
     package func stageBeforeBuild(_ namespace: String) async {
         guard Self.isManagedNamespace(namespace) else { return }
         let (completion, continuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
-        let work = DispatchWorkItem {
-            stage(namespace)
-            continuation.yield(())
+        let work = Task {
+            while !Task.isCancelled {
+                let completed = await withCheckedContinuation { attempt in
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        attempt.resume(returning: stage(namespace, reportContention: false))
+                    }
+                }
+                if completed {
+                    continuation.yield(())
+                    return
+                }
+                do { try await Task.sleep(for: .milliseconds(20)) } catch { return }
+            }
         }
         let deadline = DispatchSource.makeTimerSource(queue: .global())
         deadline.schedule(deadline: .now() + .seconds(1))
         deadline.setEventHandler {
-            report("Staging in \(namespace) took over one second (1 cache). The build can proceed.")
+            report("Staging in \(namespace) did not finish within one second (1 cache). The build can proceed.")
             continuation.yield(())
         }
         deadline.resume()
-        DispatchQueue.global(qos: .userInitiated).async(execute: work)
         defer {
             deadline.cancel()
             work.cancel()
@@ -67,16 +77,21 @@ package struct CompilationCacheMaintenance: Sendable {
 
     /// Watch existing caches and their parents so caches created after launch are picked up.
     @concurrent package func watchForObsoleteGenerations() async {
-        enum Event: Sendable {
+        enum Event: Hashable, Sendable {
             case rescan
             case changed(String)
             case retry(String, Int)
         }
-        let (events, continuation) = AsyncStream<Event>.makeStream()
+        let (events, continuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let pending = Mutex(Set<Event>())
+        @Sendable func enqueue(_ event: Event) {
+            _ = pending.withLock { $0.insert(event) }
+            continuation.yield(())
+        }
         let notifications = DispatchQueue(label: "lynnpd.xcodehomerunner.compilation-cache", qos: .userInitiated)
         let timer = DispatchSource.makeTimerSource(queue: notifications)
         timer.schedule(deadline: .now(), repeating: .seconds(30), leeway: .seconds(1))
-        timer.setEventHandler { continuation.yield(.rescan) }
+        timer.setEventHandler { enqueue(.rescan) }
         timer.resume()
         var watchers: [URL: any DispatchSourceFileSystemObject] = [:]
         var retrying: Set<String> = []
@@ -105,7 +120,7 @@ package struct CompilationCacheMaintenance: Sendable {
             let source = DispatchSource.makeFileSystemObjectSource(
                 fileDescriptor: descriptor, eventMask: [.write, .rename, .delete, .revoke], queue: notifications
             )
-            source.setEventHandler { continuation.yield(event) }
+            source.setEventHandler { enqueue(event) }
             source.setCancelHandler { close(descriptor) }
             watchers[url] = source
             source.resume()
@@ -120,40 +135,50 @@ package struct CompilationCacheMaintenance: Sendable {
             guard !completed, attempt < retryDelays.count else { return }
             retrying.insert(name)
             notifications.asyncAfter(deadline: .now() + .milliseconds(retryDelays[attempt])) {
-                continuation.yield(.retry(name, attempt + 1))
+                enqueue(.retry(name, attempt + 1))
             }
         }
 
-        for await event in events {
+        func rescan() throws {
+            let directory = resolvedDirectory
+            watch(directory, event: .rescan)
+            let names = try namespaces(in: directory).sorted()
+            let watched = names.prefix(Self.watchedNamespaceLimit)
+            let locations = Set([directory] + watched.flatMap { name in
+                let location = directory.appending(path: name)
+                return [location, location.appending(path: "builtin")]
+            })
+            for url in Set(watchers.keys).subtracting(locations) {
+                watchers.removeValue(forKey: url)?.cancel()
+            }
+            for name in watched {
+                let location = directory.appending(path: name)
+                watch(location, event: .rescan)
+                watch(location.appending(path: "builtin"), event: .changed(name))
+            }
+            for name in names { stageAfterChange(name) }
+        }
+
+        for await _ in events {
             if Task.isCancelled { break }
-            switch event {
-            case .rescan:
-                let directory = resolvedDirectory
-                watch(directory, event: .rescan)
-                do {
-                    let names = try namespaces(in: directory).sorted()
-                    let watched = names.prefix(Self.watchedNamespaceLimit)
-                    let locations = Set([directory] + watched.flatMap { name in
-                        let location = directory.appending(path: name)
-                        return [location, location.appending(path: "builtin")]
-                    })
-                    for url in Set(watchers.keys).subtracting(locations) {
-                        watchers.removeValue(forKey: url)?.cancel()
-                    }
-                    for name in watched {
-                        let location = directory.appending(path: name)
-                        watch(location, event: .rescan)
-                        watch(location.appending(path: "builtin"), event: .changed(name))
-                    }
-                    for name in names { stageAfterChange(name) }
-                } catch {
-                    report("Could not scan the compilation cache (1 error): \(error.localizedDescription).")
+            let batch = pending.withLock { events in
+                let batch = events
+                events = []
+                return batch
+            }
+            for event in batch {
+                switch event {
+                case .rescan: break
+                case .changed(let name):
+                    stageAfterChange(name)
+                case .retry(let name, let attempt):
+                    retrying.remove(name)
+                    stageAfterChange(name, attempt: attempt)
                 }
-            case .changed(let name):
-                stageAfterChange(name)
-            case .retry(let name, let attempt):
-                retrying.remove(name)
-                stageAfterChange(name, attempt: attempt)
+            }
+            if batch.contains(.rescan) {
+                do { try rescan() }
+                catch { report("Could not scan the compilation cache (1 error): \(error.localizedDescription).") }
             }
         }
     }

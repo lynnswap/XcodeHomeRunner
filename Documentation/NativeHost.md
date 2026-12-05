@@ -362,7 +362,8 @@ Xcode. **System selection** uses `xcode-select`.
 
 Before starting `xcodebuild` for a hosted GitHub Actions or dashboard job,
 the CLI moves obsolete generations out of that job’s `builtin` cache.
-The host watches up to 32 cache namespaces for changes and scans all
+The CLI retries busy cache locks for up to one second before starting
+the build. The host watches up to 32 cache namespaces for changes and scans all
 namespaces every 30 seconds. It keeps the two newest `v1` generations in each cache
 and stages older `v1` generations and recognized `corrupt.*` generations.
 If native pruning already opened a directory during a build, the pruner
