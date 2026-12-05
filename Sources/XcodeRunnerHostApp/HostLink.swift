@@ -187,7 +187,7 @@ enum RemoteOperationEvent: Codable, Sendable {
 }
 
 enum HostLinkReply: Codable, Sendable {
-    case queuedJobs([GitHubQueuedJob])
+    case queuedJobs([GitHubQueuedJob], refreshAfter: TimeInterval? = nil)
     case queueReadPaused(retryAfter: TimeInterval)
     case runnerSlots(RunnerSlots)
     case runnerGrant(GitHubRunnerScaleSet.Grant)

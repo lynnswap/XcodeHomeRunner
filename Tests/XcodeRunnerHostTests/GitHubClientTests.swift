@@ -48,9 +48,76 @@ struct GitHubClientTests {
             .init(path: path + "/8/attempts/2/jobs", body: jobs)
         ])
         let queue = try await transport.client.queuedJobs(repositoryID: 7, accessToken: "fixture", quota: .init())
-        #expect(queue.map(\.id) == [3])
-        #expect(queue.first?.requestedAt.ISO8601Format() == "2026-01-03T01:00:00Z")
-        #expect(queue.first?.queuedAt?.ISO8601Format() == "2026-01-03T02:00:00Z")
+        #expect(queue.jobs.map(\.id) == [3])
+        #expect(queue.jobs.first?.requestedAt.ISO8601Format() == "2026-01-03T01:00:00Z")
+        #expect(queue.jobs.first?.queuedAt?.ISO8601Format() == "2026-01-03T02:00:00Z")
+    }
+
+    @MainActor @Test func conditionalPagesKeepTheSchedulingDecisionUntilTheJobsChange() async throws {
+        let path = "/repositories/7/actions/runs"
+        let jobsPath = path + "/8/attempts/1/jobs"
+        let empty = #"{"workflow_runs":[]}"#
+        let runs = #"{"workflow_runs":[{"id":8,"run_attempt":1,"created_at":"2026-01-01T01:00:00Z"}]}"#
+        let older = #"{"id":3,"status":"queued","name":"old","labels":["macOS"]}"#
+        let newer = #"{"id":4,"status":"queued","name":"next","labels":["macOS"]}"#
+        let listings: [GitHubTestTransport.Reply] = [
+            .init(path: path, body: runs, headers: ["ETag": "\"active\"",
+                  "Link": "<https://api.github.com/repositories/7/actions/runs?page=2>; rel=\"next\""]),
+            .init(path: path, body: empty, headers: ["ETag": "\"second\""])
+        ] + Array(repeating: .init(path: path, body: empty, headers: ["ETag": "\"empty\""]), count: 4)
+        let unchangedRuns = listings.map { GitHubTestTransport.Reply(path: $0.path, body: "", status: 304) }
+        var expandedRuns = unchangedRuns
+        expandedRuns[1].headers["Link"] = "<https://api.github.com/repositories/7/actions/runs?page=3>; rel=\"next\""
+        expandedRuns.insert(.init(path: path, body: empty), at: 2)
+        let transport = GitHubTestTransport(listings + [
+            .init(path: jobsPath, body: #"{"jobs":[\#(older),\#(newer)]}"#, headers: ["ETag": "\"jobs-1\""])
+        ] + unchangedRuns + [.init(path: jobsPath, body: "", status: 304)] + expandedRuns + [
+            .init(path: jobsPath, body: #"{"jobs":[\#(newer)]}"#, headers: ["ETag": "\"jobs-2\""])
+        ])
+        let directory = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let pool = HostExecutionPool(directory: directory.appending(path: "pool"))
+        try await pool.configure(maximumConcurrentJobs: 1)
+        let timeline = GitHubJobTimeline(logsDirectory: directory)
+        let capacity = GitHubJobCapacity()
+        capacity.labels = ["fixture": ["macos"]]
+        let client = await transport.client
+        let quota = GitHubClient.QueueQuota()
+        var snapshot = GitHubClient.QueueSnapshot()
+        for id in [3, 3, 4] {
+            snapshot = try await client.queuedJobs(repositoryID: 7, accessToken: "fixture", quota: quota,
+                                                   previous: snapshot, timeline: timeline)
+            capacity.queues[7] = snapshot.jobs
+            try await capacity.schedule(listening: [7: ["fixture"]], pool: pool, freeSlots: 1, waitingJobs: 0, enabled: true)
+            #expect(capacity.candidates["fixture"]?.job.id == Int64(id))
+        }
+        let requests = await transport.requests
+        let validators = requests.map { $0.value(forHTTPHeaderField: "If-None-Match") }
+        let expected: [String?] = ["\"active\"", "\"second\"", "\"empty\"", "\"empty\"", "\"empty\"", "\"empty\"", "\"jobs-1\""]
+        var expanded = expected
+        expanded.insert(nil, at: 2)
+        #expect(validators == Array(repeating: nil, count: 7) + expected + expanded)
+        #expect(requests[8].url?.query()?.contains("page=2") == true)
+        #expect(requests[16].url?.query()?.contains("page=3") == true)
+        await timeline.flush()
+        let entries = try timelineEntries(at: directory.appending(path: "github-job-timeline.jsonl"))
+        #expect(entries.compactMap { $0["queueReadResult"] as? String }.filter { $0 == "unchanged" }.count == 13)
+        #expect(entries.compactMap { $0["queueReadResult"] as? String }.filter { $0 == "fetched" }.count == 9)
+    }
+
+    @Test func queuedJobsRepliesRemainCompatibleWithPeersWithoutRefreshTiming() throws {
+        enum PreviousReply: Codable { case queuedJobs([GitHubQueuedJob]) }
+        let oldData = try JSONEncoder().encode(PreviousReply.queuedJobs([]))
+        let old = try JSONDecoder().decode(HostLinkReply.self, from: oldData)
+        guard case .queuedJobs(let jobs, let refreshAfter) = old else {
+            Issue.record("Unexpected reply \(old)")
+            return
+        }
+        #expect(jobs.isEmpty)
+        #expect(refreshAfter == nil)
+        let newData = try JSONEncoder().encode(HostLinkReply.queuedJobs([], refreshAfter: 20))
+        let decoded = try JSONDecoder().decode(PreviousReply.self, from: newData)
+        if case .queuedJobs(let jobs) = decoded { #expect(jobs.isEmpty) }
     }
 
     @Test func backgroundQueueReadsLeaveQuotaForRunnerRegistration() async throws {
@@ -58,9 +125,11 @@ struct GitHubClientTests {
         let path = "/repositories/7/actions/runs"
         let transport = GitHubTestTransport([
             .init(path: path, body: #"{"workflow_runs":[]}"#,
-                  headers: ["X-RateLimit-Limit": "5000", "X-RateLimit-Remaining": "2500", "X-RateLimit-Reset": reset]),
-            .init(path: "/repos/example/project/actions/runners/registration-token", body: #"{"token":"grant"}"#)
-        ] + Array(repeating: .init(path: path, body: #"{"workflow_runs":[]}"#), count: 5))
+                  headers: ["X-RateLimit-Limit": "5000", "X-RateLimit-Remaining": "500", "X-RateLimit-Reset": reset]),
+            .init(path: "/repos/example/project/actions/runners/registration-token", body: #"{"token":"grant"}"#),
+            .init(path: path, body: #"{"workflow_runs":[]}"#,
+                  headers: ["X-RateLimit-Limit": "5000", "X-RateLimit-Remaining": "2500", "X-RateLimit-Reset": reset])
+        ] + Array(repeating: .init(path: path, body: #"{"workflow_runs":[]}"#), count: 4))
         let client = await transport.client
         let account = GitHubClient.QueueQuota()
         await withTaskGroup(of: Void.self) { group in
@@ -77,7 +146,7 @@ struct GitHubClientTests {
         #expect(await transport.requests.count == 1)
         let repository = GitHubRepository(id: 7, fullName: "example/project")
         #expect(try await client.registrationToken(repository: repository, accessToken: "fixture") == "grant")
-        #expect(try await client.queuedJobs(repositoryID: 7, accessToken: "other", quota: .init()).isEmpty)
+        #expect(try await client.queuedJobs(repositoryID: 7, accessToken: "other", quota: .init()).jobs.isEmpty)
     }
 
     @Test func secondaryLimitPausesOtherRepositoriesWhilePermissionDenialDoesNot() async throws {
@@ -92,7 +161,7 @@ struct GitHubClientTests {
             do {
                 _ = try await client.queuedJobs(repositoryID: id, accessToken: "fixture", quota: quota)
                 Issue.record("Unexpected discovery success")
-            } catch GitHubError.response(status: 403, message: _) { #expect(id == 1) }
+            } catch GitHubError.queueAccessDenied(status: 403) { #expect(id == 1) }
             catch GitHubError.queueReadPaused(let until) {
                 #expect(id >= 2)
                 #expect(until.timeIntervalSince(start) >= 60)
@@ -139,7 +208,7 @@ struct GitHubClientTests {
                 time.withLock { $0 = until }
             }
             if delay == first {
-                #expect(try await client.queuedJobs(repositoryID: 2, accessToken: "fixture", quota: quota).isEmpty)
+                #expect(try await client.queuedJobs(repositoryID: 2, accessToken: "fixture", quota: quota).jobs.isEmpty)
             }
         }
     }
