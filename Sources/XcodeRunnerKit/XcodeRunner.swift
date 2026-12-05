@@ -208,11 +208,9 @@ public struct XcodeRunner: Sendable {
                 }
                 commandSource = try request.source.canonicalized()
                 commandDerivedData = try derived.compilerCanonicalURL()
-                let buildDirectory = Self.pathArgument("-derivedDataPath", in: request.arguments, from: commandSource.workingDirectory)
-                    ?? commandDerivedData
                 let packages = packageWorkspace?.directory
-                    ?? Self.pathArgument("-clonedSourcePackagesDirPath", in: request.arguments, from: commandSource.workingDirectory)
-                    ?? buildDirectory.appending(path: "SourcePackages")
+                    ?? Self.clonedSourcePackagesDirectory(in: request.arguments, from: commandSource.workingDirectory)
+                    ?? commandDerivedData.appending(path: "SourcePackages")
                 if cache.keepsPackageSourcePaths {
                     // SourcePackages can be below DerivedData, whose generated paths still need mapping.
                     cache.addDefaultMapping(source: packages, replacement: packages.path(percentEncoded: false))
@@ -222,7 +220,7 @@ public struct XcodeRunner: Sendable {
                 } else if let packageWorkspace {
                     cache.prefixMappings.append(.init(source: packageWorkspace.directory, replacement: "/^xcodeRunnerDerivedData/SourcePackages"))
                 }
-                cacheSettings = cache.buildSettings(sourceDirectory: commandSource.workingDirectory, derivedDataDirectory: buildDirectory)
+                cacheSettings = cache.buildSettings(sourceDirectory: commandSource.workingDirectory, derivedDataDirectory: commandDerivedData)
             }
             // Among command-line assignments, xcodebuild uses the last one.
             func assignments(_ settings: [String: String]) -> [String] {
@@ -367,14 +365,16 @@ public struct XcodeRunner: Sendable {
 
     /// Creates a user-only directory without creating missing ancestors.
     ///
-    private static func pathArgument(_ option: String, in arguments: [String], from directory: URL) -> URL? {
+    private static func clonedSourcePackagesDirectory(in arguments: [String], from directory: URL) -> URL? {
+        let option = "-clonedSourcePackagesDirPath"
+        let base = URL(filePath: directory.path(percentEncoded: false), directoryHint: .isDirectory)
         for index in arguments.indices.reversed() {
             let argument = arguments[index]
             if argument == option, let value = arguments.dropFirst(index + 1).first {
-                return URL(filePath: value, relativeTo: directory).absoluteURL
+                return URL(filePath: value, relativeTo: base).absoluteURL
             }
             if argument.hasPrefix(option + "=") {
-                return URL(filePath: String(argument.dropFirst(option.count + 1)), relativeTo: directory).absoluteURL
+                return URL(filePath: String(argument.dropFirst(option.count + 1)), relativeTo: base).absoluteURL
             }
         }
         return nil

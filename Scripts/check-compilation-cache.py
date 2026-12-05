@@ -77,15 +77,18 @@ let package = Package(name: "FixtureDependency",
         xcode_options = ["-disablePackageRepositoryCache", "-onlyUsePackageVersionsFromResolvedFile",
                          "-parallel-testing-enabled", "NO", "-jobs", "2"]
         if kind == "actions":
-            packages = root / name / "SourcePackages"
             # actions/checkout with a path places the Git root below GITHUB_WORKSPACE.
             subprocess.run(["git", "init", "-q"], cwd=checkout, check=True, capture_output=True)
             env.update(GITHUB_WORKSPACE=str(checkout.parent), GITHUB_REPOSITORY_ID=repository, GITHUB_ACTIONS="true", CI="true")
-            options += ["--derived-data", str(root / name / "DerivedData")]
             if legacy:
+                packages = root / name / "SourcePackages"
+                options += ["--derived-data", str(root / name / "DerivedData")]
                 options += ["--prefix-mapping", f"{checkout}=/^xcodeRunnerRepository",
                             "--prefix-mapping", f"{packages}=/^xcodeRunnerPackages"]
-            xcode_options += ["-clonedSourcePackagesDirPath", str(packages)]
+                xcode_options += ["-clonedSourcePackagesDirPath", str(packages)]
+            else:
+                options += ["--derived-data", "RelativeDerivedData"]
+                xcode_options += ["-clonedSourcePackagesDirPath", "RelativePackages"]
         else:
             env["XCODE_RUNNER_DASHBOARD_CACHE_NAMESPACE"] = repository
             if kind == "workflow":
@@ -106,7 +109,8 @@ let package = Package(name: "FixtureDependency",
                                  "--destination", "platform=macOS,arch=arm64", *options, "--", *xcode_options],
                                 cwd=checkout / "BuildProbe", env=env, capture_output=True, text=True, timeout=300)
         log = result.stdout
-        assert result.returncode == 0, (name, result.stderr, log[-4000:])
+        errors = [line for line in log.splitlines() if "error:" in line or "Expectation failed" in line]
+        assert result.returncode == 0, (name, result.stderr, errors, log[-4000:])
         assert str(storage / "CompilationCache" / repository) in log, name
         if test_mode:
             assert "Test controlledPayload() passed" in log, log[-4000:]

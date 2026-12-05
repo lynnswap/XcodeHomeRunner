@@ -389,22 +389,33 @@ struct BuildOptions: ParsableArguments {
 
     private static func checkoutRoot(for source: XcodeBuildSource, in workspace: URL) async throws -> URL {
         // actions/checkout can place the repository below GITHUB_WORKSPACE.
-        let result = try? await Subprocess.run(
-            .path("/usr/bin/git"),
-            arguments: ["-C", source.workingDirectory.path(percentEncoded: false),
-                        "rev-parse", "--show-toplevel", "--show-superproject-working-tree"],
-            output: .string(limit: 8192), error: .discarded
-        )
-        try Task.checkCancellation()
-        if let result, result.terminationStatus.isSuccess,
-           let path = result.standardOutput.split(separator: "\n").last, path.hasPrefix("/") {
-            let root = URL(filePath: String(path))
-            if root.resolvingSymlinksInPath().pathComponents.starts(with: workspace.resolvingSymlinksInPath().pathComponents) {
-                return root
-            }
-        }
+        let workspacePath = workspace.resolvingSymlinksInPath().pathComponents
+        var directory = source.workingDirectory
         // A workflow may build a directory assembled without Git metadata.
-        return workspace
+        var checkout = workspace
+        while true {
+            let result = try? await Subprocess.run(
+                .path("/usr/bin/git"),
+                arguments: ["-C", directory.path(percentEncoded: false),
+                            "rev-parse", "--show-toplevel", "--show-superproject-working-tree"],
+                output: .string(limit: 8192), error: .discarded
+            )
+            try Task.checkCancellation()
+            guard let result, result.terminationStatus.isSuccess else { break }
+            let paths = result.standardOutput.split(separator: "\n")
+            guard let path = paths.first, path.hasPrefix("/") else { break }
+            let root = URL(filePath: String(path))
+            let rootPath = root.resolvingSymlinksInPath().pathComponents
+            guard rootPath.starts(with: workspacePath) else { break }
+            checkout = root
+            guard paths.count == 2, paths[1].hasPrefix("/") else { break }
+            let parent = URL(filePath: String(paths[1]))
+            let parentPath = parent.resolvingSymlinksInPath().pathComponents
+            guard parentPath.starts(with: workspacePath),
+                  rootPath.starts(with: parentPath), parentPath.count < rootPath.count else { break }
+            directory = parent
+        }
+        return checkout
     }
 
     private static func url(_ path: String) -> URL {
