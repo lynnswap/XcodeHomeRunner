@@ -358,7 +358,7 @@ def remote(config, native, *arguments):
                     settings = {}
                 denied = re.search(rb"could not read (?:Username|Password)|unable to get password from user|Authentication failed"
                                    rb"|credential helper .* told us to quit|returned error: 40[134]|[Rr]epository .*not found", reason)
-                offline = re.search(rb"Could not resolve (?:host|proxy)|Failed to connect|(?:Connection|Operation) timed out|Timeout was reached", reason)
+                offline = re.search(rb"Could not resolve (?:host|proxy)|Failed to connect|Connection reset by peer|Empty reply from server|(?:Connection|Operation) timed out|Timeout was reached", reason)
                 if settings and (denied or (settings.get("managed") and offline)):
                     # The second transport connects only to the authenticated loopback endpoint.
                     loopback = f"http://127.0.0.1:{settings['port']}/{repository}.git"
@@ -366,6 +366,9 @@ def remote(config, native, *arguments):
                              "-c", "credential.helper=", "-c", "credential.interactive=false", "remote-https", name, loopback]
                     status = resume_transport(retry, setup, command,
                                               env={**os.environ, "GIT_ALLOW_PROTOCOL": "http", "GIT_TERMINAL_PROMPT": "0"})
+                    if status:
+                        sys.stderr.buffer.write(reason)
+                        sys.stderr.buffer.flush()
                     if status and denied:
                         print(f"For private access to {repository}, check GitHub sign-in on the managing host "
                               "and the GitHub App installation and Contents: read permission on the repository.", file=sys.stderr)

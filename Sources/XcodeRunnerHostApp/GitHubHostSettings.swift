@@ -141,9 +141,7 @@ final class GitHubHostSettings {
     private func preparePackageAccess(using packageAccess: GitHubPackageAccess) async {
         let previousError = packageAccessError
         do {
-            if let management, !management.hasReadPairings {
-                throw HostSettingsError(management.errorMessage ?? "Could not read this Mac’s pairing.")
-            }
+            try management?.restorePairingsIfNeeded()
             if let manager = management?.manager {
                 try await packageAccess.start(manager: manager.id)
                 packageAccessError = nil

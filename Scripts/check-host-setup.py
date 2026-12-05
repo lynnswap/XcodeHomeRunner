@@ -11,6 +11,8 @@ import runpy
 import shutil
 import signal
 import stat
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -268,6 +270,10 @@ let package = Package(name: "{name}", products: [.library(name: "{name}", target
     origin_root.mkdir()
     class GitHubOrigin(http.server.SimpleHTTPRequestHandler):
         def do_GET(self):
+            if self.path.startswith("/reset/"):
+                self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                self.connection.close()
+                return
             if (self.path.startswith("/direct/OwNeR/") or
                     (self.path.startswith("/direct/Job/") and self.headers.get("Authorization") != "Basic Zml4dHVyZTpmaXh0dXJl")):
                 self.send_response(401)
@@ -318,7 +324,7 @@ let package = Package(name: "{name}", products: [.library(name: "{name}", target
                                             "ls-remote",
                                             "https://github.com/" + name + ".git", "HEAD"], cwd=root, env=git_environment)
             assert head.split() == [expected, b"HEAD"], head
-        offline = {**git_environment, "DIRECT_ORIGIN": "http://127.0.0.1:1"}
+        offline = {**git_environment, "DIRECT_ORIGIN": f"http://127.0.0.1:{origins.server_port}/reset"}
         head = subprocess.check_output(["git", "ls-remote",
                                         "https://github.com/OwNeR/NewPackage.git", "HEAD"], cwd=root, env=offline)
         assert head.split() == [expected, b"HEAD"], head

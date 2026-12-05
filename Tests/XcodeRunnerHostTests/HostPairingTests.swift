@@ -386,10 +386,21 @@ struct HostPairingTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let host = managedMac(named: "Host", at: root)
-        let runner = managedMac(at: root.appending(path: "Runner"))
+        let runnerRoot = root.appending(path: "Runner")
+        let store = MemorySecretStore()
+        let original = managedMac(store: store, at: runnerRoot)
+        let mac = try await pair(host.managedMacs, with: original.management)
+        let saved = try #require(store.read())
+        await original.management.shutDown()
+        try store.write(Data())
+        let runner = managedMac(store: store, at: runnerRoot)
         runner.github.enablePackageAccess(on: runner.installation)
-        let mac = try await pair(host.managedMacs, with: runner.management)
-        try await waitUntil { FileManager.default.fileExists(atPath: runner.installation.packageGitConfiguration.path) }
+        await runner.github.preparePackageAccess()
+        #expect(!FileManager.default.fileExists(atPath: runner.installation.packageGitConfiguration.path))
+        try store.write(saved)
+        await runner.github.preparePackageAccess()
+        #expect(runner.management.manager?.id == mac.id)
+        #expect(FileManager.default.fileExists(atPath: runner.installation.packageGitConfiguration.path))
         let name = "OwNeR/LiBraRy"
         // Hold the last bytes until the runner has received the start of the Git response.
         let result = root.appending(path: "response")

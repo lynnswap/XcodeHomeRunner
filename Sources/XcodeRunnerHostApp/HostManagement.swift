@@ -49,9 +49,9 @@ final class HostManagement {
     let name: String
     private let advertises: Bool
     private let version: Int
-    private let hostID: UUID
+    private var hostID = UUID()
     private(set) var manager: HostPairing?
-    private(set) var hasReadPairings = false
+    private var hasReadPairings = false
     /// The Macs that show this Mac in their window. They change its settings and leave its runners to this Mac or
     /// its managing host.
     private(set) var dashboards: [HostPairing] = []
@@ -84,16 +84,25 @@ final class HostManagement {
         self.name = name
         self.advertises = advertises
         self.version = version
-        do {
-            let record = try store.read().map { try JSONDecoder().decode(Record.self, from: $0) }
-            hostID = record?.hostID ?? UUID()
-            manager = record?.manager
-            dashboards = record?.dashboards ?? []
-            hasReadPairings = true
-        } catch {
-            hostID = UUID()
-            errorMessage = "Could not read this Mac's pairing: \(error.localizedDescription)"
-        }
+        do { try readPairings() }
+        catch { errorMessage = "Could not read this Mac's pairing: \(error.localizedDescription)" }
+    }
+
+    private func readPairings() throws {
+        let record = try store.read().map { try JSONDecoder().decode(Record.self, from: $0) }
+        if let record { hostID = record.hostID }
+        manager = record?.manager
+        dashboards = record?.dashboards ?? []
+        hasReadPairings = true
+        errorMessage = nil
+    }
+
+    /// Keychain may first become available after the host has launched.
+    func restorePairingsIfNeeded() throws {
+        guard !hasReadPairings else { return }
+        try readPairings()
+        settings?.refreshJobOptions()
+        start()
     }
 
     /// Accepts the connections of the Macs paired with this Mac.
@@ -279,6 +288,11 @@ final class HostManagement {
 
     private func waitToPair(as role: PairingRole) {
         guard pairingWindow == nil else { return }
+        do { try restorePairingsIfNeeded() }
+        catch {
+            pairingMessage = "Could not read this Mac's pairing: \(error.localizedDescription)"
+            return
+        }
         // A window that closed when the Macs paired or the person refused may still be sending its last reply.
         pairingTask?.task.cancel()
         let window = PairingWindow(role: role, expiresAt: .now.addingTimeInterval(Self.pairingDuration))
@@ -402,7 +416,6 @@ final class HostManagement {
         if open.role == .manager, let previous = manager { stopListening(to: previous.id) }
         manager = record.manager
         dashboards = record.dashboards
-        hasReadPairings = true
         if open.role == .manager { managementChanged() }
         listen(to: pairing, as: open.role)
     }
