@@ -242,6 +242,14 @@ package struct HostInstallation: Sendable {
         package var compilationCacheDirectory: URL { directory.appending(path: "CompilationCache") }
         package var buildDirectory: URL { directory.appending(path: "Build") }
 
+        package func requireMatchingDirectory(_ requested: URL) throws {
+            let requested = requested.standardizedFileURL
+            if requested.path == directory.path { return }
+            guard requested.resolvingSymlinksInPath().path == directory.resolvingSymlinksInPath().path else {
+                throw ConfigurationError.alreadyConfigured(directory)
+            }
+        }
+
         fileprivate func prepare(creatingParent: Bool) throws {
             if creatingParent {
                 try FileManager.default.createDirectory(
@@ -287,9 +295,7 @@ package struct HostInstallation: Sendable {
     // Call while holding storage.lock, including throughout startup migration.
     package func prepareStorageDirectory(at directory: URL?, creatingParent: Bool) throws -> Storage {
         if let existing = try storage() {
-            if let directory, directory.standardizedFileURL.resolvingSymlinksInPath().path != existing.directory.resolvingSymlinksInPath().path {
-                throw ConfigurationError.alreadyConfigured(existing.directory)
-            }
+            if let directory { try existing.requireMatchingDirectory(directory) }
             try existing.prepare(creatingParent: false)
             return existing
         }

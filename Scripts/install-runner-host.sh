@@ -22,10 +22,32 @@ d=plistlib.loads((Path(sys.argv[1])/"Contents/Info.plist").read_bytes())
 if d["CFBundleIdentifier"] != "lynnpd.xcodehomerunner" or d["CFBundleExecutable"] != "XcodeHomeRunner":
     raise RuntimeError("The app is not an XcodeHomeRunner bundle")
 PY
-# The app's own CLI configures storage, so a new Mac needs nothing installed first.
+validate_storage() {
+    python3 - "$source_cli" "$1" <<'PYTHON'
+import subprocess
+import sys
+
+# Resolving a storage alias can wait on the filesystem. The CLI only reads the saved configuration.
+probe = subprocess.Popen([sys.argv[1], "host", "storage", "status", "--require-directory", sys.argv[2], "--json"],
+                         stdout=subprocess.DEVNULL)
+try:
+    sys.exit(probe.wait(timeout=10))
+except subprocess.TimeoutExpired:
+    probe.kill()
+    sys.exit("Could not compare the requested and saved storage folders within ten seconds.")
+PYTHON
+}
+source_cli="$source_app/Contents/Helpers/xcode-runner"
+# Read the saved layout without taking the lock that the old host may still hold.
+layout=$("$source_cli" host storage status --json)
+has_saved_storage=$(python3 -c 'import json,sys; print(int(json.load(sys.stdin).get("storageDirectory") is not None))' <<< "$layout")
 configuration=(host storage configure --json)
 if [[ $# -eq 2 ]]; then configuration+=(--directory "$2"); fi
-layout=$("$source_app/Contents/Helpers/xcode-runner" "${configuration[@]}")
+if [[ "$has_saved_storage" -eq 0 ]]; then
+    layout=$("$source_cli" "${configuration[@]}")
+elif [[ $# -eq 2 ]]; then
+    validate_storage "$2"
+fi
 runners_root=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["runnersRoot"])' <<< "$layout")
 host_root=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["hostRoot"])' <<< "$layout")
 applications=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["applicationsDirectory"])' <<< "$layout")
@@ -34,7 +56,16 @@ runners_root="$(cd "$runners_root" && pwd -P)"
 host_root="$(cd "$host_root" && pwd -P)"
 applications="$(cd "$applications" && pwd -P)"
 domain="gui/$(id -u)"
+bootstrap_host() {
+    local plist=$1 retry=$2 status
+    if launchctl bootstrap "$domain" "$plist"; then return; else status=$?; fi
+    if [[ "$retry" -ne 1 || "$status" -ne 5 ]]; then return "$status"; fi
+    # launchd can briefly return EIO after removing an active service.
+    sleep 1
+    launchctl bootstrap "$domain" "$plist"
+}
 reloaded=0
+reloaded_legacy=0
 app="$applications/XcodeHomeRunner.app"
 staging=$(mktemp -d "$applications/.runner-host.XXXXXX")
 trap 'rm -rf "$staging"' EXIT
@@ -46,6 +77,24 @@ if launchctl print "$domain/$identifier" >/dev/null 2>&1; then
 fi
 if launchctl print "$domain/$legacy_identifier" >/dev/null 2>&1; then
     python3 "$script_directory/stop-runner-service.py" "$domain/$legacy_identifier" --ownership-lock "$runners_root/.xcode-runner-host.lock"
+    reloaded_legacy=1
+fi
+if [[ "$has_saved_storage" -eq 1 && $# -eq 2 ]]; then
+    # A migration may have committed right before the old host stopped.
+    if validate_storage "$2"; then
+        :
+    else
+        status=$?
+        if [[ "$reloaded" -eq 1 ]]; then
+            bootstrap_host "$HOME/Library/LaunchAgents/$identifier.plist" 1 ||
+                echo "Storage validation failed and the previous host could not be restarted." >&2
+        fi
+        if [[ "$reloaded_legacy" -eq 1 ]]; then
+            bootstrap_host "$HOME/Library/LaunchAgents/$legacy_identifier.plist" 1 ||
+                echo "Storage validation failed and the previous legacy host could not be restarted." >&2
+        fi
+        exit "$status"
+    fi
 fi
 rm -f "$HOME/Library/LaunchAgents/$legacy_identifier.plist"
 if [[ -d "$applications/XcodeRunnerHost.app" ]]; then
@@ -105,16 +154,11 @@ if ! launchctl print "$awake" >/dev/null 2>&1; then
     launchctl bootstrap "$domain" "$HOME/Library/LaunchAgents/dev.lynnswap.XcodeRunnerKit.awake.plist"
 fi
 plist="$HOME/Library/LaunchAgents/$identifier.plist"
-if launchctl bootstrap "$domain" "$plist"; then
+if bootstrap_host "$plist" "$reloaded"; then
     :
 else
     status=$?
-    if [[ "$reloaded" -ne 1 || "$status" -ne 5 ]]; then
-        echo "Installed $app and $plist, but service startup failed." >&2
-        exit "$status"
-    fi
-    # launchd can briefly return EIO after removing an active service.
-    sleep 1
-    launchctl bootstrap "$domain" "$plist"
+    echo "Installed $app and $plist, but service startup failed." >&2
+    exit "$status"
 fi
 printf 'Installed %s; service %s/%s\n' "$app" "$domain" "$identifier"

@@ -13,7 +13,7 @@ final class GitHubJobTimeline: Sendable {
         case offerReceived, assignmentReceived, jobStarted, jobCompleted
         case admissionQueued, slotAcquired, githubAcquireStarted, githubAcquireFinished
         case runnerLaunched, workerObserved, admissionEnded
-        case dashboardOperationStopped
+        case dashboardOperationStopped, storagePreparationDelayed
     }
 
     enum Capacity: String, Encodable, Sendable {

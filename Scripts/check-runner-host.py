@@ -726,6 +726,69 @@ with open(sys.argv[1], 'a+b') as coordinator:
         holder.terminate()
         holder.wait(timeout=HANG_LIMIT)
 
+with tempfile.TemporaryDirectory(prefix='RunnerHost stalled filesystem ') as temporary:
+    root = Path(temporary)
+    home = root/'home'
+    host_root = home/'Library/Application Support/XcodeRunnerKit'
+    runners = home/'Library/XcodeRunnerKit/runners'
+    runners.mkdir(parents=True)
+    environment = {**os.environ, 'HOME': str(home)}
+    subprocess.run([str(cli), 'host', 'storage', 'configure', '--json'],
+                   env=environment, check=True, capture_output=True)
+    first = fixture(runners, 'first')
+    storage = Path((host_root/'storage-directory').read_text())
+    disconnected = root/'Disconnected storage'
+    storage.rename(disconnected)
+    gate = root/'blocked'
+    entered = root/'entered'
+    os.mkfifo(gate)
+    # Replace just the filesystem boundary. A cancelled Swift task cannot unblock this open.
+    library = root/'block-storage.dylib'
+    subprocess.run(['xcrun', 'clang', '-x', 'c', '-dynamiclib', '-o', library, '-'], check=True, input=b'''
+#include <fcntl.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+static int block_mkdir(const char *path, mode_t mode) {
+    const char *blocked = getenv("XCRK_BLOCKED_STORAGE_PATH");
+    if (blocked && strcmp(path, blocked) == 0) {
+        int marker = open(getenv("XCRK_BLOCKED_STORAGE_ENTERED"), O_CREAT | O_WRONLY, 0600);
+        if (marker >= 0) close(marker);
+        int fd = open(getenv("XCRK_BLOCKED_STORAGE_GATE"), O_RDONLY);
+        if (fd >= 0) close(fd);
+    }
+    return mkdir(path, mode);
+}
+__attribute__((used, section("__DATA,__interpose")))
+static const struct { const void *replacement; const void *original; } entry = {block_mkdir, mkdir};
+''')
+    with (root/'host.log').open('wb') as log:
+        watched = HostOutput([executable, '--host', '--home-directory', str(home)], log,
+                             env={**environment, 'DYLD_INSERT_LIBRARIES': str(library),
+                                  'XCRK_BLOCKED_STORAGE_PATH': str(storage/'Work'),
+                                  'XCRK_BLOCKED_STORAGE_GATE': str(gate),
+                                  'XCRK_BLOCKED_STORAGE_ENTERED': str(entered)})
+        host = watched.process
+        try:
+            wait_for(lambda: watched.contains('Waiting for runner storage'),
+                     'Host did not wait for the disconnected storage')
+            disconnected.rename(storage)
+            wait_for(entered.exists, 'Host did not enter the blocked storage syscall', seconds=15)
+            timeline = host_root/'logs/github-job-timeline.jsonl'
+            wait_for(lambda: timeline.exists() and '"storagePreparationDelayed"' in timeline.read_text(),
+                     'Host did not record that storage I/O stalled', seconds=30)
+            assert not (first/'pid.json').exists(), 'Runner started with storage I/O blocked'
+            host.send_signal(signal.SIGTERM)
+            assert host.wait(timeout=15) == 0, bytes(watched.output)
+            with (runners/'.xcode-runner-host.lock').open('rb') as ownership:
+                fcntl.flock(ownership, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            if host.poll() is None:
+                host.kill()
+                host.wait(timeout=HANG_LIMIT)
+            watched.close()
+
 with tempfile.TemporaryDirectory(prefix='RunnerHost unavailable storage ') as temporary:
     root = Path(temporary)
     home = root/'home'

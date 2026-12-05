@@ -97,7 +97,11 @@ private struct OverviewSection: View {
     private func runners(_ report: HostSettingsReport) -> some View {
         if report.runners.isEmpty {
             LabeledContent("Runners") {
-                Text(report.storageError == nil ? "None" : "Not started because storage needs attention")
+                if report.hostState == .stillPreparingStorage {
+                    Text("Start after storage preparation")
+                } else {
+                    Text(report.storageError == nil ? "None" : "Not started because storage needs attention")
+                }
             }
         } else {
             LabeledContent("Runners", value: summary(of: report.runners))

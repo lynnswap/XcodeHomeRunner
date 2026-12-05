@@ -125,10 +125,16 @@ struct Host: AsyncParsableCommand {
             )
 
             @Flag var json = false
+            @Option(help: .hidden) var requireDirectory: String?
 
             mutating func run() async throws {
                 let installation = HostInstallation()
-                try report(installation, storage: installation.storage(), json: json, macName: localMacName)
+                let storage = try installation.storage()
+                if let requireDirectory {
+                    guard let storage else { throw ValidationError("The saved storage folder disappeared during the update.") }
+                    try storage.requireMatchingDirectory(URL(filePath: requireDirectory, relativeTo: .currentDirectory()))
+                }
+                try report(installation, storage: storage, json: json, macName: localMacName)
             }
         }
 

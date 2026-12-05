@@ -11,6 +11,7 @@ struct HostState: RawRepresentable, Codable, Hashable, Sendable {
 
     static let starting = Self(rawValue: "Starting")
     static let preparingStorage = Self(rawValue: "Preparing storage")
+    static let stillPreparingStorage = Self(rawValue: "Still preparing storage")
     static let waitingForStorage = Self(rawValue: "Waiting for storage")
     static let running = Self(rawValue: "Running")
     static let needsAttention = Self(rawValue: "Needs attention")
@@ -261,6 +262,9 @@ extension HostSettingsDisplay {
     var storageChangeIsPending: Bool { savedStorageDirectory != nil && savedStorageDirectory != activeStorageDirectory }
 
     var storageMessage: String {
+        if hostState == .stillPreparingStorage {
+            return "Copying storage or waiting for a macOS file access prompt can delay startup. Runner services start after storage preparation finishes."
+        }
         if hostState == .waitingForStorage {
             return "Runner services start when storage becomes available. Folder changes apply on the next host launch. Finish work using runner storage before restarting."
         }
@@ -590,6 +594,11 @@ final class HostSettingsModel: HostSettingsDisplay {
         github.storageIsReady = false
         storageError = "Storage is unavailable: \(error.localizedDescription) Retrying automatically."
         hostState = .waitingForStorage
+    }
+
+    func storagePreparationIsTakingLonger() {
+        storageError = nil
+        hostState = .stillPreparingStorage
     }
 
     func storagePreparationFailed(_ error: any Error) {
