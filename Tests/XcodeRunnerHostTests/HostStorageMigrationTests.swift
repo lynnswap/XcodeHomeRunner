@@ -250,6 +250,16 @@ struct HostStorageMigrationTests {
         try FileManager.default.createDirectory(at: physicalCache, withIntermediateDirectories: true)
         try Data("cached output".utf8).write(to: physicalCache.appending(path: "output"))
         try FileManager.default.createSymbolicLink(at: source.compilationCacheDirectory, withDestinationURL: physicalCache)
+        let obsolete = physicalCache.appending(path: "101/builtin/corrupt.0.v1.1")
+        try FileManager.default.createDirectory(at: obsolete, withIntermediateDirectories: true)
+        let maintenance = CompilationCacheMaintenance(directory: source.compilationCacheDirectory) { _ in }
+        await maintenance.stageBeforeBuild("101")
+        #expect(!FileManager.default.fileExists(atPath: obsolete.path))
+        let queue = physicalCache.appending(path: "101/.obsolete-generations")
+        #expect(try FileManager.default.contentsOfDirectory(atPath: queue.path).count == 1)
+        try maintenance.deleteStaged()
+        #expect(try FileManager.default.contentsOfDirectory(atPath: queue.path).isEmpty)
+
         let target = try await choose(root.appending(path: "Second"), installation: installation)
         let migrated = try await installation.prepareStorageForLaunch()
         #expect(migrated.directory == target)

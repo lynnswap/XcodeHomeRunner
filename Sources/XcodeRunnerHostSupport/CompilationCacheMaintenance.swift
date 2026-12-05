@@ -7,6 +7,9 @@ import OSLog
 package struct CompilationCacheMaintenance: Sendable {
     private static let queueName = ".obsolete-generations"
     private static let deleteLock = ".maintenance-delete.lock"
+    // Each watched namespace uses up to two descriptors. Keep the rest of the
+    // host's descriptor budget available even when many inactive caches remain.
+    private static let watchedNamespaceLimit = 32
     private static let logger = Logger(subsystem: "lynnpd.xcodehomerunner", category: "Compilation cache")
 
     let directory: URL
@@ -53,7 +56,11 @@ package struct CompilationCacheMaintenance: Sendable {
             && key.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
     }
 
-    func namespaces() throws -> [String] {
+    // Hosts can have a cache root linked to another volume. Links inside that
+    // configured root are unrelated to the cache layout and are not traversed.
+    private var resolvedDirectory: URL { directory.resolvingSymlinksInPath() }
+
+    private func namespaces(in directory: URL) throws -> [String] {
         guard let root = try Directory.open(directory.path) else { return [] }
         return try root.directories().filter(Self.isManagedNamespace)
     }
@@ -121,20 +128,24 @@ package struct CompilationCacheMaintenance: Sendable {
             if Task.isCancelled { break }
             switch event {
             case .rescan:
+                let directory = resolvedDirectory
                 watch(directory, event: .rescan)
                 do {
-                    var locations = Set([directory])
-                    for name in try namespaces() {
+                    let names = try namespaces(in: directory).sorted()
+                    let watched = names.prefix(Self.watchedNamespaceLimit)
+                    let locations = Set([directory] + watched.flatMap { name in
                         let location = directory.appending(path: name)
-                        let builtin = location.appending(path: "builtin")
-                        locations.formUnion([location, builtin])
-                        watch(location, event: .rescan)
-                        watch(builtin, event: .changed(name))
-                        stageAfterChange(name)
-                    }
+                        return [location, location.appending(path: "builtin")]
+                    })
                     for url in Set(watchers.keys).subtracting(locations) {
                         watchers.removeValue(forKey: url)?.cancel()
                     }
+                    for name in watched {
+                        let location = directory.appending(path: name)
+                        watch(location, event: .rescan)
+                        watch(location.appending(path: "builtin"), event: .changed(name))
+                    }
+                    for name in names { stageAfterChange(name) }
                 } catch {
                     report("Could not scan the compilation cache (1 error): \(error.localizedDescription).")
                 }
@@ -160,7 +171,7 @@ package struct CompilationCacheMaintenance: Sendable {
             }
         }
         do {
-            guard let root = try Directory.open(directory.path),
+            guard let root = try Directory.open(resolvedDirectory.path),
                   let location = try root.open(namespace),
                   let builtin = try location.open("builtin"),
                   !Self.obsolete(try builtin.directories()).isEmpty else { return true }
@@ -200,7 +211,7 @@ package struct CompilationCacheMaintenance: Sendable {
 
     /// The host calls this in its deletion helper, which can be interrupted between or during removals.
     package func deleteStaged() throws {
-        guard let root = try Directory.open(directory.path) else { return }
+        guard let root = try Directory.open(resolvedDirectory.path) else { return }
         do {
             try root.withDirectoryLock(LOCK_SH | LOCK_NB) {
                 try root.withLock(Self.deleteLock, O_EXLOCK) {
