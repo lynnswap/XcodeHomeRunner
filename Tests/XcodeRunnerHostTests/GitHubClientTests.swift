@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import Testing
 import XcodeRunnerKit
 @testable import XcodeRunnerHostApp
@@ -34,6 +35,115 @@ actor GitHubTestTransport {
 }
 
 struct GitHubClientTests {
+    @Test func queuedJobsUseTheCurrentAttemptAndExcludeBlockedDependencies() async throws {
+        let path = "/repositories/7/actions/runs"
+        let active = #"{"id":8,"run_attempt":2,"created_at":"2026-01-01T01:00:00Z","run_started_at":"2026-01-03T01:00:00Z"}"#
+        let jobs = #"{"jobs":[{"id":3,"created_at":"2026-01-03T02:00:00Z","status":"queued","name":"after build","labels":["macOS"]},{"id":4,"created_at":"2026-01-03T01:00:00Z","status":"waiting","name":"approval","labels":["macOS"]}]}"#
+        let transport = GitHubTestTransport([
+            .init(path: path, body: #"{"workflow_runs":[]}"#),
+            .init(path: path, body: #"{"workflow_runs":[\#(active)]}"#),
+            .init(path: path, body: #"{"workflow_runs":[]}"#),
+            .init(path: path, body: #"{"workflow_runs":[]}"#),
+            .init(path: path, body: #"{"workflow_runs":[]}"#),
+            .init(path: path + "/8/attempts/2/jobs", body: jobs)
+        ])
+        let queue = try await transport.client.queuedJobs(repositoryID: 7, accessToken: "fixture", quota: .init())
+        #expect(queue.map(\.id) == [3])
+        #expect(queue.first?.requestedAt.ISO8601Format() == "2026-01-03T01:00:00Z")
+        #expect(queue.first?.queuedAt?.ISO8601Format() == "2026-01-03T02:00:00Z")
+    }
+
+    @Test func backgroundQueueReadsLeaveQuotaForRunnerRegistration() async throws {
+        let reset = String(Int(Date().timeIntervalSince1970) + 3600)
+        let path = "/repositories/7/actions/runs"
+        let transport = GitHubTestTransport([
+            .init(path: path, body: #"{"workflow_runs":[]}"#,
+                  headers: ["X-RateLimit-Limit": "5000", "X-RateLimit-Remaining": "2500", "X-RateLimit-Reset": reset]),
+            .init(path: "/repos/example/project/actions/runners/registration-token", body: #"{"token":"grant"}"#)
+        ] + Array(repeating: .init(path: path, body: #"{"workflow_runs":[]}"#), count: 5))
+        let client = await transport.client
+        let account = GitHubClient.QueueQuota()
+        await withTaskGroup(of: Void.self) { group in
+            for _ in 0..<2 {
+                group.addTask {
+                    do {
+                        _ = try await client.queuedJobs(repositoryID: 7, accessToken: "fixture", quota: account)
+                        Issue.record("Discovery continued into the reserved quota")
+                    } catch GitHubError.queueReadPaused { }
+                    catch { Issue.record(error) }
+                }
+            }
+        }
+        #expect(await transport.requests.count == 1)
+        let repository = GitHubRepository(id: 7, fullName: "example/project")
+        #expect(try await client.registrationToken(repository: repository, accessToken: "fixture") == "grant")
+        #expect(try await client.queuedJobs(repositoryID: 7, accessToken: "other", quota: .init()).isEmpty)
+    }
+
+    @Test func secondaryLimitPausesOtherRepositoriesWhilePermissionDenialDoesNot() async throws {
+        let transport = GitHubTestTransport([
+            .init(path: "/repositories/1/actions/runs", body: #"{"message":"Resource not accessible by integration"}"#, status: 403),
+            .init(path: "/repositories/2/actions/runs", body: #"{"message":"You have exceeded a secondary rate limit."}"#, status: 403)
+        ])
+        let client = await transport.client
+        let quota = GitHubClient.QueueQuota()
+        let start = Date()
+        for id in 1...3 {
+            do {
+                _ = try await client.queuedJobs(repositoryID: id, accessToken: "fixture", quota: quota)
+                Issue.record("Unexpected discovery success")
+            } catch GitHubError.response(status: 403, message: _) { #expect(id == 1) }
+            catch GitHubError.queueReadPaused(let until) {
+                #expect(id >= 2)
+                #expect(until.timeIntervalSince(start) >= 60)
+            }
+        }
+        #expect(await transport.requests.count == 2)
+    }
+
+    @Test func exhaustedQuotaUsesTheServerResetWithoutALimitHeader() async throws {
+        let reset = Int(Date().timeIntervalSince1970) + 600
+        let transport = GitHubTestTransport([
+            .init(path: "/repositories/1/actions/runs", body: "{}", status: 403,
+                  headers: ["X-RateLimit-Remaining": "0", "X-RateLimit-Reset": String(reset)])
+        ])
+        do {
+            _ = try await transport.client.queuedJobs(repositoryID: 1, accessToken: "fixture", quota: .init())
+            Issue.record("Expected the exhausted quota to pause discovery")
+        } catch GitHubError.queueReadPaused(let until) {
+            #expect(until == Date(timeIntervalSince1970: Double(reset)))
+        }
+    }
+
+    @Test(arguments: [false, true]) func repeatedSecondaryLimitsBackOffAcrossSuccessfulPagesAndOtherRepositories(_ retryAfter: Bool) async throws {
+        let start = Date()
+        let time = Mutex(start)
+        let quota = GitHubClient.QueueQuota(now: { time.withLock { $0 } })
+        let empty = #"{"workflow_runs":[]}"#
+        let status = retryAfter ? 429 : 403
+        let headers = retryAfter ? ["Retry-After": "10"] : [:]
+        let limited = GitHubTestTransport.Reply(path: "/repositories/1/actions/runs", body: #"{"message":"Secondary rate limit"}"#,
+                                               status: status, headers: headers)
+        let partial: [GitHubTestTransport.Reply] = [.init(path: limited.path, body: empty), limited]
+        let other = GitHubTestTransport.Reply(path: "/repositories/2/actions/runs", body: empty)
+        let nextRepository = GitHubTestTransport.Reply(path: other.path, body: limited.body, status: status, headers: headers)
+        let client = await GitHubTestTransport(partial + Array(repeating: other, count: 5) + partial + [nextRepository]).client
+        let first = retryAfter ? 10.0 : 60.0
+        for (repository, delay) in [(1, first), (1, first * 2), (2, first * 4)] {
+            let previous = time.withLock { $0 }
+            do {
+                _ = try await client.queuedJobs(repositoryID: repository, accessToken: "fixture", quota: quota)
+                Issue.record("Expected secondary throttling")
+            } catch GitHubError.queueReadPaused(let until) {
+                #expect(until == previous.addingTimeInterval(delay))
+                time.withLock { $0 = until }
+            }
+            if delay == first {
+                #expect(try await client.queuedJobs(repositoryID: 2, accessToken: "fixture", quota: quota).isEmpty)
+            }
+        }
+    }
+
     @MainActor @Test func verifiesPendingDemandAfterObservingAWorkerDuringAPollFailure() async throws {
         let (launches, launch) = AsyncStream<Void>.makeStream()
         let (observations, observed) = AsyncStream<Void>.makeStream()

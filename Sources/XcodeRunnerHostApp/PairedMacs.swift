@@ -549,6 +549,9 @@ final class PairedMacs: MacList {
         }
         if case let .runnerAdmission(repositoryID, access) = request {
             do { try await reply(try await owner.github.authorizeRunner(repositoryID: repositoryID, access: access)) }
+            catch GitHubError.queueReadPaused(let until) {
+                try await reply(.queueReadPaused(retryAfter: max(0, until.timeIntervalSinceNow)))
+            }
             catch { try await reply(.refused(error.localizedDescription)) }
             return
         }

@@ -230,6 +230,25 @@ select a queue per job with a `runs-on` label:
 Use the workload label with any OS, architecture or tool version the job requires. When its queue is full, a
 GitHub job waits on GitHub. Each accepted job holds its slot through cleanup.
 
+With **Actions: read** access to the repository, the managing host reads queued
+jobs and shares their labels and timestamps with its runners. Each Mac offers its
+free slots to the oldest matching workflow attempts and dashboard requests.
+A job released by a dependency keeps its attempt's age. The dashboard retains
+its submission time on retries. The dashboard holds a connection to its host,
+and the host holds a connection to each worker it tries. These connections
+keep the request in the queue while the next attempt is being prepared. GitHub chooses the job a
+runner picks up within a scale set and can requeue an expired assignment.
+
+For private repositories the GitHub App owner must request read access to
+Actions, and the installation owner must approve it. When half of the shared
+REST quota remains, discovery waits for the reset so the host can still authorize
+workers. Until a queue can be read,
+the host rotates free slots among listeners. Under local load one listener at a
+time gets a turn to discover work. An older managing host also uses this path
+with an updated runner. Update the managing host first, then each runner and the
+dashboards that submit work. Existing scale sets and runner registrations carry
+over.
+
 Each managed registration has a GitHub runner scale set with its routing
 labels. The host starts a one-job runner for an accepted job. It uses the
 registration’s work folder and has a stable job runner name, recorded in
@@ -501,10 +520,29 @@ if you need to archive them while the host is writing.
    `capacityReason` distinguishes a label refresh from a scale set the pool did
    not select. For the latter, check nearby `poolSample` entries for the same
    workload. They report slots in use, waiting operations, and the slots eligible
-   for GitHub. If eligible slots are already offered to other sets, the listener
+   for GitHub. Waiting operations include dashboard requests, GitHub candidates
+   and turns to discover work. If eligible slots are already offered to other sets, the listener
    can wait for its turn. Positive capacity marked `holdingSlot` belongs to a
-   job already in admission.
-3. Compare `admissionQueued` and `slotAcquired` for local admission wait. GitHub
+   job awaiting pickup. Once the host confirms that the worker has started,
+   `workerRunning` advertises zero until that session ends.
+3. A `queueObserved` record gives the creation time and numeric Actions job ID
+   for a queued job seen in a repository snapshot. Match that ID with the job
+   in Actions history, including when GitHub starts a different job from the
+   one the host selected. A `capacityOffered` record identifies the REST candidate by
+   `candidateJobID`, its job creation time by `queueTime`, and the workflow attempt's request time by
+   `requestedAt`. The queue uses `priorityAt` when it retries an unmatched
+   candidate behind work already waiting. A `queueUnavailable` record means that Mac
+   could not read a repository's backlog. `discoveryTurn` and `idleDiscovery`
+   identify offers made without a known candidate. Compare the candidate with
+   the actual `jobStarted` record and the Actions job history on both Macs.
+4. Compare `admissionQueued` and `slotAcquired` for local admission wait.
+   Their `prioritySource` identifies a matched workflow run, the advertised
+   candidate for an unidentified assignment, a GitHub queue time, a discovery
+   turn, or the first local observation. A missing `queueTime` means the
+   actual job's queue time was unavailable. Dashboard admissions carry a
+   `submissionID`. Each workload pool also writes `slot-admissions.jsonl`
+   with request and slot timestamps for waiting processes, including local CLI
+   jobs. The previous file is retained on rotation at 1 MiB. GitHub
    can redeliver a message if a capacity change made the listener reissue its
    poll before starting admission. For an offer the host also records the
    acquire request and whether GitHub granted it. `runnerLaunched` marks the

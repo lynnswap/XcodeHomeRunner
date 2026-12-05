@@ -50,7 +50,7 @@ struct RunnerSlots: Codable, Equatable, Sendable {
             self.init(state: "unavailable", limit: limit, reason: storageError)
         } else if let pool, let limit {
             let free = ([pool] + additional).reduce(0) { count, status in
-                count + (status.waitingJobCount == 0 ? max(0, status.configuration.maximumConcurrentJobs - status.activeJobCount) : 0)
+                count + max(0, max(0, status.configuration.maximumConcurrentJobs - status.activeJobCount) - status.waitingJobCount)
             }
             self.init(state: free > 0 ? "available" : "busy", available: free, limit: limit)
         } else {

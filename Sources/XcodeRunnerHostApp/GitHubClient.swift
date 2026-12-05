@@ -47,6 +47,21 @@ struct GitHubAccount: Codable, Equatable, Sendable {
     let login: String
 }
 
+/// A queued job reported by the Actions REST API. Its numeric ID is not a scale-set request ID.
+struct GitHubQueuedJob: Codable, Equatable, Sendable {
+    let id: Int64
+    let runID: Int64
+    let requestedAt: Date
+    let queuedAt: Date?
+    let labels: [String]
+    let name: String
+
+    static func oldestFirst(_ lhs: Self, _ rhs: Self) -> Bool {
+        (lhs.requestedAt, lhs.runID, lhs.queuedAt ?? lhs.requestedAt, lhs.id)
+            < (rhs.requestedAt, rhs.runID, rhs.queuedAt ?? rhs.requestedAt, rhs.id)
+    }
+}
+
 struct GitHubRunnerLabel: Codable, Equatable, Sendable {
     let name: String
 }
@@ -72,6 +87,7 @@ enum GitHubError: LocalizedError {
     case deviceAuthorizationExpired
     case notSignedIn
     case authenticationChanged
+    case queueReadPaused(until: Date)
     case missingRunnerDownload
 
     var errorDescription: String? {
@@ -88,6 +104,8 @@ enum GitHubError: LocalizedError {
             "Sign in to GitHub to manage repository runners."
         case .authenticationChanged:
             "The GitHub account changed during this operation. Try again."
+        case .queueReadPaused(let until):
+            "GitHub queue discovery paused until \(until.ISO8601Format()) to preserve API capacity for runner authorization."
         case .missingRunnerDownload:
             "The official runner release has no macOS ARM64 archive with a SHA-256 checksum."
         }
@@ -97,6 +115,60 @@ enum GitHubError: LocalizedError {
 struct GitHubClient: Sendable {
     typealias Transport = @Sendable (URLRequest) async throws -> (Data, URLResponse)
     private let transport: Transport
+
+    /// One account's background pages. Authorization uses the normal transport directly.
+    actor QueueQuota {
+        private var resumeAfter = Date.distantPast
+        private var tail: Task<Void, Never>?
+        private var accountDelay: TimeInterval = 0
+        private var secondaryDelays: [Int: TimeInterval] = [:]
+        private let now: @Sendable () -> Date
+
+        init(now: @escaping @Sendable () -> Date = { Date() }) { self.now = now }
+
+        func finishedRead(in repository: Int) {
+            if now() >= resumeAfter {
+                accountDelay = 0
+                secondaryDelays[repository] = nil
+            }
+        }
+
+        func read(_ request: URLRequest, repository: Int, transport: @escaping Transport) async throws -> (Data, URLResponse) {
+            let previous = tail
+            let page = Task {
+                await previous?.value
+                try Task.checkCancellation()
+                guard now() >= resumeAfter else { throw GitHubError.queueReadPaused(until: resumeAfter) }
+                let result = try await transport(request)
+                if let response = result.1 as? HTTPURLResponse { try observe(response, data: result.0, repository: repository) }
+                return result
+            }
+            tail = Task { _ = await page.result }
+            return try await withTaskCancellationHandler { try await page.value } onCancel: { page.cancel() }
+        }
+
+        private func observe(_ response: HTTPURLResponse, data: Data, repository: Int) throws {
+            let remaining = response.value(forHTTPHeaderField: "X-RateLimit-Remaining").flatMap(Int.init)
+            let reset = response.value(forHTTPHeaderField: "X-RateLimit-Reset").flatMap(TimeInterval.init)
+            let limit = response.value(forHTTPHeaderField: "X-RateLimit-Limit").flatMap(Int.init)
+            if let remaining, let reset, remaining == 0 || limit.map({ remaining <= $0 / 2 }) == true {
+                resumeAfter = max(resumeAfter, Date(timeIntervalSince1970: reset))
+            }
+            guard response.statusCode == 403 || response.statusCode == 429 else { return }
+            let retry = response.value(forHTTPHeaderField: "Retry-After").flatMap(TimeInterval.init)
+            let message = (try? JSONDecoder().decode(Failure.self, from: data))?.message.lowercased() ?? ""
+            guard remaining == 0 || retry != nil || response.statusCode == 429 || message.contains("secondary rate limit") else { return }
+            if remaining == 0, resumeAfter > now() {
+                if let retry { resumeAfter = max(resumeAfter, now().addingTimeInterval(retry)) }
+            } else {
+                let delay = max(retry ?? 60, accountDelay, secondaryDelays[repository, default: 0])
+                resumeAfter = max(resumeAfter, now().addingTimeInterval(delay))
+                accountDelay = min(3600, max(1, delay) * 2)
+                secondaryDelays[repository] = accountDelay
+            }
+            throw GitHubError.queueReadPaused(until: resumeAfter)
+        }
+    }
 
     init(session: URLSession = URLSession(configuration: .ephemeral)) {
         transport = { try await session.data(for: $0) }
@@ -132,6 +204,55 @@ struct GitHubClient: Sendable {
         return try await pages(path: "repos/\(repository.fullName)/actions/runners", accessToken: accessToken) {
             try JSONDecoder().decode(Runners.self, from: $0).runners
         }
+    }
+
+    func queuedJobs(repositoryID: Int, accessToken: String, quota: QueueQuota) async throws -> [GitHubQueuedJob] {
+        struct Run: Decodable {
+            let id: Int64
+            let created_at: Date
+            let run_started_at: Date?
+            let run_attempt: Int
+        }
+        struct Runs: Decodable { let workflow_runs: [Run] }
+        struct Job: Decodable {
+            let id: Int64
+            let created_at: Date?
+            let status: String
+            let name: String
+            let labels: [String]?
+        }
+        struct Jobs: Decodable { let jobs: [Job] }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let path = "repositories/\(repositoryID)/actions/runs"
+        var runs: [Int64: Run] = [:]
+        // An active run can already have completed siblings, or jobs waiting on an environment or concurrency group.
+        for status in ["queued", "in_progress", "pending", "waiting", "requested"] {
+            let page = try await pages(path: path, accessToken: accessToken, quota: (quota, repositoryID), query: [
+                URLQueryItem(name: "status", value: status), URLQueryItem(name: "exclude_pull_requests", value: "true")
+            ]) { try decoder.decode(Runs.self, from: $0).workflow_runs }
+            for run in page { runs[run.id] = run }
+        }
+        var result: [GitHubQueuedJob] = []
+        for run in runs.values {
+            let jobs: [Job]
+            do {
+                jobs = try await pages(path: path + "/\(run.id)/attempts/\(run.run_attempt)/jobs", accessToken: accessToken, quota: (quota, repositoryID)) {
+                    try decoder.decode(Jobs.self, from: $0).jobs
+                }
+            } catch GitHubError.response(status: 404, message: _) {
+                // A run can disappear between listing it and reading its jobs.
+                continue
+            }
+            let requested = run.run_attempt == 1 ? run.created_at : run.run_started_at
+            for job in jobs where job.status == "queued" {
+                guard let labels = job.labels, !labels.isEmpty else { continue }
+                result.append(.init(id: job.id, runID: run.id, requestedAt: requested ?? job.created_at ?? run.created_at,
+                                    queuedAt: job.created_at, labels: labels, name: job.name))
+            }
+        }
+        await quota.finishedRead(in: repositoryID)
+        return result.sorted(by: GitHubQueuedJob.oldestFirst)
     }
 
     func removeJobScaleSet(_ name: String, in repository: GitHubRepository, accessToken: String) async throws {
@@ -290,15 +411,17 @@ struct GitHubClient: Sendable {
         ])
     }
 
+    private typealias QueuePage = (account: QueueQuota, repository: Int)
+
     private func pages<Element: Sendable>(
-        path: String, accessToken: String, decode: (Data) throws -> [Element]
+        path: String, accessToken: String, quota: QueuePage? = nil, query: [URLQueryItem] = [], decode: (Data) throws -> [Element]
     ) async throws -> [Element] {
         var all: [Element] = []
         var page = 1
         while true {
             var components = URLComponents(url: URL(string: "https://api.github.com/")!.appending(path: path), resolvingAgainstBaseURL: false)!
-            components.queryItems = [URLQueryItem(name: "per_page", value: "100"), URLQueryItem(name: "page", value: String(page))]
-            let (data, response) = try await request(apiRequest(url: components.url!, accessToken: accessToken))
+            components.queryItems = query + [URLQueryItem(name: "per_page", value: "100"), URLQueryItem(name: "page", value: String(page))]
+            let (data, response) = try await request(apiRequest(url: components.url!, accessToken: accessToken), quota: quota)
             all.append(contentsOf: try decode(data))
             guard response.value(forHTTPHeaderField: "Link")?.contains("rel=\"next\"") == true else { return all }
             page += 1
@@ -335,11 +458,13 @@ struct GitHubClient: Sendable {
         return try JSONDecoder().decode(Result.self, from: await self.request(request).0)
     }
 
-    private func request(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
-        let (data, response) = try await transport(request)
+    private struct Failure: Decodable { let message: String }
+
+    private func request(_ request: URLRequest, quota: QueuePage? = nil) async throws -> (Data, HTTPURLResponse) {
+        let (data, response) = if let quota { try await quota.account.read(request, repository: quota.repository, transport: transport) }
+            else { try await transport(request) }
         guard let response = response as? HTTPURLResponse else { throw GitHubError.invalidResponse }
         guard (200..<300).contains(response.statusCode) else {
-            struct Failure: Decodable { let message: String }
             let message = (try? JSONDecoder().decode(Failure.self, from: data).message) ?? HTTPURLResponse.localizedString(forStatusCode: response.statusCode)
             throw GitHubError.response(status: response.statusCode, message: message)
         }

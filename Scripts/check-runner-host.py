@@ -499,6 +499,8 @@ with tempfile.TemporaryDirectory(prefix='RunnerHost admission ') as temporary:
             assert offer['scaleSetAssignTime'] == '2026-01-01T12:01:00.000Z'
             queued = next(record for record in records if record['event'] == 'admissionQueued')
             assert queued['jobID'] == offer['jobID'] and queued['pollID'] == offer['pollID']
+            assert any(record['event'] == 'availableJobsLookupFailed' and record['httpStatus'] == 503
+                       and record['pollID'] == offer['pollID'] for record in records)
             response = next(record for record in records if record['event'] == 'pollResponded' and record['pollID'] == offer['pollID'])
             poll = next(record for record in records if record['event'] == 'pollSent' and record['pollID'] == response['pollID'])
             assert poll['capacity'] == 0 and poll['capacityReason'] == 'notSelected'
@@ -516,6 +518,9 @@ with tempfile.TemporaryDirectory(prefix='RunnerHost admission ') as temporary:
                      'The queue did not acknowledge the stale snapshot and recover current demand')
             wait_for(lambda:any(record['event'] == 'jobStarted' and record.get('runnerRequestID') == request_id
                                 for record in timeline_records()), 'The timeline did not record the GitHub job start')
+            wait_for(lambda:any(record['event'] == 'pollSent' and record.get('capacityReason') == 'workerRunning'
+                                and record.get('capacity') == 0 for record in timeline_records()),
+                     'A running worker kept advertising its slot for the next assignment')
             job_records = [record for record in timeline_records() if record.get('runnerRequestID') == request_id]
             recovered = next(record for record in job_records if record.get('source') == 'availableJobsLookup')
             assert recovered['listener']['sessionID'] != offer['listener']['sessionID']
@@ -576,7 +581,7 @@ with tempfile.TemporaryDirectory(prefix='RunnerHost admission ') as temporary:
             assert assigned['runnerRequestID'] == completed['runnerRequestID'] == 0
             assert assigned['jobID'] != completed['jobID']
             assert completed['finishTime'] == '2026-01-01T12:03:00.000Z'
-            assert queued['source'] == 'assignmentCount' and 'jobID' not in queued and 'jobID' not in ended
+            assert queued['source'] == 'assignment' and queued['jobID'] == ended['jobID'] == assigned['jobID']
             assert queued['pollID'] == ended['pollID'] == assigned['pollID'] == completed['pollID']
         finally:
             stop_host(host, runners)

@@ -89,8 +89,12 @@ private actor Actions {
                 response = ["sessionId": UUID().uuidString, "messageQueueUrl": "https://fixture.invalid/\(id)/messages",
                             "messageQueueAccessToken": "queue", "statistics": ["totalAssignedJobs": 0, "totalAvailableJobs": available]]
             case ("GET", "acquirablejobs"):
+                if delivered.contains(id), let folder, !FileManager.default.fileExists(atPath: folder.appending(path: "acknowledged").path) {
+                    return (Data(), HTTPURLResponse(url: url, statusCode: 503, httpVersion: nil, headerFields: nil)!)
+                }
                 if let folder { try Data().write(to: folder.appending(path: "recovered-offer")) }
-                response = ["value": [["runnerRequestId": id, "workflowRunId": 47,
+                response = ["value": [["runnerRequestId": id + 1, "queueTime": "2026-01-01T12:01:00Z"],
+                                      ["runnerRequestId": id, "workflowRunId": 47,
                                        "jobId": "00000000-0000-0000-0000-000000000047",
                                        "requestLabels": ["fixture"], "queueTime": "2026-01-01T12:00:00.123Z"]]]
             case ("PATCH", _) where parts.contains("sessions"):
@@ -148,7 +152,7 @@ private actor Actions {
                 let completed = assigned ? #"{"messageType":"JobCompleted","runnerRequestId":0,"jobId":"00000000-0000-0000-0000-000000000049","finishTime":"2026-01-01T12:03:00Z"},"# : ""
                 let body = #"[\#(completed){"messageType":"\#(type)","runnerRequestId":\#(request),"workflowRunId":47,"jobId":"\#(job)","requestLabels":["fixture"],"queueTime":"2026-01-01T12:00:00.123Z","scaleSetAssignTime":"2026-01-01T12:01:00Z","jobDisplayName":"fixture job details"}]"#
                 response = ["messageId": 1, "body": body,
-                            "statistics": ["totalAssignedJobs": assigned ? 1 : 0]]
+                            "statistics": ["totalAssignedJobs": assigned ? 1 : 0, "totalAvailableJobs": assigned ? 0 : 2]]
             case ("POST", "acquirejobs"):
                 if let folder { try Data().write(to: folder.appending(path: "acquired")) }
                 response = ["value": [id]]

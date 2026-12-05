@@ -39,6 +39,13 @@ final class GitHubHostSettings {
     @ObservationIgnored private var packageAccess: GitHubPackageAccess?
     @ObservationIgnored private var packageUpdate: Task<Void, Never>?
 
+    private struct QueueRead {
+        let accountID: Int
+        var expires: ContinuousClock.Instant?
+        let task: Task<[GitHubQueuedJob], any Error>
+    }
+    @ObservationIgnored private var queueQuotas: [Int: GitHubClient.QueueQuota] = [:]
+    @ObservationIgnored private var queueReads: [Int: QueueRead] = [:]
     private let client: GitHubClient
     private let provisioner: RunnerProvisioner
     private let pool: HostExecutionPool
@@ -245,6 +252,7 @@ final class GitHubHostSettings {
         }
         do {
             try await authentication.signOut(confirmedLogin: confirmedLogin)
+            clearQueueReads()
             account = nil
             await stopLocalPackageAccess()
             repositories = []
@@ -596,8 +604,14 @@ final class GitHubHostSettings {
         errorMessage = "Could not \(operation): \(error.localizedDescription)"
     }
 
+    private func clearQueueReads() {
+        for read in queueReads.values { read.task.cancel() }
+        queueReads.removeAll()
+    }
+
     func shutDown() async {
         isShuttingDown = true
+        clearQueueReads()
         await packageUpdate?.value
         await packageAccess?.stop()
         packageAccess = nil
@@ -622,23 +636,60 @@ extension GitHubHostSettings {
                                               domain: "local.", interface: nil)
             let reply = try await HostLink.send(.runnerAdmission(repositoryID: repositoryID, access: access),
                 to: endpoint, key: manager.symmetricKey, identity: manager.id.uuidString,
-                timeout: access == .connect ? PairedMacs.changeTimeout : HostLink.requestTimeout)
+                timeout: access == .connect || access == .queuedJobs ? PairedMacs.changeTimeout : HostLink.requestTimeout)
             if case .refused(let reason) = reply { throw HostSettingsError(reason) }
+            if case .queueReadPaused(let retryAfter) = reply {
+                // The manager and runner can have different wall clocks.
+                throw GitHubError.queueReadPaused(until: Date().addingTimeInterval(retryAfter))
+            }
             return reply
         }
         return try await authorizeRunner(repositoryID: repositoryID, access: access)
     }
 
     func authorizeRunner(repositoryID: Int, access: GitHubRunnerAccess) async throws -> HostLinkReply {
-        guard management?.manager == nil, !isShuttingDown, let login = account?.login else { throw GitHubError.notSignedIn }
+        guard management?.manager == nil, !isShuttingDown, let accountID = account?.id else { throw GitHubError.notSignedIn }
         guard configuration.repositories.contains(where: { $0.id == repositoryID }) else {
             throw HostSettingsError("The repository is no longer selected on the managing host.")
         }
         if access == .checkConnection { return .completed }
+        if access == .queuedJobs {
+            // Both Macs and all workload listeners share the manager's repository read, including failed reads.
+            let read: QueueRead
+            if let cached = queueReads[repositoryID], cached.accountID == accountID, cached.expires.map({ $0 > .now }) ?? true {
+                read = cached
+            } else {
+                let quota = queueQuotas[accountID] ?? GitHubClient.QueueQuota()
+                queueQuotas[accountID] = quota
+                let task = Task { try await self.authenticated { token in
+                    guard self.account?.id == accountID else { throw GitHubError.authenticationChanged }
+                    return try await self.client.queuedJobs(repositoryID: repositoryID, accessToken: token, quota: quota)
+                } }
+                read = QueueRead(accountID: accountID, expires: nil, task: task)
+                queueReads[repositoryID] = read
+            }
+            defer {
+                if let current = queueReads[repositoryID], current.task == read.task, current.expires == nil {
+                    let interval = max(90, configuration.repositories.count * 10)
+                    queueReads[repositoryID]?.expires = .now.advanced(by: .seconds(interval))
+                }
+            }
+            let jobs: [GitHubQueuedJob]
+            do { jobs = try await read.task.value }
+            catch GitHubError.queueReadPaused(let until) {
+                // The account quota owns this deadline. A repository cache must not extend it.
+                if queueReads[repositoryID]?.task == read.task { queueReads[repositoryID] = nil }
+                throw GitHubError.queueReadPaused(until: until)
+            }
+            guard account?.id == accountID, configuration.repositories.contains(where: { $0.id == repositoryID }) else {
+                throw GitHubError.authenticationChanged
+            }
+            return .queuedJobs(jobs)
+        }
         let grant = try await authenticated { token in
             try await client.authorizeJob(in: repositoryID, issueToken: access == .connect, accessToken: token)
         }
-        guard account?.login == login, configuration.repositories.contains(where: { $0.id == repositoryID }) else {
+        guard account?.id == accountID, configuration.repositories.contains(where: { $0.id == repositoryID }) else {
             throw GitHubError.authenticationChanged
         }
         return grant.map(HostLinkReply.runnerGrant) ?? .completed

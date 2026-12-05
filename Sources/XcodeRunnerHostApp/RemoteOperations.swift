@@ -24,13 +24,121 @@ final class RemoteOperations {
     private let runnerName: String
     /// The storage that jobs use, once the host prepared it.
     var storage: HostInstallation.Storage?
+    let timeline: GitHubJobTimeline
+    fileprivate struct PendingID: Hashable {
+        let dashboard: UUID
+        let submission: UUID
+
+        init(dashboard: UUID, submission: UUID) {
+            self.dashboard = dashboard
+            self.submission = submission
+        }
+
+        init?(_ operation: RemoteOperation, from dashboard: UUID) {
+            guard let submission = operation.submission else { return nil }
+            self.dashboard = dashboard
+            self.submission = submission.id
+        }
+    }
+    @MainActor private final class Pending {
+        var local: (directory: URL, waiter: HostExecutionPool.WaitingJob)?
+        var expires: Task<Void, Never>?
+        var heldBy: UUID?
+        var peers: [UUID: RemoteOperationClient.SubmissionHold] = [:]
+    }
+    private var pending: [PendingID: Pending] = [:]
     private let operationStorage: RemoteOperationStorage
 
     init(installation: HostInstallation, tool: URL, runnerName: String) {
         self.installation = installation
+        timeline = GitHubJobTimeline(logsDirectory: installation.logsDirectory.deletingLastPathComponent())
         self.tool = tool
         self.runnerName = runnerName
         self.operationStorage = RemoteOperationStorage(records: installation.hostRoot.appending(path: "RemoteOperationCleanup"))
+    }
+
+    fileprivate func reserve(_ operation: RemoteOperation, key: PendingID?, in pool: HostExecutionPool,
+                             workload: RunnerWorkload) async throws -> HostExecutionPool.Reservation? {
+        guard let key, let request = pending[key], let submission = operation.submission else { return try await pool.reserveAvailableSlot() }
+        let waiter: HostExecutionPool.WaitingJob
+        if let local = request.local, local.directory == pool.directory {
+            waiter = local.waiter
+        } else {
+            waiter = try await pool.enqueue(requestedAt: submission.requestedAt)
+            timeline.record(.init(event: .admissionQueued, workload: workload.rawValue, requestedAt: submission.requestedAt,
+                                  prioritySource: "dashboard", submissionID: submission.id, queueTime: submission.requestedAt))
+        }
+        if let reserved = try await pool.reserve(waiter) {
+            request.local = nil
+            timeline.record(.init(event: .slotAcquired, workload: workload.rawValue, requestedAt: submission.requestedAt,
+                                  prioritySource: "dashboard", submissionID: submission.id, queueTime: submission.requestedAt))
+            return reserved
+        }
+        request.local = (pool.directory, waiter)
+        return nil
+    }
+
+    fileprivate func resumeDispatch(_ key: PendingID?) {
+        guard let key else { return }
+        if let request = pending[key] { request.expires?.cancel() }
+        else { pending[key] = Pending() }
+    }
+
+    fileprivate func clearLocalWaiter(_ key: PendingID?) {
+        if let key { pending[key]?.local = nil }
+    }
+
+    fileprivate func endDispatch(_ key: PendingID?, expectsRetry: Bool = false) {
+        guard let key, let request = pending[key] else { return }
+        request.expires?.cancel()
+        if expectsRetry {
+            guard request.heldBy == nil else { return }
+            // Legacy callers and failed hold connections have only the busy response and the next retry.
+            request.expires = Task {
+                do { try await Task.sleep(for: .seconds(5)) } catch { return }
+                endDispatch(key)
+            }
+        } else {
+            request.local = nil
+            for hold in request.peers.values { hold.close() }
+            request.peers.removeAll()
+            if request.heldBy == nil { pending[key] = nil }
+        }
+    }
+
+    fileprivate func releaseSubmission(_ key: PendingID?, on mac: UUID) {
+        if let key { pending[key]?.peers.removeValue(forKey: mac)?.close() }
+    }
+
+    fileprivate func forgetRemovedPeers(_ key: PendingID?, keeping macs: [PairedMac]) {
+        guard let key, let request = pending[key] else { return }
+        let current = Set(macs.map(\.id))
+        for id in request.peers.keys where !current.contains(id) { releaseSubmission(key, on: id) }
+    }
+
+    fileprivate func retainSubmission(_ key: PendingID?, on mac: PairedMac, at endpoint: NWEndpoint) async {
+        guard let key, let request = pending[key] else { return }
+        let hold = request.peers[mac.id] ?? RemoteOperationClient.SubmissionHold()
+        request.peers[mac.id] = hold
+        await hold.connect(key.submission, to: mac, at: endpoint)
+    }
+
+    func holdSubmission(_ submission: UUID, from sender: UUID,
+                        next: @escaping @Sendable () async throws -> HostLinkRequest,
+                        reply: @escaping @Sendable (HostLinkReply) async throws -> Void) async throws {
+        let key = PendingID(dashboard: sender, submission: submission)
+        resumeDispatch(key)
+        let lease = UUID()
+        pending[key]?.heldBy = lease
+        defer {
+            if pending[key]?.heldBy == lease {
+                pending[key]?.heldBy = nil
+                endDispatch(key)
+            }
+        }
+        try await reply(.completed)
+        // The caller releases the connection when its submission ends.
+        _ = try await next()
     }
 
     /// The dashboard's connection ended while it sent the checkout.
@@ -789,6 +897,10 @@ extension HostSettingsModel {
         next: @escaping @Sendable () async throws -> HostLinkRequest,
         reply: @escaping @Sendable (HostLinkReply) async throws -> Void
     ) async throws {
+        let key = RemoteOperations.PendingID(operation, from: dashboard)
+        operations.resumeDispatch(key)
+        var expectsRetry = false
+        defer { operations.endDispatch(key, expectsRetry: expectsRetry) }
         var busy = false
         var needsDownload = false
         var reasons: [String] = []
@@ -816,7 +928,7 @@ extension HostSettingsModel {
                 throw HostAvailability.unavailable("\(HostPane.macName) has no slots enabled for \(workload.rawValue).")
             }
             let admission = configuration == nil ? pool : selected
-            reservation = try await admission.reserveAvailableSlot()
+            reservation = try await operations.reserve(operation, key: key, in: admission, workload: workload)
             busy = reservation == nil
         } catch HostAvailability.needsRuntimeDownload {
             needsDownload = true
@@ -829,13 +941,17 @@ extension HostSettingsModel {
             reasons.append(error.localizedDescription)
             reservation = nil
         }
+        if !busy { operations.clearLocalWaiter(key) }
         if let reservation {
             let matchedLabels = labels
             let selectedWorkflowXcode = workflowXcode
             do {
                 try await reservation.withDescriptor { descriptor in
                     guard await !self.isPaused else { throw HostAvailability.unavailable("Paused.") }
-                    try await self.operations.run(operation, for: dashboard, slot: descriptor, labels: matchedLabels, workflowXcode: selectedWorkflowXcode, next: next, reply: reply)
+                    try await self.operations.run(operation, for: dashboard, slot: descriptor, labels: matchedLabels, workflowXcode: selectedWorkflowXcode, next: next, reply: { answer in
+                        if case .operation(.accepted) = answer { await self.operations.endDispatch(key) }
+                        try await reply(answer)
+                    })
                 }
                 return
             } catch HostAvailability.unavailable(let reason) {
@@ -846,32 +962,41 @@ extension HostSettingsModel {
             // The worker knows only its manager's pairing. Keep different dashboards' checkout folders distinct.
             let forwarded = RemoteOperation(
                 repository: "\(dashboard.uuidString)/\(operation.repository)", name: operation.name,
-                directory: operation.directory, action: operation.action, arguments: operation.arguments, workflow: operation.workflow
+                directory: operation.directory, action: operation.action, arguments: operation.arguments, workflow: operation.workflow, submission: operation.submission
             )
+            operations.forgetRemovedPeers(key, keeping: managedMacs.macs)
             for mac in managedMacs.macs {
                 guard let endpoint = managedMacs.endpoint(for: mac) else {
+                    operations.releaseSubmission(key, on: mac.id)
                     reasons.append("\(mac.name) is offline.")
                     continue
                 }
                 do {
                     do { _ = try await managedMacs.synchronizedSettings(of: mac, at: endpoint) }
                     catch { throw HostAvailability.unavailable(error.localizedDescription) }
+                    await operations.retainSubmission(key, on: mac, at: endpoint)
                     try await RemoteOperations.forward(
-                        forwarded, to: mac, at: endpoint, allowRuntimeDownload: allowRuntimeDownload, next: next, reply: reply
+                        forwarded, to: mac, at: endpoint, allowRuntimeDownload: allowRuntimeDownload,
+                        accepted: { self.operations.endDispatch(key) }, next: next, reply: reply
                     )
                     return
                 } catch HostAvailability.needsRuntimeDownload {
+                    operations.releaseSubmission(key, on: mac.id)
                     needsDownload = true
                 } catch HostAvailability.busy {
                     busy = true
                 } catch HostAvailability.unavailable(let reason) {
+                    operations.releaseSubmission(key, on: mac.id)
                     reasons.append("\(mac.name): \(reason)")
                 }
             }
         }
-        if needsDownload { try await reply(.operation(.needsRuntimeDownload)) }
-        else if busy { try await reply(.operation(.busy)) }
-        else { try await reply(.operation(.unavailable(reasons.joined(separator: " ")))) }
+        if needsDownload || busy {
+            try await reply(.operation(needsDownload ? .needsRuntimeDownload : .busy))
+            expectsRetry = true
+        } else {
+            try await reply(.operation(.unavailable(reasons.joined(separator: " "))))
+        }
     }
 }
 
@@ -880,12 +1005,13 @@ extension RemoteOperations {
     /// transfer or build is final, since the worker may have already started it.
     nonisolated static func forward(
         _ operation: RemoteOperation, to mac: PairedMac, at endpoint: NWEndpoint, allowRuntimeDownload: Bool,
-        next: @escaping @Sendable () async throws -> HostLinkRequest,
+        accepted didAccept: @escaping @MainActor @Sendable () -> Void, next: @escaping @Sendable () async throws -> HostLinkRequest,
         reply: @escaping @Sendable (HostLinkReply) async throws -> Void
     ) async throws {
         let request: RemoteOperationRequest = operation.action == "workflow" ? .workflow(operation, dispatch: false)
             : .startIfAvailable(operation, allowRuntimeDownload: allowRuntimeDownload)
         try await RemoteOperationClient.exchange(request, with: mac, at: endpoint) { accepted, worker in
+            await didAccept()
             try await reply(accepted)
             try await withThrowingTaskGroup(of: Void.self) { group in
                 group.addTask {

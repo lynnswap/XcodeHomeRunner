@@ -107,6 +107,8 @@ enum RunnerRequest: Codable, Sendable {
 /// dashboard sends `start`, the checkout's files, and `filesEnd`, and the host answers with `RemoteOperationEvent`s
 /// until `finished`. The host stops the operation when the connection ends before the dashboard sends `received`.
 enum RemoteOperationRequest: Codable, Sendable {
+    /// A paired dashboard or managing host holds this connection while routing a submission.
+    case holdSubmission(UUID)
     case start(RemoteOperation)
     /// Reserve a free execution slot before the dashboard sends its checkout.
     case startIfAvailable(RemoteOperation, allowRuntimeDownload: Bool)
@@ -143,6 +145,11 @@ struct RemoteOperation: Codable, Equatable, Sendable {
     /// The command's options, without those that name the host's own folders.
     let arguments: [String]
     var workflow: WorkflowInvocation? = nil
+    struct Submission: Codable, Equatable, Sendable {
+        let id: UUID
+        let requestedAt: Date
+    }
+    var submission: Submission? = nil
 }
 
 struct WorkflowInvocation: Codable, Equatable, Sendable {
@@ -180,6 +187,8 @@ enum RemoteOperationEvent: Codable, Sendable {
 }
 
 enum HostLinkReply: Codable, Sendable {
+    case queuedJobs([GitHubQueuedJob])
+    case queueReadPaused(retryAfter: TimeInterval)
     case runnerSlots(RunnerSlots)
     case runnerGrant(GitHubRunnerScaleSet.Grant)
     case finishingGitHubJob
@@ -374,7 +383,7 @@ enum HostLink {
     /// - A new value in a reply or a report is optional.
     /// - A state that a report names is a type that keeps a raw value it does not know, as `HostState` does. Enums
     ///   that reports carry gain no cases.
-    static let version = 21
+    static let version = 23
     /// The oldest version whose messages this version reads. A Mac that runs an earlier one is shown as running
     /// another version, and the Macs do not pair. Versions before 7 answered only their own version.
     ///

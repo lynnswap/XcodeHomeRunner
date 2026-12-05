@@ -515,6 +515,227 @@ struct RunnerProvisionerTests {
         #expect(capacity.offered.isEmpty)
     }
 
+    @MainActor @Test func oldestEligibleRunStartsAtEachRecordedSlotOpening() async throws {
+        // Minute and second within the observation window. Each opening represents one observed start,
+        // including simultaneous starts on different Macs. Keep the executor's run times out of the replay.
+        let minutes = [7, 15, 43, 43, 46, 48, 52, 64, 73, 74, 83, 88, 92, 107]
+        let seconds = [52, 4, 40, 46, 31, 4, 50, 1, 59, 15, 23, 28, 32, 56]
+        let repos = [1, 1, 2, 2, 1, 1, 1, 2, 1, 1, 1, 1, 1, 3]
+        for simulator in [true, false] {
+            let directory = URL.temporaryDirectory.appending(path: UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let pool = HostExecutionPool(directory: directory)
+            try await pool.configure(maximumConcurrentJobs: 1)
+            let capacity = GitHubJobCapacity()
+            let listeners = [1: ["a"], 2: ["b"], 3: ["c"]]
+            let label = simulator ? "simulator" : "macos"
+            let openings = simulator ? [2664, 2665, 3242, 3255, 3293, 3970, 4280, 4280, 4915, 5243, 5417, 5717, 6353]
+                                     : [481, 940, 2652, 3088, 3191, 5354]
+            var backlog: [Int: [GitHubQueuedJob]] = [:]
+            for run in minutes.indices {
+                let start = Date(timeIntervalSince1970: Double(minutes[run] * 60 + seconds[run]))
+                let count = simulator && repos[run] == 2 ? 3 : 1
+                for sibling in 0..<count {
+                    backlog[repos[run], default: []].append(.init(id: Int64(run * 10 + sibling), runID: Int64(run),
+                        requestedAt: start, queuedAt: start.addingTimeInterval(1), labels: [label], name: "job"))
+                }
+            }
+            var starts: [Int64] = []
+            for opening in openings {
+                let date = Date(timeIntervalSince1970: Double(opening))
+                capacity.labels = ["a": [label], "b": [label], "c": [label]]
+                capacity.queues = backlog.mapValues { jobs in
+                    jobs.filter { ($0.queuedAt ?? $0.requestedAt) <= date && !($0.runID == 8 && opening >= 5552) }.reversed()
+                }
+                try await capacity.schedule(listening: listeners, pool: pool, freeSlots: 1, waitingJobs: 0, enabled: true)
+                let name = try #require(capacity.offered.first)
+                let candidate = try #require(capacity.takeCandidate(for: name))
+                try await pool.withSlotDescriptor(requestedAt: candidate.job.requestedAt, waiting: candidate.waiter) { _ in () }
+                starts.append(candidate.job.runID)
+                backlog[repos[Int(candidate.job.runID)]]?.removeAll { $0.id == candidate.job.id }
+                capacity.disconnected(name)
+            }
+            #expect(starts == (simulator ? [0, 1, 2, 2, 2, 3, 3, 3, 4, 5, 6, 7, 7] : [0, 1, 2, 3, 4, 5]))
+        }
+    }
+
+    @MainActor @Test func newlyReadyDependencyKeepsItsRunAgeAmongLocalRequests() async throws {
+        let directory = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let pool = HostExecutionPool(directory: directory)
+        try await pool.configure(maximumConcurrentJobs: 1)
+        let start = Date()
+        let local = try await pool.enqueue(requestedAt: start)
+        let capacity = GitHubJobCapacity()
+        capacity.labels = ["one": ["runtime-a"], "two": ["runtime-a"]]
+        let earlier = start.addingTimeInterval(-10)
+        capacity.queues = [
+            1: [.init(id: 1, runID: 1, requestedAt: earlier, queuedAt: earlier, labels: ["runtime-b"], name: "other"),
+                .init(id: 2, runID: 2, requestedAt: earlier, queuedAt: start.addingTimeInterval(2), labels: ["runtime-a"], name: "after build")],
+            2: [.init(id: 3, runID: 3, requestedAt: start.addingTimeInterval(1), queuedAt: start.addingTimeInterval(1), labels: ["runtime-a"], name: "build")]
+        ]
+        try await capacity.schedule(listening: [1: ["one"], 2: ["two"]], pool: pool, freeSlots: 1, waitingJobs: 1, enabled: true)
+        #expect(capacity.offered == ["one"])
+        #expect(try await pool.reserve(local) == nil)
+        let first = try #require(capacity.takeCandidate(for: "one"))
+        #expect(first.job.id == 2)
+        try await pool.withSlotDescriptor(requestedAt: earlier, waiting: first.waiter) { _ in () }
+        let next = try #require(try await pool.reserve(local))
+        try await next.withDescriptor { _ in () }
+        let last = try #require(capacity.takeCandidate(for: "two"))
+        try await pool.withSlotDescriptor(requestedAt: last.job.requestedAt, waiting: last.waiter) { _ in () }
+    }
+
+    @MainActor @Test func onlyTheMacWithRoomAdvertisesTheSharedCandidate() async throws {
+        let directory = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let pools = ["first", "second"].map { HostExecutionPool(directory: directory.appending(path: $0)) }
+        for pool in pools { try await pool.configure(maximumConcurrentJobs: 1) }
+        let busy = try #require(try await pools[0].reserveAvailableSlot())
+        let age = Date()
+        let queue = [1: [GitHubQueuedJob(id: 4, runID: 2, requestedAt: age, queuedAt: age, labels: ["Xcode"], name: "build")]]
+        let capacities = [GitHubJobCapacity(), GitHubJobCapacity()]
+        try await busy.withDescriptor { _ in
+            for index in pools.indices {
+                let capacity = capacities[index]
+                await MainActor.run {
+                    capacity.labels = ["runner": ["xcode"]]
+                    capacity.queues = queue
+                }
+                try await capacity.schedule(listening: [1: ["runner"]], pool: pools[index], freeSlots: index,
+                                            waitingJobs: 0, enabled: true)
+            }
+            await MainActor.run {
+                #expect(capacities[0].offered.isEmpty)
+                #expect(capacities[1].offered == ["runner"])
+            }
+            let candidate = try #require(await capacities[1].takeCandidate(for: "runner"))
+            try await pools[1].withSlotDescriptor(requestedAt: age, waiting: candidate.waiter) { _ in () }
+        }
+    }
+
+    @MainActor @Test func discoveryReachesTheSecondListenerUnderLocalLoad() async throws {
+        let directory = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let pool = HostExecutionPool(directory: directory)
+        try await pool.configure(maximumConcurrentJobs: 1)
+        let capacity = GitHubJobCapacity()
+        let listeners = [1: ["a", "b"]]
+        capacity.labels = ["a": ["a"], "b": ["b"]]
+        let clock = ContinuousClock.now
+        let local = try await pool.enqueue(requestedAt: Date().addingTimeInterval(-1))
+        try await capacity.schedule(listening: listeners, pool: pool, freeSlots: 1, waitingJobs: 1, enabled: true, now: clock)
+        #expect(capacity.eligibleSlots == 0)
+        let reserved = try #require(try await pool.reserve(local))
+        try await reserved.withDescriptor { _ in () }
+        try await capacity.schedule(listening: listeners, pool: pool, freeSlots: 1, waitingJobs: 1, enabled: true, now: clock)
+        #expect(capacity.offered == ["a"])
+        try await pool.configure(maximumConcurrentJobs: 2)
+        try await capacity.schedule(listening: listeners, pool: pool, freeSlots: 2, waitingJobs: 1, enabled: true, now: clock)
+        #expect(capacity.offered == ["a", "b"])
+        try await pool.configure(maximumConcurrentJobs: 1)
+        try await capacity.schedule(listening: listeners, pool: pool, freeSlots: 1, waitingJobs: 1, enabled: true,
+                                    now: clock.advanced(by: .seconds(7)))
+        let later = try await pool.enqueue(requestedAt: Date().addingTimeInterval(30))
+        try await capacity.schedule(listening: listeners, pool: pool, freeSlots: 1, waitingJobs: 1, enabled: true,
+                                    now: clock.advanced(by: .seconds(14)))
+        #expect(capacity.offered == ["b"])
+        let turn = try #require(capacity.takeDiscoveryTurn(for: "b"))
+        try await pool.withSlotDescriptor(requestedAt: turn.requestedAt, waiting: turn.waiter) { _ in () }
+        let next = try #require(try await pool.reserve(later))
+        try await next.withDescriptor { _ in () }
+    }
+
+    @MainActor @Test(arguments: [true, false]) func differentAssignmentLeavesTheOldRunAvailableToAnotherListener(_ hasRunID: Bool) async throws {
+        let directory = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let pool = HostExecutionPool(directory: directory)
+        try await pool.configure(maximumConcurrentJobs: 1)
+        let capacity = GitHubJobCapacity()
+        let listeners = [1: ["a", "b"]]
+        capacity.labels = ["a": ["macos"], "b": ["macos"]]
+        let date = Date()
+        capacity.queues[1] = [.init(id: 1, runID: 1, requestedAt: date, queuedAt: date, labels: ["macos"], name: "test")]
+        try await capacity.schedule(listening: listeners, pool: pool, freeSlots: 1, waitingJobs: 0, enabled: true)
+        #expect(capacity.offered == ["a"])
+        #expect(capacity.takeCandidate(for: "a", runID: hasRunID ? 2 : nil, jobName: hasRunID ? "test" : "other") == nil)
+        try await capacity.schedule(listening: listeners, pool: pool, freeSlots: 1, waitingJobs: 0, enabled: true)
+        #expect(capacity.offered == ["b"])
+        let oldest = try #require(capacity.takeCandidate(for: "b", runID: 1, jobName: "test"))
+        try await pool.withSlotDescriptor(requestedAt: date, waiting: oldest.waiter) { _ in () }
+    }
+
+    @MainActor @Test func anUnmatchedBacklogYieldsTheSlotToRunnableWork() async throws {
+        let directory = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let pool = HostExecutionPool(directory: directory)
+        try await pool.configure(maximumConcurrentJobs: 1)
+        let capacity = GitHubJobCapacity()
+        let names = ["a", "b", "c", "d"]
+        let listeners = [1: ["a"], 2: ["b"], 3: ["c"], 4: ["d"]]
+        let date = Date().addingTimeInterval(-60)
+        capacity.labels = Dictionary(uniqueKeysWithValues: names.map { ($0, ["macos"]) })
+        for id in 1...4 {
+            capacity.queues[id] = [.init(id: Int64(id), runID: Int64(id), requestedAt: date, queuedAt: date, labels: ["macos"], name: "build")]
+        }
+        let local = try await pool.enqueue(requestedAt: date.addingTimeInterval(1))
+        let clock = ContinuousClock.now
+        try await capacity.schedule(listening: listeners, pool: pool, freeSlots: 1, waitingJobs: 1, enabled: true, now: clock)
+        #expect(try await pool.reserve(local) == nil)
+        for seconds in [10, 20, 30] {
+            try await capacity.schedule(listening: listeners, pool: pool, freeSlots: 1, waitingJobs: 1, enabled: true,
+                                        now: clock.advanced(by: .seconds(seconds)))
+        }
+        #expect(capacity.offered == ["d"])
+        let fourth = try #require(capacity.takeCandidate(for: "d"))
+        try await pool.withSlotDescriptor(requestedAt: date, waiting: fourth.waiter) { _ in () }
+        let slot = try #require(try await pool.reserve(local))
+        try await slot.withDescriptor { _ in () }
+        try await capacity.schedule(listening: listeners, pool: pool, freeSlots: 1, waitingJobs: 0, enabled: true,
+                                    now: clock.advanced(by: .seconds(31)))
+        #expect(capacity.offered.count == 1)
+    }
+
+    @MainActor @Test func unreadableRepositoryGetsATurnAmongKnownGitHubRequests() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let pool = HostExecutionPool(directory: root)
+        try await pool.configure(maximumConcurrentJobs: 1)
+        let capacity = GitHubJobCapacity()
+        capacity.labels = ["known": ["macos"], "unknown": ["macos"]]
+        let listeners = [1: ["known"], 2: ["unknown"]]
+        let old = Date().addingTimeInterval(-60)
+        capacity.queues[1] = [.init(id: 1, runID: 1, requestedAt: old, queuedAt: old, labels: ["macos"], name: "test")]
+        try await capacity.schedule(listening: listeners, pool: pool, freeSlots: 1, waitingJobs: 0, enabled: true)
+        let first = try #require(capacity.takeCandidate(for: "known"))
+        try await pool.withSlotDescriptor(requestedAt: old, waiting: first.waiter) { _ in () }
+        capacity.finishedSession("known")
+        let new = Date()
+        capacity.queues[1] = [.init(id: 2, runID: 2, requestedAt: new, queuedAt: new, labels: ["macos"], name: "test")]
+        try await capacity.schedule(listening: listeners, pool: pool, freeSlots: 1, waitingJobs: 1, enabled: true)
+        #expect(capacity.offered == ["unknown"])
+    }
+
+    @MainActor @Test func staleSoleCandidateYieldsToWorkQueuedAfterTheSnapshot() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let pool = HostExecutionPool(directory: root)
+        try await pool.configure(maximumConcurrentJobs: 1)
+        let capacity = GitHubJobCapacity()
+        capacity.labels = ["a": ["macos"], "b": ["macos"]]
+        let old = Date().addingTimeInterval(-60)
+        capacity.queues = [1: [.init(id: 1, runID: 1, requestedAt: old, queuedAt: old, labels: ["macos"], name: "build")], 2: []]
+        let listeners = [1: ["a"], 2: ["b"]]
+        let clock = ContinuousClock.now
+        try await capacity.schedule(listening: listeners, pool: pool, freeSlots: 1, waitingJobs: 0, enabled: true, now: clock)
+        #expect(capacity.offered == ["a"])
+        try await capacity.schedule(listening: listeners, pool: pool, freeSlots: 1, waitingJobs: 2, enabled: true,
+                                    now: clock.advanced(by: .seconds(10)))
+        #expect(capacity.offered == ["b"])
+        let turn = try #require(capacity.takeDiscoveryTurn(for: "b"))
+        try await pool.withSlotDescriptor(requestedAt: turn.requestedAt, waiting: turn.waiter) { _ in () }
+    }
+
     @Test func expiringTheOfflineRegistrationKeepsTheScaleSetAndWorkFolder() async throws {
         let (root, client, provisioner) = try fixture()
         defer { try? FileManager.default.removeItem(at: root) }
