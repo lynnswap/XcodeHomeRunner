@@ -344,7 +344,7 @@ package struct GitHubRunnerScaleSet: Sendable {
                     try Task.checkCancellation()
                     do {
                         let capacity = { @MainActor @Sendable () -> GitHubJobTimeline.Capacity in
-                            if jobs.holdsSlot { return .holdingSlot }
+                            if jobs.holdsSlot { return jobs.started ? .workerRunning : .holdingSlot }
                             if needsLabelRefresh { return .refreshingLabels }
                             if jobs.current != nil { return .notSelected }
                             return hasCapacity() ? .selected : .notSelected
@@ -413,6 +413,7 @@ package struct GitHubRunnerScaleSet: Sendable {
             let pollID: UUID?
             let requestedAt: Date
             let queuedAt: Date?
+            let priorityAt: Date
             let prioritySource: String
             let candidateJobID: Int64?
         }
@@ -520,15 +521,6 @@ package struct GitHubRunnerScaleSet: Sendable {
         /// A session serves one worker. On exit a new session reads GitHub's current demand, even if
         /// individual job messages were delayed, omitted, or delivered while the worker was shutting down.
         func receive(_ events: [Offer], statistics: Statistics?, pollID: UUID? = nil, recovering: Bool = false) async throws {
-            // The REST snapshot can still contain a sibling that started on this set since the last read.
-            for event in events where event.messageType == "JobStarted" {
-                if let details = event.details, let name = details.jobDisplayName {
-                    let matches = runJobs(details).filter { $0.name == name }
-                    if matches.count == 1, let job = matches.first {
-                        capacity?.queues[trace.repositoryID]?.removeAll { $0.id == job.id }
-                    }
-                }
-            }
             let completed = Set(events.filter { $0.messageType == "JobCompleted" }.compactMap(\.runnerRequestId))
             let completedJobs = Set(events.filter { $0.messageType == "JobCompleted" }.compactMap { $0.details?.jobId })
             func outstanding(_ offer: Offer) -> Bool {
@@ -609,8 +601,7 @@ package struct GitHubRunnerScaleSet: Sendable {
             let candidateID = capacity?.candidates[trace.listener.name]?.job.id
             let predicted = capacity?.takeCandidate(for: trace.listener.name, runID: details?.workflowRunId, jobName: details?.jobDisplayName)
             let jobs = runJobs(details)
-            let named = jobs.filter { $0.name == details?.jobDisplayName }
-            let queuedAt = GitHubRunnerScaleSet.serverTime(details?.queueTime) ?? (named.count == 1 ? named[0].queuedAt : nil)
+            let queuedAt = GitHubRunnerScaleSet.serverTime(details?.queueTime)
             let requestedAt: Date
             let reason: String
             if let turn { (requestedAt, reason) = (turn.requestedAt, "discoveryTurn") }
@@ -619,7 +610,7 @@ package struct GitHubRunnerScaleSet: Sendable {
             else if let queuedAt { (requestedAt, reason) = (queuedAt, "queueTime") }
             else { (requestedAt, reason) = (Date(), "firstObserved") }
             admission = Admission(requestID: id, jobID: details?.jobId, pollID: pollID, requestedAt: requestedAt,
-                                  queuedAt: queuedAt, prioritySource: reason, candidateJobID: candidateID)
+                                  queuedAt: queuedAt, priorityAt: predicted?.priorityAt ?? requestedAt, prioritySource: reason, candidateJobID: candidateID)
             wasAssigned = assigned
             trace.record(.admissionQueued) {
                 details?.record(in: &$0)
@@ -686,6 +677,7 @@ package struct GitHubRunnerScaleSet: Sendable {
         private func identify(_ entry: inout GitHubJobTimeline.Entry) {
             entry.requestedAt = admission?.requestedAt
             entry.queueTime = admission?.queuedAt
+            entry.priorityAt = admission?.priorityAt
             entry.prioritySource = admission?.prioritySource
             entry.candidateJobID = admission?.candidateJobID
             entry.runnerRequestID = admission?.requestID

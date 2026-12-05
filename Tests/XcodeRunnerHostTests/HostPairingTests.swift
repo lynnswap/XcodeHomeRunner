@@ -1610,6 +1610,36 @@ struct HostPairingTests {
         }
     }
 
+    @Test func forwardedWaiterLivesUntilTheManagerReleasesItsConnection() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let manager = managedMac(at: root.appending(path: "Manager"))
+        let worker = managedMac(at: root.appending(path: "Worker"))
+        worker.storageDidBecomeAvailable(try worker.installation.initializeStorage())
+        try await worker.pool.configure(maximumConcurrentJobs: 1)
+        let mac = try await pair(manager.managedMacs, with: worker.management)
+        try await waitUntil { worker.management.managementPort != nil }
+        let endpoint = try local(worker.management.managementPort)
+        let submission = RemoteOperation.Submission(id: UUID(), requestedAt: Date())
+        let job = RemoteOperation(repository: "Project", name: "Project", directory: "", action: "build", arguments: [],
+                                  submission: submission)
+        try await worker.pool.withSlot {
+            try await HostLink.exchange(with: endpoint, key: mac.pairing.symmetricKey, identity: mac.id.uuidString) { link in
+                try await link.send(.operation(.holdSubmission(submission.id)))
+                guard case .completed = try await link.receive() else { throw HostLinkError.unexpectedReply }
+                let reply = try await HostLink.send(.operation(.startIfAvailable(job, allowRuntimeDownload: false)),
+                    to: endpoint, key: mac.pairing.symmetricKey, identity: mac.id.uuidString)
+                guard case .operation(.busy) = reply else { throw HostLinkError.unexpectedReply }
+                // The manager is still trying another Mac after this worker answered busy.
+                try await Task.sleep(for: .seconds(6))
+                #expect(try await worker.pool.status()?.waitingJobCount == 1)
+            }
+            try await waitUntil { try await worker.pool.status()?.waitingJobCount == 0 }
+        }
+        await worker.management.shutDown()
+        await manager.managedMacs.shutDown()
+    }
+
     @Test func aHostDispatchesAnUncommittedCheckoutToItsNextAvailableRunner() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

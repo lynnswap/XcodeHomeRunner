@@ -29,16 +29,23 @@ final class RemoteOperations {
         let dashboard: UUID
         let submission: UUID
 
+        init(dashboard: UUID, submission: UUID) {
+            self.dashboard = dashboard
+            self.submission = submission
+        }
+
         init?(_ operation: RemoteOperation, from dashboard: UUID) {
             guard let submission = operation.submission else { return nil }
             self.dashboard = dashboard
             self.submission = submission.id
         }
     }
-    private struct Pending {
-        let directory: URL
-        let waiter: HostExecutionPool.WaitingJob
+    @MainActor private final class Pending {
+        var local: (directory: URL, waiter: HostExecutionPool.WaitingJob)?
         var expires: Task<Void, Never>?
+        var heldBy: UUID?
+        var peers: [UUID: Task<Void, Never>] = [:]
+        var olderPeers: Set<UUID> = []
     }
     private var pending: [PendingID: Pending] = [:]
     private let operationStorage: RemoteOperationStorage
@@ -53,43 +60,94 @@ final class RemoteOperations {
 
     fileprivate func reserve(_ operation: RemoteOperation, key: PendingID?, in pool: HostExecutionPool,
                              workload: RunnerWorkload) async throws -> HostExecutionPool.Reservation? {
-        guard let key, let submission = operation.submission else { return try await pool.reserveAvailableSlot() }
+        guard let key, let request = pending[key], let submission = operation.submission else { return try await pool.reserveAvailableSlot() }
         let waiter: HostExecutionPool.WaitingJob
-        if let previous = pending[key], previous.directory == pool.directory {
-            waiter = previous.waiter
+        if let local = request.local, local.directory == pool.directory {
+            waiter = local.waiter
         } else {
             waiter = try await pool.enqueue(requestedAt: submission.requestedAt)
             timeline.record(.init(event: .admissionQueued, workload: workload.rawValue, requestedAt: submission.requestedAt,
                                   prioritySource: "dashboard", submissionID: submission.id, queueTime: submission.requestedAt))
         }
-        do {
-            if let reserved = try await pool.reserve(waiter) {
-                pending[key] = nil
-                timeline.record(.init(event: .slotAcquired, workload: workload.rawValue, requestedAt: submission.requestedAt,
-                                      prioritySource: "dashboard", submissionID: submission.id, queueTime: submission.requestedAt))
-                return reserved
-            }
-        } catch {
-            pending[key] = nil
-            throw error
+        if let reserved = try await pool.reserve(waiter) {
+            request.local = nil
+            timeline.record(.init(event: .slotAcquired, workload: workload.rawValue, requestedAt: submission.requestedAt,
+                                  prioritySource: "dashboard", submissionID: submission.id, queueTime: submission.requestedAt))
+            return reserved
         }
-        pending[key] = Pending(directory: pool.directory, waiter: waiter)
+        request.local = (pool.directory, waiter)
         return nil
     }
 
     fileprivate func resumeDispatch(_ key: PendingID?) {
-        if let key { pending[key]?.expires?.cancel() }
+        guard let key else { return }
+        if let request = pending[key] { request.expires?.cancel() }
+        else { pending[key] = Pending() }
+    }
+
+    fileprivate func clearLocalWaiter(_ key: PendingID?) {
+        if let key { pending[key]?.local = nil }
     }
 
     fileprivate func endDispatch(_ key: PendingID?, expectsRetry: Bool = false) {
-        guard let key, pending[key] != nil else { return }
-        pending[key]?.expires?.cancel()
-        guard expectsRetry else { pending[key] = nil; return }
-        // The dashboard can retry only after it receives busy from the last Mac tried.
-        pending[key]?.expires = Task {
-            do { try await Task.sleep(for: .seconds(5)) } catch { return }
-            pending[key] = nil
+        guard let key, let request = pending[key] else { return }
+        request.expires?.cancel()
+        // The manager owns the request across retries and across temporary routing failures on this Mac.
+        if request.heldBy != nil {
+            if !expectsRetry { request.local = nil }
+            return
         }
+        if expectsRetry {
+            request.expires = Task {
+                do { try await Task.sleep(for: .seconds(5)) } catch { return }
+                endDispatch(key)
+            }
+        } else {
+            pending[key] = nil
+            for peer in request.peers.values { peer.cancel() }
+        }
+    }
+
+    /// Keep a worker's place until this dispatch succeeds, the dashboard stops retrying, or the link closes.
+    fileprivate func retainSubmission(_ key: PendingID?, on mac: PairedMac, at endpoint: NWEndpoint) async {
+        guard let key, let request = pending[key], request.peers[mac.id] == nil, !request.olderPeers.contains(mac.id) else { return }
+        let (ready, signal) = AsyncStream<Void>.makeStream()
+        request.peers[mac.id] = Task {
+            defer { signal.finish(); request.peers[mac.id] = nil }
+            do {
+                try await HostLink.exchange(with: endpoint, key: mac.pairing.symmetricKey, identity: mac.id.uuidString) { link in
+                    try await HostLink.within(HostLink.requestTimeout) {
+                        try await link.send(.operation(.holdSubmission(key.submission)))
+                        guard case .completed = try await link.receive() else { throw HostLinkError.unexpectedReply }
+                    }
+                    signal.finish()
+                    _ = try await link.receive()
+                }
+            } catch HostLinkError.incompatible(.older) {
+                request.olderPeers.insert(mac.id)
+            } catch {
+                // Dispatch still attempts the operation. A lost hold falls back to the normal retry grace.
+            }
+        }
+        for await _ in ready {}
+    }
+
+    func holdSubmission(_ submission: UUID, from manager: UUID,
+                        next: @escaping @Sendable () async throws -> HostLinkRequest,
+                        reply: @escaping @Sendable (HostLinkReply) async throws -> Void) async throws {
+        let key = PendingID(dashboard: manager, submission: submission)
+        resumeDispatch(key)
+        let lease = UUID()
+        pending[key]?.heldBy = lease
+        defer {
+            if pending[key]?.heldBy == lease {
+                pending[key]?.heldBy = nil
+                endDispatch(key)
+            }
+        }
+        try await reply(.completed)
+        // A manager releases all its worker connections as soon as one Mac accepts.
+        _ = try await next()
     }
 
     /// The dashboard's connection ended while it sent the checkout.
@@ -892,14 +950,17 @@ extension HostSettingsModel {
             reasons.append(error.localizedDescription)
             reservation = nil
         }
-        if !busy { operations.endDispatch(key) }
+        if !busy { operations.clearLocalWaiter(key) }
         if let reservation {
             let matchedLabels = labels
             let selectedWorkflowXcode = workflowXcode
             do {
                 try await reservation.withDescriptor { descriptor in
                     guard await !self.isPaused else { throw HostAvailability.unavailable("Paused.") }
-                    try await self.operations.run(operation, for: dashboard, slot: descriptor, labels: matchedLabels, workflowXcode: selectedWorkflowXcode, next: next, reply: reply)
+                    try await self.operations.run(operation, for: dashboard, slot: descriptor, labels: matchedLabels, workflowXcode: selectedWorkflowXcode, next: next, reply: { answer in
+                        if case .operation(.accepted) = answer { await self.operations.endDispatch(key) }
+                        try await reply(answer)
+                    })
                 }
                 return
             } catch HostAvailability.unavailable(let reason) {
@@ -920,6 +981,7 @@ extension HostSettingsModel {
                 do {
                     do { _ = try await managedMacs.synchronizedSettings(of: mac, at: endpoint) }
                     catch { throw HostAvailability.unavailable(error.localizedDescription) }
+                    await operations.retainSubmission(key, on: mac, at: endpoint)
                     try await RemoteOperations.forward(
                         forwarded, to: mac, at: endpoint, allowRuntimeDownload: allowRuntimeDownload,
                         accepted: { self.operations.endDispatch(key) }, next: next, reply: reply

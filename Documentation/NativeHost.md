@@ -234,7 +234,8 @@ With **Actions: read** access to the repository, the managing host reads queued
 jobs and shares their labels and timestamps with its runners. Each Mac offers its
 free slots to the oldest matching workflow attempts and dashboard requests.
 A job released by a dependency keeps its attempt's age. The dashboard retains
-its submission time when it retries on another Mac. GitHub chooses the job a
+its submission time when it retries on another Mac. A managing host holds a
+connection to each worker it tries until the request ends. GitHub chooses the job a
 runner picks up within a scale set and can requeue an expired assignment.
 
 For private repositories the GitHub App owner must request read access to
@@ -518,10 +519,15 @@ if you need to archive them while the host is writing.
    workload. They report slots in use, waiting operations, and the slots eligible
    for GitHub. If eligible slots are already offered to other sets, the listener
    can wait for its turn. Positive capacity marked `holdingSlot` belongs to a
-   job already in admission.
-3. A `capacityOffered` record identifies the REST candidate by
-   `candidateJobID`, its job creation time by `queueTime`, and the time used
-   to rank it by `requestedAt`. A `queueUnavailable` record means that Mac
+   job awaiting pickup. Once the host confirms that the worker has started,
+   `workerRunning` advertises zero until that session ends.
+3. A `queueObserved` record gives the creation time and numeric Actions job ID
+   for a queued job seen in a repository snapshot. Match that ID with the job
+   in Actions history, including when GitHub starts a different job from the
+   one the host selected. A `capacityOffered` record identifies the REST candidate by
+   `candidateJobID`, its job creation time by `queueTime`, and the workflow attempt's request time by
+   `requestedAt`. The queue uses `priorityAt` when it retries an unmatched
+   candidate behind work already waiting. A `queueUnavailable` record means that Mac
    could not read a repository's backlog. `discoveryTurn` and `idleDiscovery`
    identify offers made without a known candidate. Compare the candidate with
    the actual `jobStarted` record and the Actions job history on both Macs.

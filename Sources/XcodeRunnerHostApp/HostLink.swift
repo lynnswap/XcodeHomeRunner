@@ -107,6 +107,8 @@ enum RunnerRequest: Codable, Sendable {
 /// dashboard sends `start`, the checkout's files, and `filesEnd`, and the host answers with `RemoteOperationEvent`s
 /// until `finished`. The host stops the operation when the connection ends before the dashboard sends `received`.
 enum RemoteOperationRequest: Codable, Sendable {
+    /// The managing host holds this connection while a dashboard submission is being routed.
+    case holdSubmission(UUID)
     case start(RemoteOperation)
     /// Reserve a free execution slot before the dashboard sends its checkout.
     case startIfAvailable(RemoteOperation, allowRuntimeDownload: Bool)

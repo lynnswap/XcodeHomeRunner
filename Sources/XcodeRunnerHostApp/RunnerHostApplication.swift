@@ -291,16 +291,23 @@ private final class RunnerService {
     private(set) var offered: Set<String> = []
     private(set) var eligibleSlots = 0
     var labels: [String: Set<String>] = [:]
-    var queues: [Int: [GitHubQueuedJob]] = [:]
+    var queues: [Int: [GitHubQueuedJob]] = [:] {
+        didSet {
+            let queuedIDs = Set(queues.values.flatMap { $0.map(\.id) })
+            retries = retries.filter { queuedIDs.contains($0.key) }
+        }
+    }
     struct Candidate {
         let job: GitHubQueuedJob
         let waiter: HostExecutionPool.WaitingJob
+        let priorityAt: Date
         var advertisedAt: ContinuousClock.Instant?
     }
     private(set) var candidates: [String: Candidate] = [:]
-    private var deferredUntil: [Int64: ContinuousClock.Instant] = [:]
+    // A failed offer goes behind work already waiting. Keep this rank across REST refreshes
+    // while the same job remains queued, including when several sets cannot receive it.
+    private var retries: [Int64: (at: Date, listener: String)] = [:]
     private var admitting: Set<String> = []
-    private var confirmedTurn: Set<String> = []
     private(set) var discoveryTurn: (name: String, waiter: HostExecutionPool.WaitingJob, requestedAt: Date)?
     private var probeStarted: ContinuousClock.Instant?
     private var nextProbe = ContinuousClock.now
@@ -317,7 +324,7 @@ private final class RunnerService {
         admitting.insert(name)
         guard let candidate = candidates.removeValue(forKey: name),
               runID == nil || runID == candidate.job.runID, jobName == nil || jobName == candidate.job.name else { return nil }
-        deferredUntil[candidate.job.id] = .now.advanced(by: .seconds(20))
+        retries[candidate.job.id] = (Date(), name)
         return candidate
     }
 
@@ -334,12 +341,22 @@ private final class RunnerService {
         offered.remove(name)
     }
 
+    private func priority(_ job: GitHubQueuedJob) -> Date { max(job.requestedAt, retries[job.id]?.at ?? job.requestedAt) }
+
+    private func precedes(_ first: GitHubQueuedJob, _ second: GitHubQueuedJob) -> Bool {
+        let lhs = priority(first), rhs = priority(second)
+        return lhs == rhs ? GitHubQueuedJob.oldestFirst(first, second) : lhs < rhs
+    }
+
     /// Keep older jobs in the matching when a more constrained sibling needs their listener.
     private func match(_ jobs: [GitHubQueuedJob], to names: [String]) -> [String: GitHubQueuedJob] {
         var selected: [String: GitHubQueuedJob] = [:]
         func place(_ job: GitHubQueuedJob, visiting: inout Set<String>) -> Bool {
             let required = Set(job.labels.map { $0.lowercased() })
-            let matching = names.filter { required.isSubset(of: labels[$0, default: []]) }
+            var matching = names.filter { required.isSubset(of: labels[$0, default: []]) }
+            if let previous = retries[job.id]?.listener, let index = matching.firstIndex(of: previous) {
+                matching = Array(matching.dropFirst(index + 1) + matching.prefix(index + 1))
+            }
             if let free = matching.first(where: { selected[$0] == nil }) {
                 selected[free] = job
                 return true
@@ -352,7 +369,7 @@ private final class RunnerService {
             }
             return false
         }
-        for job in jobs.sorted(by: GitHubQueuedJob.oldestFirst) where deferredUntil[job.id] == nil {
+        for job in jobs.sorted(by: { precedes($0, $1) }) {
             if selected.count == names.count { break }
             var visiting: Set<String> = []
             _ = place(job, visiting: &visiting)
@@ -365,34 +382,14 @@ private final class RunnerService {
         guard enabled else {
             candidates.removeAll()
             discoveryTurn = nil
-            confirmedTurn.removeAll()
             eligibleSlots = 0
             offered = []
             return
         }
-        deferredUntil = deferredUntil.filter { $0.value > now }
-        var expired = false
-        for candidate in candidates.values {
+        for (name, candidate) in candidates {
             if let start = candidate.advertisedAt, now - start >= .seconds(10) {
-                // A REST job can already belong to another Mac, be cancelled, or have a runner-group constraint.
-                deferredUntil[candidate.job.id] = now.advanced(by: .seconds(20))
-                expired = true
+                retries[candidate.job.id] = (Date(), name)
             }
-        }
-        if expired {
-            // Consecutive unmatched listeners must not hold a runnable local or delivered job behind them.
-            candidates.removeAll()
-            discoveryTurn = nil
-            confirmedTurn = try await pool.eligibleWaitingJobs()
-        }
-        if !confirmedTurn.isEmpty {
-            let head = try await pool.eligibleWaitingJobs()
-            if confirmedTurn.isSubset(of: head) {
-                update(listening: listening.mapValues { $0.filter { !admitting.contains($0) } },
-                       freeSlots: max(0, freeSlots - head.count), now: now)
-                return
-            }
-            confirmedTurn.removeAll()
         }
         var selected: [String: GitHubQueuedJob] = [:]
         for repo in Set(listening.keys).union(occupied.keys) {
@@ -403,25 +400,26 @@ private final class RunnerService {
             }
             selected.merge(match(queues[repo, default: []], to: names)) { _, new in new }
         }
-        candidates = candidates.filter { selected[$0.key]?.id == $0.value.job.id }
-        for (name, job) in selected.sorted(by: { GitHubQueuedJob.oldestFirst($0.value, $1.value) }) where candidates[name] == nil {
-            let waiter = try await pool.enqueue(requestedAt: job.requestedAt)
+        candidates = candidates.filter { name, candidate in
+            selected[name]?.id == candidate.job.id && candidate.priorityAt == priority(candidate.job)
+        }
+        for (name, job) in selected.sorted(by: { precedes($0.value, $1.value) }) where candidates[name] == nil {
+            let priorityAt = priority(job)
+            let waiter = try await pool.enqueue(requestedAt: priorityAt)
             guard labels[name] != nil else { continue }
-            candidates[name] = Candidate(job: job, waiter: waiter)
+            candidates[name] = Candidate(job: job, waiter: waiter, priorityAt: priorityAt)
         }
         // With an older manager or without Actions read access the queue is opaque. Give one
         // listener a bounded turn in a busy pool, so continuous local submissions cannot hide it.
-        let unknown = listening.keys.sorted().filter { queues[$0] == nil }.flatMap { repo in
-            listening[repo, default: []].sorted().filter { labels[$0] != nil && !admitting.contains($0) }
-        }
+        let unknown = listening.filter { queues[$0.key] == nil }.values.flatMap { $0 }
+            .filter { labels[$0] != nil && !admitting.contains($0) }.sorted()
         if let turn = discoveryTurn,
            !unknown.contains(turn.name) || (probeStarted.map { now - $0 >= .seconds(6) } ?? false) {
             discoveryTurn = nil
             nextProbe = now.advanced(by: .seconds(6))
         }
-        if discoveryTurn == nil, waitingJobs > candidates.count, !unknown.isEmpty, now >= nextProbe {
-            let index = previousProbe.flatMap { unknown.firstIndex(of: $0) }.map { ($0 + 1) % unknown.count } ?? 0
-            let name = unknown[index]
+        if discoveryTurn == nil, (waitingJobs > 0 || !candidates.isEmpty || freeSlots <= 0), !unknown.isEmpty, now >= nextProbe {
+            let name = previousProbe.flatMap { last in unknown.first { $0 > last } } ?? unknown[0]
             let date = Date()
             let waiter = try await pool.enqueue(requestedAt: date)
             if labels[name] != nil, !admitting.contains(name) {
@@ -674,15 +672,18 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
                     for (repo, names) in listening {
                         for name in names {
                             guard offers.offered.contains(name) else { previousOffers[name] = nil; continue }
-                            let candidate = offers.candidates[name]?.job
+                            let ticket = offers.candidates[name]
+                            let candidate = ticket?.job
                             let probe = offers.discoveryTurn
-                            let reason = candidate != nil ? "oldestEligible" : (probe?.name == name ? "discoveryTurn" : "idleDiscovery")
+                            let reason: String
+                            if let ticket { reason = ticket.priorityAt == ticket.job.requestedAt ? "oldestEligible" : "retryAfterUnmatched" }
+                            else { reason = probe?.name == name ? "discoveryTurn" : "idleDiscovery" }
                             let previous = previousOffers[name]
                             guard previous?.candidateJobID != candidate?.id || previous?.prioritySource != reason else { continue }
                             let entry = GitHubJobTimeline.Entry(event: .capacityOffered, workload: kind.rawValue,
                                 repositoryID: repo, listener: .init(name: name), workflowRunID: candidate?.runID,
                                 requestedAt: candidate?.requestedAt ?? (probe?.name == name ? probe?.requestedAt : nil),
-                                prioritySource: reason, candidateJobID: candidate?.id, queueTime: candidate?.queuedAt)
+                                priorityAt: ticket?.priorityAt, prioritySource: reason, candidateJobID: candidate?.id, queueTime: candidate?.queuedAt)
                             githubTimeline.record(entry)
                             previousOffers[name] = entry
                         }
@@ -726,6 +727,12 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
             do {
                 guard case .queuedJobs(let jobs) = try await settings.github.runnerAdmission(repositoryID: repository, access: .queuedJobs)
                 else { throw HostLinkError.unexpectedReply }
+                let previous = Set((githubCapacity.values.first?.queues[repository] ?? []).map(\.id))
+                for job in jobs where !previous.contains(job.id) {
+                    githubTimeline.record(.init(event: .queueObserved, workload: "all", repositoryID: repository,
+                        workflowRunID: job.runID, requestedLabels: job.labels, requestedAt: job.requestedAt,
+                        candidateJobID: job.id, queueTime: job.queuedAt))
+                }
                 for capacity in githubCapacity.values { capacity.queues[repository] = jobs }
             } catch {
                 for capacity in githubCapacity.values { capacity.queues[repository] = nil }

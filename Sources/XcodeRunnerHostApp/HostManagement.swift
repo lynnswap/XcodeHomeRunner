@@ -218,6 +218,12 @@ final class HostManagement {
                             return
                         }
                         try await reply(await github.answer(request))
+                    case .operation(.holdSubmission(let id)):
+                        guard role == .manager, let settings = await self.settings else {
+                            try await reply(.refused("Only the managing host can retain a forwarded submission."))
+                            return
+                        }
+                        try await settings.operations.holdSubmission(id, from: pairing.id, next: next, reply: reply)
                     case .operation(.start(let operation)):
                         guard role == .dashboard, let settings = await self.settings else {
                             try await reply(.refused("\(self.name) runs builds only for a dashboard."))

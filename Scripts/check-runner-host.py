@@ -518,6 +518,9 @@ with tempfile.TemporaryDirectory(prefix='RunnerHost admission ') as temporary:
                      'The queue did not acknowledge the stale snapshot and recover current demand')
             wait_for(lambda:any(record['event'] == 'jobStarted' and record.get('runnerRequestID') == request_id
                                 for record in timeline_records()), 'The timeline did not record the GitHub job start')
+            wait_for(lambda:any(record['event'] == 'pollSent' and record.get('capacityReason') == 'workerRunning'
+                                and record.get('capacity') == 0 for record in timeline_records()),
+                     'A running worker kept advertising its slot for the next assignment')
             job_records = [record for record in timeline_records() if record.get('runnerRequestID') == request_id]
             recovered = next(record for record in job_records if record.get('source') == 'availableJobsLookup')
             assert recovered['listener']['sessionID'] != offer['listener']['sessionID']
