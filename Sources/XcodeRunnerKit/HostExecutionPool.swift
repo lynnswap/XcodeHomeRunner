@@ -390,7 +390,7 @@ public struct HostExecutionPool: Sendable {
         _ waiter: Waiter, operation: @Sendable (Int32) async -> Value
     ) async -> CleanupOutcome<Value> {
         while true {
-            let slot: FileHandle?
+            let slot: Reservation?
             do {
                 try Task.checkCancellation()
                 slot = try await claimSlot(for: waiter)
@@ -403,9 +403,9 @@ public struct HostExecutionPool: Sendable {
             if Task.isCancelled {
                 outcome = CleanupOutcome(value: .failure(CancellationError()))
             } else {
-                outcome = CleanupOutcome(value: .success(await operation(slot.fileDescriptor)))
+                outcome = CleanupOutcome(value: .success(await operation(slot.handle.fileDescriptor)))
             }
-            do { try slot.close() } catch { outcome.cleanupErrors.append(error) }
+            do { try slot.handle.close() } catch { outcome.cleanupErrors.append(error) }
             return outcome
         }
     }
@@ -414,6 +414,8 @@ public struct HostExecutionPool: Sendable {
     /// the lock so that it keeps its slot even if the host exits.
     package struct Reservation: Sendable {
         fileprivate let handle: FileHandle
+        package let workload: RunnerWorkload
+        package let index: Int
 
         package func withDescriptor(_ operation: @Sendable (Int32) async throws -> Void) async throws {
             try await HostExecutionPool.withHandle(handle) { try await operation(handle.fileDescriptor) }
@@ -447,12 +449,12 @@ public struct HostExecutionPool: Sendable {
     }
 
     package func reserve(_ job: WaitingJob) async throws -> Reservation? {
-        try await claimSlot(for: job.waiter).map(Reservation.init)
+        try await claimSlot(for: job.waiter)
     }
 
     /// Returns immediately when the pool is full or an earlier job is waiting.
     package func reserveAvailableSlot() async throws -> Reservation? {
-        try await claimSlot(for: nil).map(Reservation.init)
+        try await claimSlot(for: nil)
     }
 
     /// The official runner closes unrelated descriptors before starting workflow steps. Its supervisor
@@ -519,7 +521,7 @@ public struct HostExecutionPool: Sendable {
         }
     }
 
-    private func claimSlot(for waiter: Waiter?) async throws -> FileHandle? {
+    private func claimSlot(for waiter: Waiter?) async throws -> Reservation? {
         // A full pool or an earlier waiter does not need another turn at the
         // coordinator. Repeat the admission decision under the lock before claiming.
         if let waiter {
@@ -550,7 +552,7 @@ public struct HostExecutionPool: Sendable {
                         try Self.removeWaiter(waiter.url)
                         recordSlot(for: waiter, index: slots.availableIndex)
                     }
-                    return handle
+                    return Reservation(handle: handle, workload: workload, index: slots.availableIndex)
                 }
             } catch {
                 return try Self.withHandle(handle) { throw error }

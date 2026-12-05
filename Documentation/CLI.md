@@ -117,6 +117,25 @@ Lowering it lets active operations finish. Healthy idle devices expire after
 to keep them while capacity allows. Use `pool clean-simulators` to remove
 idle devices.
 
+## Workflow runner name
+
+Steps started by `workflow run` receive the same name in `RUNNER_NAME` and
+`runner.name`. The name identifies the execution pool and slot on the runner
+Mac, for example `dashboard-xcode-runnerkit-checks-slot-0`. The host adds a
+numeric suffix if the name is already used by a local GitHub runner
+registration. When naming a GitHub runner manually, use a different prefix.
+
+A workflow can reuse its DerivedData and SwiftPM checkouts by including
+`GITHUB_REPOSITORY` and `RUNNER_NAME` in its build path under
+`XCODE_RUNNER_HOST_STORAGE_DIRECTORY`. A later run on the same Mac can reuse
+that path when it gets the same pool and slot with the same assigned name.
+Concurrent workflows get distinct names. `RUNNER_TEMP` is for files scoped to
+the current job.
+
+Install the matching workflow engine on each runner Mac before switching to
+the updated app. Run `bash Scripts/install-workflow-engine.sh` from a checkout
+of the same version.
+
 ## Shared compilation cache
 
 On the same Mac, GitHub Actions jobs and dashboard jobs, including workflows,
