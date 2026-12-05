@@ -44,8 +44,7 @@ final class RemoteOperations {
         var local: (directory: URL, waiter: HostExecutionPool.WaitingJob)?
         var expires: Task<Void, Never>?
         var heldBy: UUID?
-        var peers: [UUID: Task<Void, Never>] = [:]
-        var olderPeers: Set<UUID> = []
+        var peers: [UUID: RemoteOperationClient.SubmissionHold] = [:]
     }
     private var pending: [PendingID: Pending] = [:]
     private let operationStorage: RemoteOperationStorage
@@ -92,50 +91,32 @@ final class RemoteOperations {
     fileprivate func endDispatch(_ key: PendingID?, expectsRetry: Bool = false) {
         guard let key, let request = pending[key] else { return }
         request.expires?.cancel()
-        // The manager owns the request across retries and across temporary routing failures on this Mac.
-        if request.heldBy != nil {
-            if !expectsRetry { request.local = nil }
-            return
-        }
         if expectsRetry {
+            guard request.heldBy == nil else { return }
+            // Legacy callers and failed hold connections have only the busy response and the next retry.
             request.expires = Task {
                 do { try await Task.sleep(for: .seconds(5)) } catch { return }
                 endDispatch(key)
             }
         } else {
-            pending[key] = nil
-            for peer in request.peers.values { peer.cancel() }
+            request.local = nil
+            for hold in request.peers.values { hold.close() }
+            request.peers.removeAll()
+            if request.heldBy == nil { pending[key] = nil }
         }
     }
 
-    /// Keep a worker's place until this dispatch succeeds, the dashboard stops retrying, or the link closes.
     fileprivate func retainSubmission(_ key: PendingID?, on mac: PairedMac, at endpoint: NWEndpoint) async {
-        guard let key, let request = pending[key], request.peers[mac.id] == nil, !request.olderPeers.contains(mac.id) else { return }
-        let (ready, signal) = AsyncStream<Void>.makeStream()
-        request.peers[mac.id] = Task {
-            defer { signal.finish(); request.peers[mac.id] = nil }
-            do {
-                try await HostLink.exchange(with: endpoint, key: mac.pairing.symmetricKey, identity: mac.id.uuidString) { link in
-                    try await HostLink.within(HostLink.requestTimeout) {
-                        try await link.send(.operation(.holdSubmission(key.submission)))
-                        guard case .completed = try await link.receive() else { throw HostLinkError.unexpectedReply }
-                    }
-                    signal.finish()
-                    _ = try await link.receive()
-                }
-            } catch HostLinkError.incompatible(.older) {
-                request.olderPeers.insert(mac.id)
-            } catch {
-                // Dispatch still attempts the operation. A lost hold falls back to the normal retry grace.
-            }
-        }
-        for await _ in ready {}
+        guard let key, let request = pending[key] else { return }
+        let hold = request.peers[mac.id] ?? RemoteOperationClient.SubmissionHold()
+        request.peers[mac.id] = hold
+        await hold.connect(key.submission, to: mac, at: endpoint)
     }
 
-    func holdSubmission(_ submission: UUID, from manager: UUID,
+    func holdSubmission(_ submission: UUID, from sender: UUID,
                         next: @escaping @Sendable () async throws -> HostLinkRequest,
                         reply: @escaping @Sendable (HostLinkReply) async throws -> Void) async throws {
-        let key = PendingID(dashboard: manager, submission: submission)
+        let key = PendingID(dashboard: sender, submission: submission)
         resumeDispatch(key)
         let lease = UUID()
         pending[key]?.heldBy = lease
@@ -146,7 +127,7 @@ final class RemoteOperations {
             }
         }
         try await reply(.completed)
-        // A manager releases all its worker connections as soon as one Mac accepts.
+        // The caller releases the connection when its submission ends.
         _ = try await next()
     }
 

@@ -1663,7 +1663,11 @@ struct HostPairingTests {
             let result = try await RemoteOperationClient.run(
                 ["build", "--scheme=App"], in: checkout, host: shown, outputDirectory: output,
                 endpoint: { _ in
-                    if progress.text.contains("Waiting for an eligible slot (") {
+                    if !occupied.isCancelled, progress.text.contains("Waiting for an eligible slot (") {
+                        // Endpoint lookup can outlast an ordinary retry on both execution Macs.
+                        try await Task.sleep(for: .seconds(6))
+                        #expect(try await host.pool.status()?.waitingJobCount == 1)
+                        #expect(try await worker.pool.status()?.waitingJobCount == 1)
                         occupied.cancel()
                         _ = await occupied.result
                     }

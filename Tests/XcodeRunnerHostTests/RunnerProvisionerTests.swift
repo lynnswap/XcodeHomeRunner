@@ -716,6 +716,26 @@ struct RunnerProvisionerTests {
         #expect(capacity.offered == ["unknown"])
     }
 
+    @MainActor @Test func staleSoleCandidateYieldsToWorkQueuedAfterTheSnapshot() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let pool = HostExecutionPool(directory: root)
+        try await pool.configure(maximumConcurrentJobs: 1)
+        let capacity = GitHubJobCapacity()
+        capacity.labels = ["a": ["macos"], "b": ["macos"]]
+        let old = Date().addingTimeInterval(-60)
+        capacity.queues = [1: [.init(id: 1, runID: 1, requestedAt: old, queuedAt: old, labels: ["macos"], name: "build")], 2: []]
+        let listeners = [1: ["a"], 2: ["b"]]
+        let clock = ContinuousClock.now
+        try await capacity.schedule(listening: listeners, pool: pool, freeSlots: 1, waitingJobs: 0, enabled: true, now: clock)
+        #expect(capacity.offered == ["a"])
+        try await capacity.schedule(listening: listeners, pool: pool, freeSlots: 1, waitingJobs: 2, enabled: true,
+                                    now: clock.advanced(by: .seconds(10)))
+        #expect(capacity.offered == ["b"])
+        let turn = try #require(capacity.takeDiscoveryTurn(for: "b"))
+        try await pool.withSlotDescriptor(requestedAt: turn.requestedAt, waiting: turn.waiter) { _ in () }
+    }
+
     @Test func expiringTheOfflineRegistrationKeepsTheScaleSetAndWorkFolder() async throws {
         let (root, client, provisioner) = try fixture()
         defer { try? FileManager.default.removeItem(at: root) }

@@ -409,17 +409,17 @@ private final class RunnerService {
             guard labels[name] != nil else { continue }
             candidates[name] = Candidate(job: job, waiter: waiter, priorityAt: priorityAt)
         }
-        // With an older manager or without Actions read access the queue is opaque. Give one
-        // listener a bounded turn in a busy pool, so continuous local submissions cannot hide it.
-        let unknown = listening.filter { queues[$0.key] == nil }.values.flatMap { $0 }
-            .filter { labels[$0] != nil && !admitting.contains($0) }.sorted()
+        // A snapshot may be unavailable, or a job may have queued since it was read. Give other
+        // listeners a turn ahead of a failed candidate's retry or a later local submission.
+        let discoverable = listening.values.flatMap { $0 }
+            .filter { labels[$0] != nil && !admitting.contains($0) && candidates[$0] == nil }.sorted()
         if let turn = discoveryTurn,
-           !unknown.contains(turn.name) || (probeStarted.map { now - $0 >= .seconds(6) } ?? false) {
+           !discoverable.contains(turn.name) || (probeStarted.map { now - $0 >= .seconds(6) } ?? false) {
             discoveryTurn = nil
             nextProbe = now.advanced(by: .seconds(6))
         }
-        if discoveryTurn == nil, (waitingJobs > 0 || !candidates.isEmpty || freeSlots <= 0), !unknown.isEmpty, now >= nextProbe {
-            let name = previousProbe.flatMap { last in unknown.first { $0 > last } } ?? unknown[0]
+        if discoveryTurn == nil, (waitingJobs > 0 || !candidates.isEmpty || freeSlots <= 0), !discoverable.isEmpty, now >= nextProbe {
+            let name = previousProbe.flatMap { last in discoverable.first { $0 > last } } ?? discoverable[0]
             let date = Date()
             let waiter = try await pool.enqueue(requestedAt: date)
             if labels[name] != nil, !admitting.contains(name) {
@@ -440,7 +440,9 @@ private final class RunnerService {
             known.insert(turn.name)
             probeStarted = probeStarted ?? now
         }
-        let unranked = listening.mapValues { $0.filter { candidates[$0] == nil && $0 != discoveryTurn?.name && !admitting.contains($0) } }
+        let unranked = listening.mapValues { names in
+            names.filter { labels[$0] != nil && candidates[$0] == nil && $0 != discoveryTurn?.name && !admitting.contains($0) }
+        }
         update(listening: unranked, freeSlots: max(0, freeSlots - eligible.count), now: now)
         eligibleSlots += known.count
         offered = discovery.union(known)

@@ -551,6 +551,42 @@ private final class RemoteOperationTerminalOutput: Sendable {
 
 /// Runs a build or test of a checkout on a host that this Mac shows.
 enum RemoteOperationClient {
+    /// A submitter holds its place across discovery, checkout preparation and retries. A manager
+    /// holds one connection per worker while it routes the same submission.
+    @MainActor final class SubmissionHold {
+        private var connection: Task<Void, Never>?
+        private var ready: AsyncStream<Void>?
+        private var incompatible = false
+
+        func connect(_ id: UUID, to host: PairedMac, at endpoint: NWEndpoint) async {
+            guard !incompatible else { return }
+            if connection == nil {
+                let (stream, signal) = AsyncStream<Void>.makeStream()
+                ready = stream
+                connection = Task {
+                    defer { signal.finish(); connection = nil; ready = nil }
+                    do {
+                        try await HostLink.exchange(with: endpoint, key: host.pairing.symmetricKey, identity: host.id.uuidString) { link in
+                            try await HostLink.within(HostLink.requestTimeout) {
+                                try await link.send(.operation(.holdSubmission(id)))
+                                guard case .completed = try await link.receive() else { throw HostLinkError.unexpectedReply }
+                            }
+                            signal.finish()
+                            _ = try await link.receive()
+                        }
+                    } catch HostLinkError.incompatible(.older) {
+                        incompatible = true
+                    } catch {
+                        // Dispatch can still use a working operation connection if the hold was lost.
+                    }
+                }
+            }
+            if let ready { for await _ in ready {} }
+        }
+
+        func close() { connection?.cancel() }
+    }
+
     /// Finds the service that a host advertises for its pairing with this Mac.
     ///
     /// Throws `HostLinkError.incompatible` when the host runs a version of the app whose messages this Mac does not
@@ -770,7 +806,7 @@ enum RemoteOperationClient {
         }
     }
 
-    private static func run(
+    @MainActor private static func run(
         _ command: [String], in checkout: Checkout, host: PairedMac, outputDirectory: URL,
         endpoint: @Sendable (PairedMac) async throws -> NWEndpoint,
         reporter: RemoteOperationProgress,
@@ -778,10 +814,14 @@ enum RemoteOperationClient {
         output: @escaping @Sendable (Data) throws -> Void
     ) async throws -> Int32 {
         let submission = RemoteOperation.Submission(id: UUID(), requestedAt: Date())
+        let hold = SubmissionHold()
+        defer { hold.close() }
         var allowRuntimeDownload = false
         while true {
             try Task.checkCancellation()
             let address = try await endpoint(host)
+            await hold.connect(submission.id, to: host, at: address)
+            try Task.checkCancellation()
             let workflow: WorkflowInvocation?
             if command.first == "workflow" {
                 guard command.count == 5, let mode = WorkflowOutput(rawValue: command[4]) else { throw RemoteOperationFailure("Expected the workflow file, event and base branch.") }

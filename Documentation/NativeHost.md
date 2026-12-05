@@ -234,8 +234,9 @@ With **Actions: read** access to the repository, the managing host reads queued
 jobs and shares their labels and timestamps with its runners. Each Mac offers its
 free slots to the oldest matching workflow attempts and dashboard requests.
 A job released by a dependency keeps its attempt's age. The dashboard retains
-its submission time when it retries on another Mac. A managing host holds a
-connection to each worker it tries until the request ends. GitHub chooses the job a
+its submission time on retries. The dashboard holds a connection to its host,
+and the host holds a connection to each worker it tries. These connections
+keep the request in the queue while the next attempt is being prepared. GitHub chooses the job a
 runner picks up within a scale set and can requeue an expired assignment.
 
 For private repositories the GitHub App owner must request read access to
@@ -517,7 +518,8 @@ if you need to archive them while the host is writing.
    `capacityReason` distinguishes a label refresh from a scale set the pool did
    not select. For the latter, check nearby `poolSample` entries for the same
    workload. They report slots in use, waiting operations, and the slots eligible
-   for GitHub. If eligible slots are already offered to other sets, the listener
+   for GitHub. Waiting operations include dashboard requests, GitHub candidates
+   and turns to discover work. If eligible slots are already offered to other sets, the listener
    can wait for its turn. Positive capacity marked `holdingSlot` belongs to a
    job awaiting pickup. Once the host confirms that the worker has started,
    `workerRunning` advertises zero until that session ends.
