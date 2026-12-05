@@ -2,6 +2,7 @@ import ArgumentParser
 import Darwin
 import Dispatch
 import Foundation
+import OSLog
 import Subprocess
 import XcodeRunnerHostSupport
 import XcodeRunnerKit
@@ -208,6 +209,8 @@ struct BuildOptions: ParsableArguments {
                 runner.executionPool = try selected.configuration() == nil ? base : selected
             }
         }
+        // The Git adapter may start after xcodebuild has already been reaped.
+        request.environment["XCODE_RUNNER_BUILD_SUPERVISOR_PID"] = String(getpid())
         let configuredRunner = runner
         let packageFailure = host.map { PrivatePackageFailure(hostRoot: $0.hostRoot, quiet: request.arguments.contains("-quiet")) }
         let task = Task {
@@ -241,15 +244,33 @@ struct BuildOptions: ParsableArguments {
                 throw ExitCode(exitCode)
             }
         }
+        let shutdownQueue = DispatchQueue(label: "xcode-runner.shutdown")
+        let deadline = host.map { _ in
+            let timer = DispatchSource.makeTimerSource(queue: .global())
+            timer.setEventHandler {
+                Logger(subsystem: "lynnpd.xcodehomerunner", category: "Build")
+                    .error("Build cleanup did not finish within 20 seconds of cancellation.")
+                // Cleanup and output may both block. The host can recover from the
+                // inherited leases, and must be able to reap the supervisor.
+                _exit(130)
+            }
+            timer.resume()
+            return timer
+        }
         let signals = [SIGINT, SIGTERM].map { number in
             signal(number, SIG_IGN)
-            let source = DispatchSource.makeSignalSource(signal: number, queue: .global())
-            source.setEventHandler { @Sendable in task.cancel() }
+            let source = DispatchSource.makeSignalSource(signal: number, queue: shutdownQueue)
+            source.setEventHandler { @Sendable in
+                guard !task.isCancelled else { return }
+                deadline?.schedule(deadline: .now() + .seconds(20))
+                task.cancel()
+            }
             source.resume()
             return source
         }
         defer {
             for source in signals { source.cancel() }
+            deadline?.cancel()
         }
         try await task.value
     }

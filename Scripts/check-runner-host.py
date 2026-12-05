@@ -61,6 +61,81 @@ def alive(pid):
         return False
 
 
+# Keep the input pipe open when Git exits before the first response, or when
+# the build supervisor exits after requests start flowing through the relay.
+relay = next((app/'Contents/Resources').glob('*/Contents/Resources/github-package-access.py'))
+with tempfile.TemporaryDirectory(prefix='Package transport ') as temporary:
+    root = Path(temporary)
+    config = root/'github-packages.gitconfig'
+    config.touch()
+    git = root/'git'
+    git.write_text("""#!/usr/bin/python3
+import os, sys
+from pathlib import Path
+assert sys.stdin.buffer.readline() == b'stateless-connect git-upload-pack\\n'
+if os.environ['SEND_RESPONSE'] == '1':
+    print(flush=True)
+    assert sys.stdin.buffer.readline() == b'next request\\n'
+Path('transport-pid').write_text(str(os.getpid()))
+sys.stdin.buffer.read()
+""")
+    git.chmod(0o700)
+    for response, stop_supervisor in (('0', False), ('1', True)):
+        native_pid = root/'transport-pid'
+        environment = {**os.environ, 'PATH': f'{root}:/usr/bin:/bin', 'GIT_ASKPASS': '/usr/bin/false', 'SEND_RESPONSE': response}
+        environment.pop('XCODE_RUNNER_BUILD_SUPERVISOR_PID', None)
+        supervisor = None
+        if stop_supervisor:
+            supervisor = subprocess.Popen(['/bin/cat'], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
+            environment['XCODE_RUNNER_BUILD_SUPERVISOR_PID'] = str(supervisor.pid)
+        parent = subprocess.Popen(
+            ['/usr/bin/python3', '-c', '''
+import subprocess, sys
+from pathlib import Path
+adapter = subprocess.Popen(sys.argv[1:], stdin=0)
+Path('adapter-pid').write_text(str(adapter.pid))
+sys.exit(adapter.wait())
+''', '/usr/bin/python3', '-I', str(relay), '--remote', str(config), str(git),
+             'origin', 'https://github.com/example/package.git'],
+            cwd=root, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, start_new_session=True,
+            env=environment)
+        adapter_pid = root/'adapter-pid'
+        try:
+            parent.stdin.write(b'stateless-connect git-upload-pack\n')
+            if response == '1':
+                parent.stdin.write(b'next request\n')
+            parent.stdin.flush()
+            wait_for(lambda: native_pid.exists() and native_pid.stat().st_size > 0
+                     and adapter_pid.exists() and adapter_pid.stat().st_size > 0,
+                     'The package transport did not start', seconds=10)
+            adapter = int(adapter_pid.read_text())
+            pids = [adapter, int(native_pid.read_text())]
+            forwarder = subprocess.check_output(['/usr/bin/pgrep', '-P', str(adapter), '-x', 'cat'], text=True) if response == '1' else ''
+            relay_pid = root/'forwarder-pid'
+            relay_pid.write_text(forwarder.strip())
+            if forwarder:
+                pids.append(int(forwarder))
+            owner = supervisor if supervisor is not None else parent
+            owner.terminate()
+            owner.wait(timeout=5)
+            wait_for(lambda: not any(alive(pid) for pid in pids),
+                     'The adapter retained its transport after its owner exited', seconds=5)
+        finally:
+            if supervisor is not None:
+                supervisor.stdin.close()
+                supervisor.wait(timeout=5)
+            parent.stdin.close()
+            if parent.poll() is None:
+                parent.kill()
+                parent.wait()
+            for path in (adapter_pid, native_pid, root/'forwarder-pid'):
+                if path.exists() and path.stat().st_size:
+                    pid = int(path.read_text())
+                    if alive(pid):
+                        os.kill(pid, signal.SIGKILL)
+                path.unlink(missing_ok=True)
+
+
 class HostOutput:
     """Starts the host on a pseudo-terminal so its messages stay line-buffered and observable."""
 
