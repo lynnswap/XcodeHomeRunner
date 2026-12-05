@@ -1121,7 +1121,7 @@ struct HostPairingTests {
             return
         }
         #expect(inventory.runnerMacs?.map(\.name) == [shown.name, managed.name])
-        #expect(inventory.runnerMacs?.last?.slots == RunnerSlots(state: "paused", limit: 2))
+        #expect(inventory.runnerMacs?.last?.slots == RunnerSlots(state: "paused", limit: 2, active: 0, waiting: 0))
         await macs.restart(managed.id)
         #expect(settings.restartError == nil)
         try await waitUntil { restarts == 1 }
@@ -1540,7 +1540,9 @@ struct HostPairingTests {
             return
         }
         #expect(inventory.macs.isEmpty)
-        #expect(inventory.runnerMacs == [RunnerMacStatus(name: shown.name, slots: RunnerSlots(state: "available", available: 3, limit: 3))])
+        #expect(inventory.runnerMacs == [
+            RunnerMacStatus(name: shown.name, slots: RunnerSlots(state: "available", available: 3, limit: 3, active: 0, waiting: 0)),
+        ])
         let checkout = try await Checkout.containing(directory.appending(path: "App/Empty"))
         #expect(checkout.directory == "App/Empty")
         #expect(checkout.name == "Project")
@@ -1824,21 +1826,26 @@ struct HostPairingTests {
 
         try FileManager.default.createDirectory(at: storage.directory, withIntermediateDirectories: true)
         _ = try host.installation.initializeStorage()
-        let coordinator = try FileHandle(forUpdating: host.pool.directory.appending(path: "pool.lock"))
-        try #require(flock(coordinator.fileDescriptor, LOCK_EX | LOCK_NB) == 0)
-        let refresh = Task { await host.refreshPoolStatus() }
-        try await waitUntil { host.runnerSlots == .contended }
-        let updating = await host.readRunnerSlots()
-        #expect(updating.state == "unknown")
-        #expect(updating.available == nil)
-        #expect(updating.reason == "The execution pool is being updated.")
-        try coordinator.close()
-        await refresh.value
-        #expect(await host.readRunnerSlots().available == 1)
-        try await host.pool.withSlot {
-            let recovered = await host.readRunnerSlots()
-            #expect(recovered == RunnerSlots(state: "busy", limit: 1))
-            #expect(await MainActor.run { HostSettingsReport(host).runnerSlots } == recovered)
+        let pool = host.pool
+        try await pool.configureHosted(maximumConcurrentJobs: 2, macOSJobs: 3, checkJobs: 1)
+        try await pool.withSlot {
+            var waiters: [HostExecutionPool.WaitingJob] = []
+            for _ in 0..<12 { waiters.append(try await pool.enqueue(requestedAt: Date())) }
+            defer { withExtendedLifetime(waiters) {} }
+
+            let coordinator = try FileHandle(forUpdating: pool.directory.appending(path: "pool.lock"))
+            defer { try? coordinator.close() }
+            try #require(flock(coordinator.fileDescriptor, LOCK_EX | LOCK_NB) == 0)
+
+            await host.refreshPoolStatus()
+            let expected = RunnerSlots(state: "available", available: 4, limit: 6, active: 1, waiting: 12)
+            guard case .macs(let inventory) = try await HostLink.send(.macs(.listRunners), to: endpoint,
+                key: shown.pairing.symmetricKey, identity: shown.id.uuidString) else {
+                Issue.record("The host did not return its runner Macs.")
+                return
+            }
+            #expect(inventory.runnerMacs?.first?.slots == expected)
+            #expect(await MainActor.run { HostSettingsReport(host).runnerSlots } == expected)
         }
         await host.management.shutDown()
     }

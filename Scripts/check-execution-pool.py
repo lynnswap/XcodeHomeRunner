@@ -272,10 +272,10 @@ def main():
             assert status(unconfigured) == expected_status(3, 0)
 
             coordinator = unconfigured / "pool/pool.lock"
-            coordinator.chmod(0)
+            coordinator.chmod(0o400)
             try:
                 result = subprocess.run([str(executable), str(unconfigured), "status"], capture_output=True)
-                assert result.returncode != 0, "A coordinator open failure returned an empty status"
+                assert result.returncode != 0, "Status advertised capacity with a read-only coordinator"
             finally:
                 coordinator.chmod(0o600)
 

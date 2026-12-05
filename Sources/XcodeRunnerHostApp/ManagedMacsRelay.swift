@@ -30,38 +30,43 @@ enum ManagedMacsRequest: Codable, Sendable {
 
 /// A Mac's reported capacity for a new Xcode job. A job's Xcode and destination are checked at dispatch.
 struct RunnerSlots: Codable, Equatable, Sendable {
-    static let contended = Self(state: "unknown", available: nil, reason: "The execution pool is being updated.")
-
     let state: String
     let available: Int?
     let limit: Int?
+    let active: Int?
+    let waiting: Int?
     let reason: String?
 
-    init(state: String, available: Int? = 0, limit: Int? = nil, reason: String? = nil) {
+    init(state: String, available: Int? = 0, limit: Int? = nil, active: Int? = nil, waiting: Int? = nil, reason: String? = nil) {
         self.state = state
         self.available = available
         self.limit = limit
+        self.active = active
+        self.waiting = waiting
         self.reason = reason
     }
 
     init(pool: HostExecutionPool.Status?, additional: [HostExecutionPool.Status] = [], poolError: String?, storageError: String?) {
-        let limit = pool.map { $0.configuration.maximumConcurrentJobs + additional.reduce(0) { $0 + $1.configuration.maximumConcurrentJobs } }
+        let workloads = pool.map { [$0] + additional }
+        let limit = workloads?.reduce(0) { $0 + $1.configuration.maximumConcurrentJobs }
+        let active = workloads?.reduce(0) { $0 + $1.activeJobCount }
+        let waiting = workloads?.reduce(0) { $0 + $1.waitingJobCount }
         if let storageError {
-            self.init(state: "unavailable", limit: limit, reason: storageError)
-        } else if let pool, let limit {
-            let free = ([pool] + additional).reduce(0) { count, status in
+            self.init(state: "unavailable", limit: limit, active: active, waiting: waiting, reason: storageError)
+        } else if let workloads {
+            let free = workloads.reduce(0) { count, status in
                 count + max(0, max(0, status.configuration.maximumConcurrentJobs - status.activeJobCount) - status.waitingJobCount)
             }
-            self.init(state: free > 0 ? "available" : "busy", available: free, limit: limit)
+            self.init(state: free > 0 ? "available" : "busy", available: free, limit: limit, active: active, waiting: waiting)
         } else {
             self.init(state: "unknown", available: nil, reason: poolError ?? "No pool status.")
         }
     }
 
     @MainActor func forHost(_ host: HostSettingsModel) -> Self {
-        if host.isPaused { return Self(state: "paused", limit: limit) }
+        if host.isPaused { return Self(state: "paused", limit: limit, active: active, waiting: waiting) }
         if host.hostState != .running || host.activeStorageDirectory == nil {
-            return Self(state: "unavailable", limit: limit, reason: host.storageError ?? host.hostState.rawValue)
+            return Self(state: "unavailable", limit: limit, active: active, waiting: waiting, reason: host.storageError ?? host.hostState.rawValue)
         }
         return self
     }

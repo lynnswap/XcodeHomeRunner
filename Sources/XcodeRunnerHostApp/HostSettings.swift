@@ -864,23 +864,9 @@ final class HostSettingsModel: HostSettingsDisplay {
         refreshXcodes()
         refreshBuildService()
         do {
-            let status: HostExecutionPool.Status?
-            let observedSample = slotSampleID
-            do {
-                status = try await pool.status(waitForLock: false)
-            } catch let error as POSIXError where error.code == .EWOULDBLOCK {
-                // Invalidate a known slot count immediately, keeping any reported storage failure until it is checked.
-                if observedSample == slotSampleID, sampledSlots.state == "available" || sampledSlots.state == "busy" {
-                    sampledSlots = .contended
-                }
-                startRunnerSlotSample()
-                status = try await pool.status()
-            }
-            var additional: [String: HostExecutionPool.Status] = [:]
-            for kind in RunnerWorkload.allCases where kind != .simulator {
-                additional[kind.rawValue] = try await kind.pool(in: pool).status()
-            }
-            additionalPoolStatus = additional
+            var statuses = try await pool.workloadStatuses()
+            let status = statuses.removeValue(forKey: .simulator)
+            additionalPoolStatus = Dictionary(uniqueKeysWithValues: statuses.map { ($0.key.rawValue, $0.value) })
             poolStatus = status
             poolError = nil
             hasLoadedPoolStatus = true
@@ -896,10 +882,7 @@ final class HostSettingsModel: HostSettingsDisplay {
         startRunnerSlotSample()
     }
 
-    /// Inventory samples use a nonblocking pool read. Settings saves and runner registration use
-    /// the waiting read above and never consume a partial or contended inventory sample.
     private var sampledSlots = RunnerSlots(state: "unknown", available: nil, reason: "No runner slot report.")
-    @ObservationIgnored private var slotSampleID = UUID()
     @ObservationIgnored private var slotRead: Task<Void, Never>?
     @ObservationIgnored private var slotReaders: [UUID: AsyncStream<RunnerSlots>.Continuation] = [:]
 
@@ -937,17 +920,12 @@ final class HostSettingsModel: HostSettingsDisplay {
         slotRead = Task {
             let storageError = await readRunnerStorageError()
             do {
-                let status = try await pool.status(waitForLock: false)
-                var additional: [HostExecutionPool.Status] = []
-                for kind in RunnerWorkload.allCases where kind != .simulator {
-                    if let sample = try await kind.pool(in: pool).status(waitForLock: false) { additional.append(sample) }
-                }
-                sampledSlots = RunnerSlots(pool: status, additional: additional, poolError: nil, storageError: storageError)
+                var statuses = try await pool.workloadStatuses()
+                let status = statuses.removeValue(forKey: .simulator)
+                sampledSlots = RunnerSlots(pool: status, additional: Array(statuses.values), poolError: nil, storageError: storageError)
             } catch {
-                let reason = (error as? POSIXError)?.code == .EWOULDBLOCK ? RunnerSlots.contended.reason : error.localizedDescription
-                sampledSlots = RunnerSlots(pool: nil, poolError: reason, storageError: storageError)
+                sampledSlots = RunnerSlots(pool: nil, poolError: error.localizedDescription, storageError: storageError)
             }
-            slotSampleID = UUID()
             slotRead = nil
             for reader in slotReaders.values {
                 reader.yield(sampledSlots)
