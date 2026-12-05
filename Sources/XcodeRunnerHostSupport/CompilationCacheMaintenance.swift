@@ -277,20 +277,33 @@ package struct CompilationCacheMaintenance: Sendable {
     private func delete(in queue: Directory, namespace: String) throws {
         let device = try Directory.info(queue.fd).st_dev
         var deleted = 0
-        var failures: [String] = []
+        var failures = DeletionFailures()
         for name in try queue.directories() where UUID(uuidString: name)?.uuidString == name {
+            let previousFailures = failures.count
             do {
                 try withWatchdog("Deletion in \(namespace) has taken over five minutes (1 generation, \(name)).") {
-                    try name.withCString { try Directory.removeTree($0, in: queue.fd, device: device) }
+                    try name.withCString {
+                        try Directory.removeTree($0, in: queue.fd, device: device, failures: &failures)
+                    }
                 }
-                deleted += 1
             } catch {
-                failures.append("\(name): \(error.localizedDescription)")
+                failures.record(error)
             }
+            if failures.count == previousFailures { deleted += 1 }
         }
         if deleted > 0 { report("Deleted \(deleted) obsolete generation(s) in \(namespace).") }
-        if !failures.isEmpty {
-            report("Deletion in \(namespace) failed (\(failures.count) error(s)): \(failures.joined(separator: ", ")).")
+        if let first = failures.first {
+            report("Deletion in \(namespace) failed (\(failures.count) error(s)). First error: \(first.localizedDescription).")
+        }
+    }
+
+    private struct DeletionFailures {
+        private(set) var count = 0
+        private(set) var first: Error?
+
+        mutating func record(_ error: Error) {
+            count += 1
+            if first == nil { first = error }
         }
     }
 
@@ -378,7 +391,8 @@ package struct CompilationCacheMaintenance: Sendable {
 
         // Keep every lookup relative to an open parent and stream entries so a
         // flat generation with millions of files uses bounded memory.
-        static func removeTree(_ name: UnsafePointer<CChar>, in parent: Int32, device: dev_t) throws {
+        static func removeTree(_ name: UnsafePointer<CChar>, in parent: Int32, device: dev_t,
+                               failures: inout DeletionFailures) throws {
             let descriptor = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
             guard descriptor >= 0 else {
                 if errno == ENOENT { return }
@@ -387,13 +401,19 @@ package struct CompilationCacheMaintenance: Sendable {
             defer { close(descriptor) }
             let opened = try info(descriptor)
             guard opened.st_dev == device else { throw fileError("staged directory", code: EXDEV) }
+            let previousFailures = failures.count
             try withEntries(in: descriptor) { child, type in
-                if try isDirectory(child, type: type, in: descriptor) {
-                    try removeTree(child, in: descriptor, device: device)
-                } else if unlinkat(descriptor, child, 0) != 0, errno != ENOENT {
-                    throw fileError("staged entry")
+                do {
+                    if try isDirectory(child, type: type, in: descriptor) {
+                        try removeTree(child, in: descriptor, device: device, failures: &failures)
+                    } else if unlinkat(descriptor, child, 0) != 0, errno != ENOENT {
+                        throw fileError("staged entry")
+                    }
+                } catch {
+                    failures.record(error)
                 }
             }
+            guard failures.count == previousFailures else { return }
             var current = stat()
             if fstatat(parent, name, &current, AT_SYMLINK_NOFOLLOW) != 0 {
                 if errno == ENOENT { return }

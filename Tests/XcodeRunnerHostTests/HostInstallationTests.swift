@@ -83,19 +83,22 @@ struct HostInstallationTests {
         let staged = try #require(try files.contentsOfDirectory(at: queue, includingPropertiesForKeys: nil).first)
         let folder = staged.appending(path: "nested")
         try files.createDirectory(at: folder.appending(path: "empty"), withIntermediateDirectories: true)
-        let entry = folder.appending(path: "data")
-        try Data().write(to: entry)
+        let blocked = [folder.appending(path: "data"), folder.appending(path: "other-data")]
+        defer { for entry in blocked { _ = chflags(entry.path, 0) } }
+        for entry in blocked {
+            try Data().write(to: entry)
+            try #require(chflags(entry.path, UInt32(UF_IMMUTABLE)) == 0)
+        }
         let unrelated = root.appending(path: "unrelated")
         try files.createDirectory(at: unrelated, withIntermediateDirectories: false)
         let retained = unrelated.appending(path: "retained")
         try Data("retained".utf8).write(to: retained)
-        try files.createSymbolicLink(at: folder.appending(path: "link"), withDestinationURL: unrelated)
-        try #require(chflags(entry.path, UInt32(UF_IMMUTABLE)) == 0)
-        defer { _ = chflags(entry.path, 0) }
+        let link = folder.appending(path: "link")
+        try files.createSymbolicLink(at: link, withDestinationURL: unrelated)
         try maintenance.deleteStaged()
-        #expect(messages.withLock { $0.contains { $0.contains("Deletion in 101 failed (1 error") } })
-        #expect(files.fileExists(atPath: entry.path))
-        try #require(chflags(entry.path, 0) == 0)
+        #expect(messages.withLock { $0.contains { $0.contains("Deletion in 101 failed (2 error") } })
+        #expect(Set(try files.contentsOfDirectory(atPath: folder.path)) == Set(blocked.map(\.lastPathComponent)))
+        for entry in blocked { try #require(chflags(entry.path, 0) == 0) }
         try maintenance.deleteStaged()
         #expect(try files.contentsOfDirectory(atPath: queue.path).isEmpty)
         #expect(try String(contentsOf: retained, encoding: .utf8) == "retained")
