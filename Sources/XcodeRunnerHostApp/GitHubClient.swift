@@ -87,6 +87,7 @@ enum GitHubError: LocalizedError {
     case deviceAuthorizationExpired
     case notSignedIn
     case authenticationChanged
+    case queueAccessDenied(status: Int)
     case queueReadPaused(until: Date)
     case missingRunnerDownload
 
@@ -104,6 +105,8 @@ enum GitHubError: LocalizedError {
             "Sign in to GitHub to manage repository runners."
         case .authenticationChanged:
             "The GitHub account changed during this operation. Try again."
+        case .queueAccessDenied:
+            "GitHub denied access to workflow jobs. Check that the GitHub App installation has Actions: read."
         case .queueReadPaused(let until):
             "GitHub queue discovery paused until \(until.ISO8601Format()) to preserve API capacity for runner authorization."
         case .missingRunnerDownload:
@@ -133,15 +136,23 @@ struct GitHubClient: Sendable {
             }
         }
 
-        func read(_ request: URLRequest, repository: Int, transport: @escaping Transport) async throws -> (Data, URLResponse) {
+        func read(_ request: URLRequest, repository: Int, timeline: GitHubJobTimeline?,
+                  transport: @escaping Transport) async throws -> (Data, HTTPURLResponse) {
             let previous = tail
             let page = Task {
                 await previous?.value
                 try Task.checkCancellation()
                 guard now() >= resumeAfter else { throw GitHubError.queueReadPaused(until: resumeAfter) }
-                let result = try await transport(request)
-                if let response = result.1 as? HTTPURLResponse { try observe(response, data: result.0, repository: repository) }
-                return result
+                var entry = GitHubJobTimeline.Entry(event: .queueRead, workload: "all", repositoryID: repository)
+                entry.queueReadResult = .failed
+                defer { timeline?.record(entry) }
+                let (data, rawResponse) = try await transport(request)
+                guard let response = rawResponse as? HTTPURLResponse else { throw GitHubError.invalidResponse }
+                entry.httpStatus = response.statusCode
+                if response.statusCode == 304 { entry.queueReadResult = .unchanged }
+                else if (200..<300).contains(response.statusCode) { entry.queueReadResult = .fetched }
+                try observe(response, data: data, repository: repository)
+                return (data, response)
             }
             tail = Task { _ = await page.result }
             return try await withTaskCancellationHandler { try await page.value } onCancel: { page.cancel() }
@@ -151,7 +162,7 @@ struct GitHubClient: Sendable {
             let remaining = response.value(forHTTPHeaderField: "X-RateLimit-Remaining").flatMap(Int.init)
             let reset = response.value(forHTTPHeaderField: "X-RateLimit-Reset").flatMap(TimeInterval.init)
             let limit = response.value(forHTTPHeaderField: "X-RateLimit-Limit").flatMap(Int.init)
-            if let remaining, let reset, remaining == 0 || limit.map({ remaining <= $0 / 2 }) == true {
+            if let remaining, let reset, remaining == 0 || limit.map({ remaining <= $0 / 10 }) == true {
                 resumeAfter = max(resumeAfter, Date(timeIntervalSince1970: reset))
             }
             guard response.statusCode == 403 || response.statusCode == 429 else { return }
@@ -206,7 +217,13 @@ struct GitHubClient: Sendable {
         }
     }
 
-    func queuedJobs(repositoryID: Int, accessToken: String, quota: QueueQuota) async throws -> [GitHubQueuedJob] {
+    struct QueueSnapshot: Sendable {
+        var jobs: [GitHubQueuedJob] = []
+        fileprivate var pages: [URL: Page] = [:]
+    }
+
+    func queuedJobs(repositoryID: Int, accessToken: String, quota: QueueQuota,
+                    previous: QueueSnapshot = .init(), timeline: GitHubJobTimeline? = nil) async throws -> QueueSnapshot {
         struct Run: Decodable {
             let id: Int64
             let created_at: Date
@@ -225,21 +242,29 @@ struct GitHubClient: Sendable {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         let path = "repositories/\(repositoryID)/actions/runs"
+        let source = QueueSource(quota: quota, repository: repositoryID, timeline: timeline, pages: previous.pages)
+        var snapshot = QueueSnapshot()
         var runs: [Int64: Run] = [:]
         // An active run can already have completed siblings, or jobs waiting on an environment or concurrency group.
         for status in ["queued", "in_progress", "pending", "waiting", "requested"] {
-            let page = try await pages(path: path, accessToken: accessToken, quota: (quota, repositoryID), query: [
-                URLQueryItem(name: "status", value: status), URLQueryItem(name: "exclude_pull_requests", value: "true")
-            ]) { try decoder.decode(Runs.self, from: $0).workflow_runs }
-            for run in page { runs[run.id] = run }
+            do {
+                let active = try await pages(path: path, accessToken: accessToken, query: [
+                    URLQueryItem(name: "status", value: status), URLQueryItem(name: "exclude_pull_requests", value: "true")
+                ], source: source, saving: &snapshot.pages) { try decoder.decode(Runs.self, from: $0).workflow_runs }
+                for run in active { runs[run.id] = run }
+            } catch GitHubError.response(let code, _) where code == 403 || code == 404 {
+                throw GitHubError.queueAccessDenied(status: code)
+            }
         }
-        var result: [GitHubQueuedJob] = []
         for run in runs.values {
             let jobs: [Job]
             do {
-                jobs = try await pages(path: path + "/\(run.id)/attempts/\(run.run_attempt)/jobs", accessToken: accessToken, quota: (quota, repositoryID)) {
+                jobs = try await pages(path: path + "/\(run.id)/attempts/\(run.run_attempt)/jobs", accessToken: accessToken,
+                                       source: source, saving: &snapshot.pages) {
                     try decoder.decode(Jobs.self, from: $0).jobs
                 }
+            } catch GitHubError.response(status: 403, message: _) {
+                throw GitHubError.queueAccessDenied(status: 403)
             } catch GitHubError.response(status: 404, message: _) {
                 // A run can disappear between listing it and reading its jobs.
                 continue
@@ -247,12 +272,13 @@ struct GitHubClient: Sendable {
             let requested = run.run_attempt == 1 ? run.created_at : run.run_started_at
             for job in jobs where job.status == "queued" {
                 guard let labels = job.labels, !labels.isEmpty else { continue }
-                result.append(.init(id: job.id, runID: run.id, requestedAt: requested ?? job.created_at ?? run.created_at,
-                                    queuedAt: job.created_at, labels: labels, name: job.name))
+                snapshot.jobs.append(.init(id: job.id, runID: run.id, requestedAt: requested ?? job.created_at ?? run.created_at,
+                                           queuedAt: job.created_at, labels: labels, name: job.name))
             }
         }
         await quota.finishedRead(in: repositoryID)
-        return result.sorted(by: GitHubQueuedJob.oldestFirst)
+        snapshot.jobs.sort(by: GitHubQueuedJob.oldestFirst)
+        return snapshot
     }
 
     func removeJobScaleSet(_ name: String, in repository: GitHubRepository, accessToken: String) async throws {
@@ -411,19 +437,64 @@ struct GitHubClient: Sendable {
         ])
     }
 
-    private typealias QueuePage = (account: QueueQuota, repository: Int)
+    fileprivate struct Page: Sendable {
+        let data: Data
+        let next: Bool
+        let etag: String?
+
+        init(data: Data, response: HTTPURLResponse) {
+            self.data = data
+            next = response.value(forHTTPHeaderField: "Link")?.contains("rel=\"next\"") == true
+            etag = response.value(forHTTPHeaderField: "ETag")
+        }
+    }
+
+    private struct QueueSource {
+        let quota: QueueQuota
+        let repository: Int
+        let timeline: GitHubJobTimeline?
+        let pages: [URL: Page]
+    }
 
     private func pages<Element: Sendable>(
-        path: String, accessToken: String, quota: QueuePage? = nil, query: [URLQueryItem] = [], decode: (Data) throws -> [Element]
+        path: String, accessToken: String, decode: (Data) throws -> [Element]
+    ) async throws -> [Element] {
+        var unused: [URL: Page] = [:]
+        return try await pages(path: path, accessToken: accessToken, source: nil, saving: &unused, decode: decode)
+    }
+
+    private func pages<Element: Sendable>(
+        path: String, accessToken: String, query: [URLQueryItem] = [], source: QueueSource?, saving: inout [URL: Page],
+        decode: (Data) throws -> [Element]
     ) async throws -> [Element] {
         var all: [Element] = []
         var page = 1
         while true {
             var components = URLComponents(url: URL(string: "https://api.github.com/")!.appending(path: path), resolvingAgainstBaseURL: false)!
             components.queryItems = query + [URLQueryItem(name: "per_page", value: "100"), URLQueryItem(name: "page", value: String(page))]
-            let (data, response) = try await request(apiRequest(url: components.url!, accessToken: accessToken), quota: quota)
-            all.append(contentsOf: try decode(data))
-            guard response.value(forHTTPHeaderField: "Link")?.contains("rel=\"next\"") == true else { return all }
+            let url = components.url!
+            var request = apiRequest(url: url, accessToken: accessToken)
+            let result: Page
+            if let source {
+                // Keep the validator, body and pagination together, including when a 304 has no Link header.
+                let cached = source.pages[url]
+                request.cachePolicy = .reloadIgnoringLocalCacheData
+                request.setValue(cached?.etag, forHTTPHeaderField: "If-None-Match")
+                let (data, response) = try await source.quota.read(request, repository: source.repository,
+                                                                 timeline: source.timeline, transport: transport)
+                if response.statusCode == 304, let cached {
+                    result = cached
+                } else {
+                    try checkStatus(response, data: data)
+                    result = Page(data: data, response: response)
+                }
+                if result.etag != nil { saving[url] = result }
+            } else {
+                let (data, response) = try await self.request(request)
+                result = Page(data: data, response: response)
+            }
+            all.append(contentsOf: try decode(result.data))
+            guard result.next else { return all }
             page += 1
         }
     }
@@ -460,15 +531,18 @@ struct GitHubClient: Sendable {
 
     private struct Failure: Decodable { let message: String }
 
-    private func request(_ request: URLRequest, quota: QueuePage? = nil) async throws -> (Data, HTTPURLResponse) {
-        let (data, response) = if let quota { try await quota.account.read(request, repository: quota.repository, transport: transport) }
-            else { try await transport(request) }
+    private func request(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        let (data, response) = try await transport(request)
         guard let response = response as? HTTPURLResponse else { throw GitHubError.invalidResponse }
+        try checkStatus(response, data: data)
+        return (data, response)
+    }
+
+    private func checkStatus(_ response: HTTPURLResponse, data: Data) throws {
         guard (200..<300).contains(response.statusCode) else {
             let message = (try? JSONDecoder().decode(Failure.self, from: data).message) ?? HTTPURLResponse.localizedString(forStatusCode: response.statusCode)
             throw GitHubError.response(status: response.statusCode, message: message)
         }
-        return (data, response)
     }
 }
 

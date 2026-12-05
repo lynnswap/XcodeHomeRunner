@@ -556,6 +556,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
             ])
         }
         super.init()
+        settings.github.queueTimeline = githubTimeline
         settings.github.enablePackageAccess(on: installation)
         if settingsService {
             settingsServer = HostSettingsServer(settings: settings)
@@ -733,8 +734,9 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
                 queueReads[repository] = nil
             }
             do {
-                guard case .queuedJobs(let jobs) = try await settings.github.runnerAdmission(repositoryID: repository, access: .queuedJobs)
+                guard case .queuedJobs(let jobs, let refreshAfter) = try await settings.github.runnerAdmission(repositoryID: repository, access: .queuedJobs)
                 else { throw HostLinkError.unexpectedReply }
+                if let refreshAfter { delay = min(delay, .seconds(refreshAfter)) }
                 let previous = Set((githubCapacity.values.first?.queues[repository] ?? []).map(\.id))
                 for job in jobs where !previous.contains(job.id) {
                     githubTimeline.record(.init(event: .queueObserved, workload: "all", repositoryID: repository,
@@ -746,6 +748,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
                 for capacity in githubCapacity.values { capacity.queues[repository] = nil }
                 var entry = GitHubJobTimeline.Entry(event: .queueUnavailable, workload: "all", repositoryID: repository)
                 if case GitHubError.response(let status, _) = error { entry.httpStatus = status }
+                if case GitHubError.queueAccessDenied(let status) = error { entry.httpStatus = status }
                 if case GitHubError.queueReadPaused(let until) = error {
                     // The manager owns the quota. Check for an account switch at the normal cadence.
                     delay = min(delay, .seconds(max(0, until.timeIntervalSinceNow)))
