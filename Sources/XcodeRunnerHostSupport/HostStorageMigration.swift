@@ -122,6 +122,16 @@ extension HostInstallation {
             }
         }
         let registrations = try hostedRegistrationBackups(storage: source, changingStorage: true)
+        // Runners stay in their folder when the storage changes. A target that shares a runner folder with
+        // earlier storage would leave the host with runners it cannot start, so refuse it before the commit.
+        let targetRunners = runnersRoot(for: target)
+        if targetRunners.path(percentEncoded: false) != runnersRoot(for: source).path(percentEncoded: false) {
+            do { _ = try hostedRegistrationBackups(storage: target) } catch {
+                throw StorageMigrationError(
+                    "\(targetRunners.path(percentEncoded: false)) holds runners from earlier storage. "
+                        + "Remove them before choosing this folder. \(error.localizedDescription)")
+            }
+        }
         let physicalSources = try sourceDirectories.map { try copySource(at: $0)?.directory }
         let runnerWorkCopies = try registrations.compactMap { registration -> (name: String, source: URL)? in
             let name = registration.file.deletingLastPathComponent().lastPathComponent

@@ -334,6 +334,20 @@ struct HostStorageMigrationTests {
         #expect(updated["workFolder"] as? String == newWork.path(percentEncoded: false))
     }
 
+    @Test func runnersLeftInTheWhitespaceFolderStopALaterChangeBeforeItCommits() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let installation = HostInstallation(homeDirectory: root.appending(path: "Home"))
+        let source = try installation.initializeStorage()
+        _ = try runner("runner-one", installation: installation, storage: source)
+        let selected = try await choose(root.appending(path: "Selected"), installation: installation)
+        #expect(try await installation.prepareStorageForLaunch().directory == selected)
+        _ = try await choose(root.appending(path: "With space"), installation: installation)
+        let error = await #expect(throws: (any Error).self) { try await installation.prepareStorageForLaunch() }
+        #expect(error?.localizedDescription.contains("holds runners from earlier storage") == true)
+        #expect(try installation.storage()?.directory == selected)
+    }
+
     @Test func destinationCollisionPreservesFilesAndCanBeResolvedByAnotherSelection() async throws {
         let (root, installation, source) = try fixture()
         defer { try? FileManager.default.removeItem(at: root) }
