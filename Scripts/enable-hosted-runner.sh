@@ -16,16 +16,10 @@ expected = os.path.realpath(os.path.join(json.loads(sys.argv[1])['workDirectory'
 if not isinstance(registered, str) or not os.path.isabs(registered) or os.path.realpath(registered) != expected:
     raise SystemExit(f"Runner work folder does not match the current host storage. Reconfigure this runner with --work '{expected}' before enabling it.")
 PY
-    # The host starts runners in its runners folder, and moves those in the legacy folder there when it starts.
+    # The host starts only the runners in its runners folder.
     runners_root=$(python3 -c 'import json, os, sys; print(os.path.realpath(json.load(sys.stdin)["runnersRoot"]))' <<< "$layout")
-    legacy_root=$(cd "$HOME/Library/XcodeRunnerKit/runners" 2>/dev/null && pwd -P || true)
-    parent=$(cd .. && pwd -P)
-    if [[ "$parent" != "$runners_root" && "$parent" != "$legacy_root" ]]; then
+    if [[ "$(cd .. && pwd -P)" != "$runners_root" ]]; then
         echo "The host only starts runners in $runners_root. Install this runner there before enabling it." >&2
-        exit 1
-    fi
-    if [[ "$parent" != "$runners_root" && -e "$runners_root/$(basename "$PWD")" ]]; then
-        echo "$runners_root already has a runner named $(basename "$PWD"), so the host cannot move this one there." >&2
         exit 1
     fi
     install -m 755 bin/runsvc.sh runsvc.sh.new
@@ -46,11 +40,7 @@ PY
     fi
     mv runsvc.sh.new runsvc.sh
     touch .xcode-runner-host
-    if [[ "$parent" == "$runners_root" ]]; then
-        printf 'Opted in %s; the common host discovers it within two seconds.\n' "$PWD"
-    else
-        printf 'Opted in %s; restart the host to move it to %s and start it.\n' "$PWD" "$runners_root"
-    fi
+    printf 'Opted in %s; the common host discovers it within two seconds.\n' "$PWD"
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

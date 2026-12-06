@@ -503,9 +503,6 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
     private let logs: URL
     private let githubTimeline: GitHubJobTimeline
     private let lockDescriptor: Int32
-    /// Hosts before the storage runner folder, and their runner services, hold the lock beside the legacy
-    /// runners. Stop holding it once no Mac runs such a host, with the installer's legacy lock.
-    private var legacyLockDescriptor: Int32
     private let executable: URL
     private let installation: HostInstallation
     private var environment: [String: String] = [:]
@@ -582,17 +579,6 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
                 NSLocalizedDescriptionKey: "Another runner host already uses \(installation.hostRoot.path(percentEncoded: false))."
             ])
         }
-        // Create the lock only beside existing runners, so that the host leaves no legacy folder behind.
-        let legacyLock = installation.legacyRunnersRoot.appending(path: ".xcode-runner-host.lock")
-        legacyLockDescriptor = open(legacyLock.path(percentEncoded: false), O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
-        if legacyLockDescriptor >= 0, flock(legacyLockDescriptor, LOCK_EX | LOCK_NB) != 0 {
-            let code = errno
-            close(legacyLockDescriptor)
-            close(lockDescriptor)
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(code), userInfo: [
-                NSLocalizedDescriptionKey: "An earlier runner host still manages \(installation.legacyRunnersRoot.path(percentEncoded: false))."
-            ])
-        }
         super.init()
         settings.github.queueTimeline = githubTimeline
         settings.github.enablePackageAccess(on: installation)
@@ -608,10 +594,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
         }
     }
 
-    deinit {
-        close(lockDescriptor)
-        if legacyLockDescriptor >= 0 { close(legacyLockDescriptor) }
-    }
+    deinit { close(lockDescriptor) }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         installStatusItem()
@@ -639,7 +622,6 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
                 let storage = try await waitForStorageForLaunch()
                 try Task.checkCancellation()
                 environment = installation.environment(for: storage, hostExecutable: executable)
-                try holdLegacyLockIfRunnersStayThere(storage)
                 root = installation.runnersRoot(for: storage).resolvingSymlinksInPath()
                 settings.storageDidBecomeAvailable(storage)
                 settings.hostState = .running
@@ -769,24 +751,6 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
             }
         }
         print("Runner host started for \(installation.hostRoot.path(percentEncoded: false)).")
-    }
-
-    /// Earlier hosts also start the runners in the legacy folder, so hold their lock while this host's
-    /// runners live there, even if the folder did not exist when the host started.
-    private func holdLegacyLockIfRunnersStayThere(_ storage: HostInstallation.Storage) throws {
-        guard legacyLockDescriptor < 0, installation.runnersRoot(for: storage) == installation.legacyRunnersRoot else { return }
-        try FileManager.default.createDirectory(at: installation.legacyRunnersRoot, withIntermediateDirectories: true)
-        let lock = installation.legacyRunnersRoot.appending(path: ".xcode-runner-host.lock")
-        let descriptor = open(lock.path(percentEncoded: false), O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
-        guard descriptor >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
-        guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else {
-            let code = errno
-            close(descriptor)
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(code), userInfo: [
-                NSLocalizedDescriptionKey: "An earlier runner host still manages \(installation.legacyRunnersRoot.path(percentEncoded: false))."
-            ])
-        }
-        legacyLockDescriptor = descriptor
     }
 
     private func waitForStorageForLaunch() async throws -> HostInstallation.Storage {

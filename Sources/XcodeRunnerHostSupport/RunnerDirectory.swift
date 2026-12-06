@@ -23,8 +23,6 @@ package struct RunnerDirectory: Sendable, Hashable {
     package func hasIndividualService() throws -> Bool { try itemExists(".service") }
     /// Whether the official runner saved its registration settings.
     package func hasRegistration() throws -> Bool { try itemExists(".runner") }
-    /// Whether the host moved this runner to another folder and could not remove this one yet.
-    package func isRelocated() throws -> Bool { try itemExists(".xcode-runner-relocated") }
     /// Whether the registration was removed from GitHub, so the host stops the service and deletes the folder.
     package func isRemoved() throws -> Bool { try itemExists(".xcode-runner-removed") }
 

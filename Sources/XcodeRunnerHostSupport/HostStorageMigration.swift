@@ -1,12 +1,9 @@
 import Darwin
 import Foundation
-import OSLog
 
 extension HostInstallation {
     private var requestedStorageRecord: URL { hostRoot.appending(path: "requested-storage-directory") }
     private var migrationRecord: URL { hostRoot.appending(path: "storage-migration.json") }
-    /// Runner folders of earlier storage that still hold moved runners the host could not remove.
-    private var runnerCleanupRecord: URL { hostRoot.appending(path: "runner-cleanup.json") }
 
     package func requestedStorageDirectory() throws -> URL? {
         let data: Data
@@ -81,18 +78,11 @@ extension HostInstallation {
         }
         try Task.checkCancellation()
         if let active, let requested, requested != active.directory {
-            // A storage change rewrites the registrations where the active storage keeps them.
-            try active.requireAvailableParent()
-            try relocateRunners(from: legacyRunnersRoot, to: runnersRoot(for: active))
             let migrated = try migrateStorage(from: active, to: requested)
-            removeLeftRunners(movedTo: runnersRoot(for: migrated))
             try validateHostedWorkDirectories(storage: migrated)
             return migrated
         }
         let prepared = try prepareStorageDirectory(at: active == nil ? requested : nil, creatingParent: requested == nil)
-        // Earlier versions kept every runner in the legacy folder.
-        try relocateRunners(from: legacyRunnersRoot, to: runnersRoot(for: prepared))
-        removeLeftRunners(movedTo: runnersRoot(for: prepared))
         try validateHostedWorkDirectories(storage: prepared)
         return prepared
     }
@@ -131,28 +121,17 @@ extension HostInstallation {
                 throw StorageMigrationError("The chosen folder already contains \(name). Choose a different folder so existing files are preserved.")
             }
         }
-        // Runners move after the commit, so check now that they can.
-        let sourceRunners = runnersRoot(for: source)
+        let registrations = try hostedRegistrationBackups(storage: source, changingStorage: true)
+        // Runners stay in their folder when the storage changes. A target that shares a runner folder with
+        // earlier storage would leave the host with runners it cannot start, so refuse it before the commit.
         let targetRunners = runnersRoot(for: target)
-        if try !Self.isSameDirectory(targetRunners, sourceRunners) {
-            // Moving a runner would take a storage folder inside it along.
-            let installations = normalizedPathComponents(of: sourceRunners)
-            if try [target.directory, targetRunners].contains(where: { normalizedPathComponents(of: $0).starts(with: installations) }) {
-                throw StorageMigrationError("The chosen folder is inside the runner installations. Choose a different folder.")
-            }
-            // The host would start runners that it finds there, so it must accept them before the commit.
-            let existing = try RunnerDirectory.scan(targetRunners)
-            if let unreadable = existing.unreadable.first { throw unreadable.error }
-            if try !Self.managedRunners(in: existing).isEmpty {
-                throw StorageMigrationError("\(targetRunners.path(percentEncoded: false)) already contains runner installations. Choose a different folder so existing files are preserved.")
-            }
-            // Ask the destination volume, which may compare names without case.
-            for runner in try Self.managedRunners(in: RunnerDirectory.scan(sourceRunners))
-            where try migrationItemExists(at: targetRunners.appending(path: runner.name)) {
-                throw StorageMigrationError("\(targetRunners.path(percentEncoded: false)) already contains \(runner.name). Choose a different folder so existing files are preserved.")
+        if targetRunners.path(percentEncoded: false) != runnersRoot(for: source).path(percentEncoded: false) {
+            do { _ = try hostedRegistrationBackups(storage: target) } catch {
+                throw StorageMigrationError(
+                    "\(targetRunners.path(percentEncoded: false)) holds runners from earlier storage. "
+                        + "Remove them before choosing this folder. \(error.localizedDescription)")
             }
         }
-        let registrations = try hostedRegistrationBackups(storage: source, changingStorage: true)
         let physicalSources = try sourceDirectories.map { try copySource(at: $0)?.directory }
         let runnerWorkCopies = try registrations.compactMap { registration -> (name: String, source: URL)? in
             let name = registration.file.deletingLastPathComponent().lastPathComponent
@@ -341,7 +320,7 @@ extension HostInstallation {
             } catch { failures.append(error.localizedDescription) }
         }
         do {
-            if try migrationItemExists(at: journal.staging) { try removeTreeMakingDirectoriesWritable(at: journal.staging) }
+            if try migrationItemExists(at: journal.staging) { try removeOwnedCopy(at: journal.staging) }
         } catch { failures.append(error.localizedDescription) }
         do { try Storage(directory: journal.target).requireAvailableParent() }
         catch { failures.append(error.localizedDescription) }
@@ -372,8 +351,7 @@ extension HostInstallation {
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile { return false }
     }
 
-    /// Removes a copied tree, including folders that the copy left without write permission.
-    func removeTreeMakingDirectoriesWritable(at directory: URL) throws {
+    private func removeOwnedCopy(at directory: URL) throws {
         let manager = FileManager.default
         func makeDirectoriesRemovable(at location: URL) throws {
             let values = try location.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey])
@@ -392,9 +370,6 @@ extension HostInstallation {
     }
 
     private func cleanCommittedMigration(_ journal: MigrationJournal) throws {
-        // Wait for the new storage rather than recreating its folder on the parent volume.
-        let target = Storage(directory: journal.target)
-        try target.requireAvailableParent()
         for name in journal.directoryNames {
             let token = journal.target.appending(path: name).appending(path: journal.ownershipName)
             do { try FileManager.default.removeItem(at: token) }
@@ -403,59 +378,8 @@ extension HostInstallation {
         if try migrationItemExists(at: journal.staging) {
             try FileManager.default.removeItem(at: journal.staging)
         }
-        // Runners keep the previous storage until the new one is committed, and move before runner
-        // services start. A missing folder would look empty, so wait for the previous storage.
-        let source = Storage(directory: journal.source)
-        let sourceRunners = runnersRoot(for: source)
-        if sourceRunners.path != legacyRunnersRoot.path { try source.requireAvailableParent() }
-        if try relocateRunners(from: sourceRunners, to: runnersRoot(for: target)) > 0, sourceRunners.path != legacyRunnersRoot.path {
-            // Every launch moves runners out of the legacy folder, so only other folders need a record.
-            var pending = try leftRunnerFolders()
-            if !pending.contains(sourceRunners) {
-                pending.append(sourceRunners)
-                try JSONEncoder().encode(pending).write(to: runnerCleanupRecord, options: .atomic)
-            }
-        }
+        try Storage(directory: journal.target).requireAvailableParent()
         try FileManager.default.removeItem(at: migrationRecord)
-    }
-
-    private func leftRunnerFolders() throws -> [URL] {
-        do { return try JSONDecoder().decode([URL].self, from: Data(contentsOf: runnerCleanupRecord)) }
-        catch let error as CocoaError where error.code == .fileReadNoSuchFile { return [] }
-    }
-
-    /// Removes moved runners left in earlier storage folders that are available. The runners themselves
-    /// are already in `destination`, so a failure here does not hold up the launch.
-    private func removeLeftRunners(movedTo destination: URL) {
-        let logger = Logger(subsystem: "lynnpd.xcodehomerunner", category: "Storage")
-        do {
-            let pending = try leftRunnerFolders()
-            guard !pending.isEmpty else { return }
-            var remaining: [URL] = []
-            for folder in pending {
-                // A folder whose storage is disconnected is retried when the storage returns.
-                guard (try? Storage(directory: folder.deletingLastPathComponent()).requireAvailableParent()) != nil else {
-                    remaining.append(folder)
-                    continue
-                }
-                do {
-                    if try relocateRunners(from: folder, to: destination, movingRunners: false) > 0 { remaining.append(folder) }
-                } catch {
-                    remaining.append(folder)
-                    logger.error("""
-                        Could not remove moved runners from \(folder.path(percentEncoded: false), privacy: .public) \
-                        (1 error, retried at the next launch): \(error.localizedDescription, privacy: .public)
-                        """)
-                }
-            }
-            if remaining.isEmpty { try FileManager.default.removeItem(at: runnerCleanupRecord) }
-            else if remaining != pending { try JSONEncoder().encode(remaining).write(to: runnerCleanupRecord, options: .atomic) }
-        } catch {
-            logger.error("""
-                Could not update the record of moved runners to remove (1 error, retried at the next launch): \
-                \(error.localizedDescription, privacy: .public)
-                """)
-        }
     }
 }
 
