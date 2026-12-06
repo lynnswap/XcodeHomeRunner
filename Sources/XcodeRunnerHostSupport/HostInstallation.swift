@@ -75,14 +75,51 @@ package struct HostInstallation: Sendable {
     package static let defaultMaximumConcurrentJobs = 4
 
     package var hostRoot: URL { homeDirectory.appending(path: "Library/Application Support/XcodeRunnerKit") }
-    package var runnersRoot: URL { homeDirectory.appending(path: "Library/XcodeRunnerKit/runners") }
+    /// Runner installations of storage folders whose path contains whitespace, and those of earlier versions until the host moves them.
+    package var legacyRunnersRoot: URL { homeDirectory.appending(path: "Library/XcodeRunnerKit/runners") }
     package var toolsDirectory: URL { hostRoot.appending(path: "bin") }
     package var poolDirectory: URL { Self.poolDirectory(hostRoot: hostRoot) }
     package var logsDirectory: URL { hostRoot.appending(path: "logs/runners") }
     package var applicationsDirectory: URL { homeDirectory.appending(path: "Applications") }
+    /// The running host and its runner service helpers hold this lock. It stays outside storage,
+    /// so that the host can own its runners while it waits for a storage volume.
+    package var ownershipLock: URL { hostRoot.appending(path: "runner-host.lock") }
+    /// The storage that the host uses when none was chosen.
+    package var defaultStorageDirectory: URL { hostRoot.appending(path: "Storage") }
 
+    /// Where the runner installations of a storage live.
+    ///
+    /// The storage folder holds them with the other job data. The official runner cannot run from a
+    /// path that contains whitespace, so the runners of such a folder, including the default storage in
+    /// Application Support, stay in the legacy folder.
+    ///
+    /// The storage record holds the physical path, so this reads nothing from the storage volume.
+    package func runnersRoot(for storage: Storage) -> URL {
+        storage.directory.path(percentEncoded: false).contains(where: \.isWhitespace) ? legacyRunnersRoot : storage.runnersDirectory
+    }
+
+    /// The runner installations of the saved storage, or the legacy folder before storage is configured.
+    package func runnersRoot() throws -> URL {
+        try storage().map(runnersRoot(for:)) ?? legacyRunnersRoot
+    }
+
+    /// The runner folders of the saved storage.
     package func runnerDirectories() throws -> RunnerDirectoryScan {
-        try RunnerDirectory.scan(runnersRoot)
+        try storage().map(runnerDirectories(for:)) ?? RunnerDirectory.scan(legacyRunnersRoot)
+    }
+
+    /// The runner folders of a storage, followed by those that stay in the legacy folder when the others
+    /// move to the storage. See `relocateRunners(from:to:)`.
+    package func runnerDirectories(for storage: Storage) throws -> RunnerDirectoryScan {
+        let root = runnersRoot(for: storage)
+        var scan = try RunnerDirectory.scan(root)
+        guard try !Self.isSameDirectory(root, legacyRunnersRoot) else { return scan }
+        let legacy = try RunnerDirectory.scan(legacyRunnersRoot)
+        // A moved runner whose previous folder remains is listed once, from the storage.
+        scan.directories += try legacy.directories.filter { try !$0.isRelocated() }
+        scan.unreadable += legacy.unreadable
+        scan.otherEntries += legacy.otherEntries
+        return scan
     }
     private var storageRecord: URL { hostRoot.appending(path: "storage-directory") }
     private var buildServiceRecord: URL { hostRoot.appending(path: "build-service-path") }
@@ -241,6 +278,8 @@ package struct HostInstallation: Sendable {
         package var workDirectory: URL { directory.appending(path: "Work") }
         package var compilationCacheDirectory: URL { directory.appending(path: "CompilationCache") }
         package var buildDirectory: URL { directory.appending(path: "Build") }
+        /// Runner installations, unless the path contains whitespace. See `HostInstallation.runnersRoot(for:)`.
+        package var runnersDirectory: URL { directory.appending(path: "Runners") }
 
         package func requireMatchingDirectory(_ requested: URL) throws {
             let requested = requested.standardizedFileURL
@@ -299,7 +338,7 @@ package struct HostInstallation: Sendable {
             try existing.prepare(creatingParent: false)
             return existing
         }
-        return try commitStorageDirectory(directory ?? hostRoot.appending(path: "Storage"), creatingParent: creatingParent)
+        return try commitStorageDirectory(directory ?? defaultStorageDirectory, creatingParent: creatingParent)
     }
 
     // The host commits this active location only after its startup migration succeeds.

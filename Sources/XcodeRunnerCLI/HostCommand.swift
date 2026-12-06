@@ -139,7 +139,7 @@ struct Host: AsyncParsableCommand {
         }
 
         struct Configure: AsyncParsableCommand {
-            @Option(help: "Parent directory for Work, CompilationCache, and Build. Omit to use the managed default.")
+            @Option(help: "Parent directory for job data and runner installations. Omit to use the managed default.")
             var directory: String?
             @Flag var json = false
 
@@ -249,7 +249,7 @@ private struct HostStorageStatus: Encodable {
     init(_ installation: HostInstallation, storage: HostInstallation.Storage?, macName: String?) {
         self.macName = macName
         hostRoot = installation.hostRoot.path(percentEncoded: false)
-        runnersRoot = installation.runnersRoot.path(percentEncoded: false)
+        runnersRoot = (storage.map(installation.runnersRoot(for:)) ?? installation.legacyRunnersRoot).path(percentEncoded: false)
         toolsDirectory = installation.toolsDirectory.path(percentEncoded: false)
         poolDirectory = installation.poolDirectory.path(percentEncoded: false)
         logsDirectory = installation.logsDirectory.path(percentEncoded: false)

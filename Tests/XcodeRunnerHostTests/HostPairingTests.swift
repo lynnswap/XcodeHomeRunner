@@ -525,10 +525,10 @@ struct HostPairingTests {
         try await managed.pool.configure(maximumConcurrentJobs: 1)
         await managed.refreshPoolStatus()
         let newRunner = RunnerProvisioner.runnerName(hostName: "Managed Mac", repository: repository, slot: 1)
-        let newRunnerFolder = managed.installation.runnersRoot.appending(path: newRunner)
+        let newRunnerFolder = try managed.installation.runnersRoot().appending(path: newRunner)
 
         let installation = HostInstallation(homeDirectory: root.appending(path: "Manager"))
-        let existing = installation.runnersRoot.appending(path: "existing")
+        let existing = try installation.runnersRoot().appending(path: "existing")
         try FileManager.default.createDirectory(at: existing, withIntermediateDirectories: true)
         try Data(#"{"agentId":1,"agentName":"existing","gitHubUrl":"https://github.com/owner/Project"}"#.utf8)
             .write(to: existing.appending(path: ".runner"))
@@ -1591,7 +1591,7 @@ struct HostPairingTests {
         """.utf8).write(to: directory.appending(path: "ci.yml"))
 
         let name = "dashboard-xcode-runnerkit-checks-slot-0"
-        let registration = host.installation.runnersRoot.appending(path: "legacy")
+        let registration = try host.installation.runnersRoot().appending(path: "legacy")
         try FileManager.default.createDirectory(at: registration, withIntermediateDirectories: true)
         try JSONEncoder().encode(["agentName": name.uppercased()]).write(to: registration.appending(path: ".runner"))
 
@@ -2802,7 +2802,7 @@ private actor Installs {
 
     func install(_ request: RunnerProvisioner.InstallationRequest, in installation: HostInstallation, agentID: Int) throws {
         requests.append(request)
-        let directory = installation.runnersRoot.appending(path: request.runnerName)
+        let directory = try installation.runnersRoot().appending(path: request.runnerName)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let registration = #"{"agentId":\#(agentID),"agentName":"\#(request.runnerName)","gitHubUrl":"https://github.com/\#(request.repository.fullName)"}"#
         try Data(registration.utf8).write(to: directory.appending(path: ".runner"))

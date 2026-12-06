@@ -117,8 +117,8 @@ enum HostPreview {
         if isPaused { settings.setPaused(true) }
         if isSignedIn {
             settings.runners = [
-                RunnerSettingsRow(directory: installation.runnersRoot.appending(path: "1"), name: "Mac-mini-XcodeRunnerKit-1", state: isPaused ? .finishing : .running, configurationError: nil),
-                RunnerSettingsRow(directory: installation.runnersRoot.appending(path: "2"), name: "Mac-mini-App-1", state: isPaused ? .paused : .starting, configurationError: nil),
+                RunnerSettingsRow(directory: installation.legacyRunnersRoot.appending(path: "1"), name: "Mac-mini-XcodeRunnerKit-1", state: isPaused ? .finishing : .running, configurationError: nil),
+                RunnerSettingsRow(directory: installation.legacyRunnersRoot.appending(path: "2"), name: "Mac-mini-App-1", state: isPaused ? .paused : .starting, configurationError: nil),
             ]
         }
         Task {
@@ -176,7 +176,7 @@ enum HostPreview {
         settings.hostState = .running
         settings.storageDidBecomeAvailable(HostInstallation.Storage(directory: installation.hostRoot.appending(path: "Storage")))
         settings.runners = [
-            RunnerSettingsRow(directory: installation.runnersRoot.appending(path: "1"), name: "\(mac.name)-XcodeRunnerKit-1", state: .running, configurationError: nil),
+            RunnerSettingsRow(directory: installation.legacyRunnersRoot.appending(path: "1"), name: "\(mac.name)-XcodeRunnerKit-1", state: .running, configurationError: nil),
         ]
         settings.management.start()
         Task {

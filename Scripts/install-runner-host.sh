@@ -48,12 +48,15 @@ if [[ "$has_saved_storage" -eq 0 ]]; then
 elif [[ $# -eq 2 ]]; then
     validate_storage "$2"
 fi
-runners_root=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["runnersRoot"])' <<< "$layout")
 host_root=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["hostRoot"])' <<< "$layout")
 applications=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["applicationsDirectory"])' <<< "$layout")
-mkdir -p "$applications" "$runners_root" "$host_root/bin" "$host_root/logs/runners" "$HOME/Library/LaunchAgents"
-runners_root="$(cd "$runners_root" && pwd -P)"
+# The host creates the runner folder in storage, which can be on a volume that is not mounted yet.
+mkdir -p "$applications" "$host_root/bin" "$host_root/logs/runners" "$HOME/Library/LaunchAgents"
 host_root="$(cd "$host_root" && pwd -P)"
+# Hosts before the storage runner folder kept their ownership lock beside the runners. Remove this
+# lock once no Mac runs such a host.
+ownership_locks=(--ownership-lock "$host_root/runner-host.lock"
+    --ownership-lock "$HOME/Library/XcodeRunnerKit/runners/.xcode-runner-host.lock")
 applications="$(cd "$applications" && pwd -P)"
 domain="gui/$(id -u)"
 bootstrap_host() {
@@ -72,11 +75,11 @@ trap 'rm -rf "$staging"' EXIT
 ditto "$source_app" "$staging/XcodeHomeRunner.app"
 codesign --verify --strict "$staging/XcodeHomeRunner.app"
 if launchctl print "$domain/$identifier" >/dev/null 2>&1; then
-    python3 "$script_directory/stop-runner-service.py" "$domain/$identifier" --ownership-lock "$runners_root/.xcode-runner-host.lock"
+    python3 "$script_directory/stop-runner-service.py" "$domain/$identifier" "${ownership_locks[@]}"
     reloaded=1
 fi
 if launchctl print "$domain/$legacy_identifier" >/dev/null 2>&1; then
-    python3 "$script_directory/stop-runner-service.py" "$domain/$legacy_identifier" --ownership-lock "$runners_root/.xcode-runner-host.lock"
+    python3 "$script_directory/stop-runner-service.py" "$domain/$legacy_identifier" "${ownership_locks[@]}"
     reloaded_legacy=1
 fi
 if [[ "$has_saved_storage" -eq 1 && $# -eq 2 ]]; then
