@@ -781,7 +781,7 @@ static const struct { const void *replacement; const void *original; } entry = {
             assert not (first/'pid.json').exists(), 'Runner started with storage I/O blocked'
             host.send_signal(signal.SIGTERM)
             assert host.wait(timeout=15) == 0, bytes(watched.output)
-            with (runners/'.xcode-runner-host.lock').open('rb') as ownership:
+            with (host_root/'runner-host.lock').open('rb') as ownership:
                 fcntl.flock(ownership, fcntl.LOCK_EX | fcntl.LOCK_NB)
         finally:
             if host.poll() is None:

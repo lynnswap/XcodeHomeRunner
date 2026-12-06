@@ -498,10 +498,14 @@ private final class RunnerService {
 
 @MainActor
 private final class RunnerHost: NSObject, NSApplicationDelegate {
-    private let root: URL
+    /// The runner installations of the prepared storage. Runner monitoring starts after it is set.
+    private var root: URL?
     private let logs: URL
     private let githubTimeline: GitHubJobTimeline
     private let lockDescriptor: Int32
+    /// Hosts before the storage runner folder, and their runner services, hold the lock beside the legacy
+    /// runners. Stop holding it once no Mac runs such a host, with the installer's legacy lock.
+    private var legacyLockDescriptor: Int32
     private let executable: URL
     private let installation: HostInstallation
     private var environment: [String: String] = [:]
@@ -544,9 +548,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
     private var terminationReplyPending = false
 
     init(installation: HostInstallation, settingsService: Bool, authorization: RunnerHostApplication.Authorization?, transport: @escaping RunnerHostApplication.Transport) throws {
-        let root = installation.runnersRoot
         let logs = installation.logsDirectory
-        self.root = root.resolvingSymlinksInPath()
         self.logs = logs
         self.installation = installation
         let settings = HostSettingsModel(installation: installation)
@@ -567,10 +569,9 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
             throw ValidationError("Cannot locate the runner host executable.")
         }
         self.executable = executable
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
-        lockDescriptor = open(root.appending(path: ".xcode-runner-host.lock").path(percentEncoded: false),
-                              O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        let lock = installation.ownershipLock
+        lockDescriptor = open(lock.path(percentEncoded: false), O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
         guard lockDescriptor >= 0 else {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }
@@ -578,7 +579,18 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
             let code = errno
             close(lockDescriptor)
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(code), userInfo: [
-                NSLocalizedDescriptionKey: "Another runner host already manages \(root.path(percentEncoded: false))."
+                NSLocalizedDescriptionKey: "Another runner host already uses \(installation.hostRoot.path(percentEncoded: false))."
+            ])
+        }
+        // Create the lock only beside existing runners, so that the host leaves no legacy folder behind.
+        let legacyLock = installation.legacyRunnersRoot.appending(path: ".xcode-runner-host.lock")
+        legacyLockDescriptor = open(legacyLock.path(percentEncoded: false), O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        if legacyLockDescriptor >= 0, flock(legacyLockDescriptor, LOCK_EX | LOCK_NB) != 0 {
+            let code = errno
+            close(legacyLockDescriptor)
+            close(lockDescriptor)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(code), userInfo: [
+                NSLocalizedDescriptionKey: "An earlier runner host still manages \(installation.legacyRunnersRoot.path(percentEncoded: false))."
             ])
         }
         super.init()
@@ -596,7 +608,10 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
         }
     }
 
-    deinit { close(lockDescriptor) }
+    deinit {
+        close(lockDescriptor)
+        if legacyLockDescriptor >= 0 { close(legacyLockDescriptor) }
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         installStatusItem()
@@ -624,6 +639,8 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
                 let storage = try await waitForStorageForLaunch()
                 try Task.checkCancellation()
                 environment = installation.environment(for: storage, hostExecutable: executable)
+                try holdLegacyLockIfRunnersStayThere(storage)
+                root = installation.runnersRoot(for: storage).resolvingSymlinksInPath()
                 settings.storageDidBecomeAvailable(storage)
                 settings.hostState = .running
                 startRunnerMonitoring()
@@ -751,7 +768,25 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
                 catch { break }
             }
         }
-        print("Runner host started for \(root.path(percentEncoded: false)).")
+        print("Runner host started for \(installation.hostRoot.path(percentEncoded: false)).")
+    }
+
+    /// Earlier hosts also start the runners in the legacy folder, so hold their lock while this host's
+    /// runners live there, even if the folder did not exist when the host started.
+    private func holdLegacyLockIfRunnersStayThere(_ storage: HostInstallation.Storage) throws {
+        guard legacyLockDescriptor < 0, installation.runnersRoot(for: storage) == installation.legacyRunnersRoot else { return }
+        try FileManager.default.createDirectory(at: installation.legacyRunnersRoot, withIntermediateDirectories: true)
+        let lock = installation.legacyRunnersRoot.appending(path: ".xcode-runner-host.lock")
+        let descriptor = open(lock.path(percentEncoded: false), O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        guard descriptor >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+        guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else {
+            let code = errno
+            close(descriptor)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(code), userInfo: [
+                NSLocalizedDescriptionKey: "An earlier runner host still manages \(installation.legacyRunnersRoot.path(percentEncoded: false))."
+            ])
+        }
+        legacyLockDescriptor = descriptor
     }
 
     private func waitForStorageForLaunch() async throws -> HostInstallation.Storage {
@@ -996,6 +1031,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
 
     private func reconcile() async throws {
         settings.refreshPause()
+        guard let root else { return }
         let scan = try RunnerDirectory.scan(root)
         if let unreadable = scan.unreadable.first { throw unreadable.error }
         let removed = try scan.directories.filter { try $0.isRemoved() }

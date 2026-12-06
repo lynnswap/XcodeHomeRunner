@@ -89,7 +89,7 @@ struct RunnerProvisionerTests {
             }
             if folderLockedAfterRemoval == id, let name = remote[repository.id]?.first(where: { $0.id == id })?.name {
                 try FileManager.default.setAttributes(
-                    [.posixPermissions: 0o500], ofItemAtPath: installation.runnersRoot.appending(path: name).path(percentEncoded: false)
+                    [.posixPermissions: 0o500], ofItemAtPath: try installation.runnersRoot().appending(path: name).path(percentEncoded: false)
                 )
             }
             removals.append(id)
@@ -158,7 +158,7 @@ struct RunnerProvisionerTests {
                 id: identifier, name: name, status: online ? "online" : "offline", busy: busy,
                 labels: labels.map { GitHubRunnerLabel(name: $0) }
             ))
-            let directory = installation.runnersRoot.appending(path: name)
+            let directory = try installation.runnersRoot().appending(path: name)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             let metadata: [String: Any] = [
                 "agentId": localIdentifier ?? identifier,
@@ -181,7 +181,7 @@ struct RunnerProvisionerTests {
         func install(_ request: RunnerProvisioner.InstallationRequest) throws {
             installations.append(request)
             if let job = jobStartedDuringInstallation { setBusy(true, of: job.id, in: job.repository) }
-            let directory = installation.runnersRoot.appending(path: request.runnerName)
+            let directory = try installation.runnersRoot().appending(path: request.runnerName)
             let owner = directory.appending(path: ".xcode-runner-installation")
             if pendingInstallationFailures > 0 {
                 pendingInstallationFailures -= 1
@@ -270,7 +270,7 @@ struct RunnerProvisionerTests {
         try await client.addRunner(repository: firstRepository, identifier: 1, name: "existing")
         // Provisioning reads only the runner ID, name, and repository URL, and a hosted runner's installation marker
         // is not read.
-        let folder = HostInstallation(homeDirectory: root).runnersRoot.appending(path: "existing")
+        let folder = try HostInstallation(homeDirectory: root).runnersRoot().appending(path: "existing")
         let metadata = folder.appending(path: ".runner")
         var registration = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: metadata)) as? [String: Any])
         registration["workFolder"] = 1
@@ -801,7 +801,7 @@ struct RunnerProvisionerTests {
         defer { try? FileManager.default.removeItem(at: root) }
         try await client.addRunner(repository: firstRepository, identifier: 11, name: "existing")
         _ = try await provisioner.reconcile(repositories: [firstRepository], capacity: 1, token: "token")
-        let directory = RunnerDirectory(url: HostInstallation(homeDirectory: root).runnersRoot.appending(path: "existing"))
+        let directory = RunnerDirectory(url: try HostInstallation(homeDirectory: root).runnersRoot().appending(path: "existing"))
         let registration = try directory.jobRegistration()
         let job = try #require(registration)
         try await client.removeRunner(11, from: firstRepository, accessToken: "token")
@@ -820,7 +820,7 @@ struct RunnerProvisionerTests {
         defer { try? FileManager.default.removeItem(at: root) }
         try await client.addRunner(repository: secondRepository, identifier: 11, name: "starting")
         let installation = HostInstallation(homeDirectory: root)
-        let directory = RunnerDirectory(url: installation.runnersRoot.appending(path: "starting"))
+        let directory = RunnerDirectory(url: try installation.runnersRoot().appending(path: "starting"))
         let name = try directory.configureJobRunner(repositoryID: secondRepository.id, labels: [], workloadLabel: nil).name
         try reservations.begin(directory, installation: installation)
         let statuses = try await provisioner.reconcile(repositories: [], unlinked: [secondRepository], capacity: 1, token: "access-token")
@@ -839,7 +839,7 @@ struct RunnerProvisionerTests {
         try await client.addRunner(repository: secondRepository, identifier: 12, name: "busy", busy: true)
         // A runner set up without the app belongs to a repository that never left the selection.
         try await client.addRunner(repository: GitHubRepository(id: 3, fullName: "example/Manual"), identifier: 21, name: "manual")
-        let runners = HostInstallation(homeDirectory: root).runnersRoot
+        let runners = try HostInstallation(homeDirectory: root).runnersRoot()
 
         let jobName = try RunnerDirectory(url: runners.appending(path: "idle")).configureJobRunner(repositoryID: secondRepository.id, labels: [], workloadLabel: nil).name
         let statuses = try await provisioner.reconcile(
@@ -870,7 +870,7 @@ struct RunnerProvisionerTests {
         let (root, client, provisioner) = try fixture()
         defer { try? FileManager.default.removeItem(at: root) }
         try await client.addRunner(repository: secondRepository, identifier: 11, name: "idle")
-        let directory = RunnerDirectory(url: HostInstallation(homeDirectory: root).runnersRoot.appending(path: "idle"))
+        let directory = RunnerDirectory(url: try HostInstallation(homeDirectory: root).runnersRoot().appending(path: "idle"))
         let unlock = { try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.url.path(percentEncoded: false)) }
         defer { try? unlock() }
         await client.lockFolderAfterRemoval(of: 11)
@@ -906,7 +906,7 @@ struct RunnerProvisionerTests {
             repositories: [firstRepository], unlinked: [secondRepository], capacity: 1, token: "access-token"
         )
         #expect(await client.removals.isEmpty)
-        #expect(try !RunnerDirectory(url: HostInstallation(homeDirectory: root).runnersRoot.appending(path: "idle")).isRemoved())
+        #expect(try !RunnerDirectory(url: try HostInstallation(homeDirectory: root).runnersRoot().appending(path: "idle")).isRemoved())
         let unlinked = statuses.first { $0.repository.id == secondRepository.id }
         #expect(unlinked?.busyCount == 1)
         #expect(unlinked?.errorMessage == nil)
@@ -916,7 +916,7 @@ struct RunnerProvisionerTests {
         let (root, client, provisioner) = try fixture()
         defer { try? FileManager.default.removeItem(at: root) }
         try await client.addRunner(repository: secondRepository, identifier: 11, name: "idle")
-        let directory = RunnerDirectory(url: HostInstallation(homeDirectory: root).runnersRoot.appending(path: "idle"))
+        let directory = RunnerDirectory(url: try HostInstallation(homeDirectory: root).runnersRoot().appending(path: "idle"))
         await client.failRemoval(of: 11)
 
         let statuses = try await provisioner.reconcile(
@@ -940,7 +940,7 @@ struct RunnerProvisionerTests {
     @Test func installationsThatStoppedBeforeOptingInAreRemovedWithTheirRepository() async throws {
         let (root, client, provisioner) = try fixture()
         defer { try? FileManager.default.removeItem(at: root) }
-        let runners = HostInstallation(homeDirectory: root).runnersRoot
+        let runners = try HostInstallation(homeDirectory: root).runnersRoot()
         let registered = RunnerProvisioner.runnerName(hostName: "CI Mac", repository: secondRepository, slot: 1)
         // One installation saved its local settings, and the other stopped after GitHub registered it.
         try await client.addRunner(repository: secondRepository, identifier: 11, name: "configured", hosted: false)
@@ -970,7 +970,7 @@ struct RunnerProvisionerTests {
     @Test func anOnlineRunnerWithAnIncompleteInstallationsNameStaysWithItsOwner() async throws {
         let (root, client, provisioner) = try fixture()
         defer { try? FileManager.default.removeItem(at: root) }
-        let directory = HostInstallation(homeDirectory: root).runnersRoot
+        let directory = try HostInstallation(homeDirectory: root).runnersRoot()
             .appending(path: RunnerProvisioner.runnerName(hostName: "CI Mac", repository: secondRepository, slot: 1))
         // Another Mac with the same name registered the runner that this Mac's installation stopped before registering.
         await client.addRemoteRunner(repository: secondRepository, identifier: 12, name: directory.lastPathComponent, online: true, busy: false)
@@ -1000,7 +1000,7 @@ struct RunnerProvisionerTests {
             repositories: [renamed], unlinked: [reused], capacity: 1, token: "access-token"
         )
         #expect(await client.removals.isEmpty)
-        #expect(try !RunnerDirectory(url: HostInstallation(homeDirectory: root).runnersRoot.appending(path: "existing")).isRemoved())
+        #expect(try !RunnerDirectory(url: try HostInstallation(homeDirectory: root).runnersRoot().appending(path: "existing")).isRemoved())
         #expect(statuses.first { $0.repository.id == reused.id }?.hasFinishedRemoval == true)
     }
 
@@ -1010,7 +1010,7 @@ struct RunnerProvisionerTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let renamed = GitHubRepository(id: secondRepository.id, fullName: "example/Renamed")
         if hasMalformedRegistration {
-            let directory = HostInstallation(homeDirectory: root).runnersRoot.appending(path: "malformed")
+            let directory = try HostInstallation(homeDirectory: root).runnersRoot().appending(path: "malformed")
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             try Data(#"{"agentId":"#.utf8).write(to: directory.appending(path: ".runner"))
         } else {
@@ -1102,7 +1102,7 @@ struct RunnerProvisionerTests {
         let requests = await client.installations
         #expect(requests.count == 3)
         #expect(Set(requests.map(\.runnerName)).count == 1)
-        let runnersRoot = root.appending(path: "Library/XcodeRunnerKit/runners")
+        let runnersRoot = try HostInstallation(homeDirectory: root).runnersRoot()
         #expect(try FileManager.default.contentsOfDirectory(atPath: runnersRoot.path(percentEncoded: false)).count == 1)
     }
 
@@ -1214,7 +1214,7 @@ struct RunnerProvisionerTests {
         let name = RunnerProvisioner.runnerName(hostName: "CI Mac", repository: firstRepository, slot: 1)
         if resumesOfflineRegistration {
             // GitHub lists the owned installation's runner, but the installer never saved its local settings.
-            let directory = installation.runnersRoot.appending(path: name)
+            let directory = try installation.runnersRoot().appending(path: name)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             try String(firstRepository.id).write(
                 to: directory.appending(path: ".xcode-runner-installation"), atomically: true, encoding: .utf8

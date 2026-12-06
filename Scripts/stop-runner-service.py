@@ -11,7 +11,7 @@ import time
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('service')
 parser.add_argument('--runner-directory', type=Path)
-parser.add_argument('--ownership-lock', type=Path)
+parser.add_argument('--ownership-lock', type=Path, action='append', default=[])
 arguments = parser.parse_args()
 
 
@@ -43,11 +43,11 @@ groups = {table[identifier][1] for identifier in descendants if identifier in ta
 if status.returncode == 0:
     subprocess.run(['launchctl', 'bootout', arguments.service], check=True)
 
-lock = None
+locks = []
 try:
-    if arguments.ownership_lock:
+    for path in arguments.ownership_lock:
         try:
-            lock = arguments.ownership_lock.open('rb')
+            locks.append(path.open('rb'))
         except FileNotFoundError:
             pass
     deadline = time.monotonic() + 60
@@ -55,7 +55,7 @@ try:
         live = [identifier for identifier, info in processes().items()
                 if info[1] in groups and not info[2].startswith('Z')]
         available = True
-        if lock:
+        for lock in locks:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
@@ -66,5 +66,5 @@ try:
             raise TimeoutError(f'Service {arguments.service} did not finish shutdown; live processes: {live}')
         time.sleep(0.1)
 finally:
-    if lock:
+    for lock in locks:
         lock.close()
