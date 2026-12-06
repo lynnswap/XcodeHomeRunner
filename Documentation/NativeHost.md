@@ -534,18 +534,13 @@ Tools and service logs live under `~/Library/Application Support/XcodeRunnerKit`
 The official runner cannot run from a path that contains whitespace, so when
 the job data folder's path contains whitespace, including the default folder
 in Application Support, runner installations stay in
-`~/Library/XcodeRunnerKit/runners`. Earlier hosts kept every runner there.
-Before it starts runner services, the host moves the runners that it manages
-into `Runners` and removes the folder they leave. Runners that still have their
-own launchd service stay where they are. Older hosts look for runners only in
-`~/Library/XcodeRunnerKit/runners`, so they do not find runners that moved.
+`~/Library/XcodeRunnerKit/runners`.
 
 To move job data, choose the new folder in the runner’s **Storage** settings
 and save. Drain jobs, stop other tools using these files, then choose **Restart
-to Apply…**. The host copies existing data and keeps the original files, except
-runner installations, which it moves after the new folder takes effect. The
-destination must be free of `Work`, `CompilationCache` and `Build`, and of
-runner installations in `Runners`. If a
+to Apply…**. The host copies existing data and keeps the original files.
+Runner installations are not copied: the host registers new runners in the new
+folder. The destination must be free of `Work`, `CompilationCache` and `Build`. If a
 volume is missing at login the host waits for it to mount. For **Needs
 attention**, inspect the storage error and restore access before restarting.
 
@@ -665,13 +660,13 @@ digest when using a different official release.
 
 To move an existing runner from its individual service to the host, first drain
 its jobs. Its work folder must already be the physical
-`<job-data>/Work/<runner-name>` path. Then run:
+`<job-data>/Work/<runner-name>` path, and the runner must be installed in the
+host's runners folder, the `runnersRoot` that `xcode-runner host storage status
+--json` reports. Then run:
 
 ```sh
-bash Scripts/enable-hosted-runner.sh "$HOME/Library/XcodeRunnerKit/runners/runner-name"
+bash Scripts/enable-hosted-runner.sh "<runnersRoot>/runner-name"
 ```
 
 This transfers the service to the host and keeps its registration and credentials.
-When the host keeps runners in the job data folder, restart the host to move
-the runner there and start it.
 Sign in on the managing host and select the repository to accept jobs.

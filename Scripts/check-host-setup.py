@@ -943,7 +943,7 @@ exec /bin/bash "$XRK_FIXTURE_ENABLE_SCRIPT" "$@"
                     "-package-name", "XcodeRunnerKit",
                     *[str(scripts.parent / "Sources/XcodeRunnerHostSupport" / name) for name in
                       ("HostInstallation.swift", "HostStorageMigration.swift", "RunnerDirectory.swift",
-                       "RunnerRelocation.swift", "CompilationCacheMaintenance.swift")],
+                       "CompilationCacheMaintenance.swift")],
                     str(storage_probe_source), "-o", str(storage_probe)], check=True)
 
     def request_storage(home, target):

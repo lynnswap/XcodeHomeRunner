@@ -75,7 +75,7 @@ package struct HostInstallation: Sendable {
     package static let defaultMaximumConcurrentJobs = 4
 
     package var hostRoot: URL { homeDirectory.appending(path: "Library/Application Support/XcodeRunnerKit") }
-    /// Runner installations of storage folders whose path contains whitespace, and those of earlier versions until the host moves them.
+    /// Runner installations of storage folders whose path contains whitespace.
     package var legacyRunnersRoot: URL { homeDirectory.appending(path: "Library/XcodeRunnerKit/runners") }
     package var toolsDirectory: URL { hostRoot.appending(path: "bin") }
     package var poolDirectory: URL { Self.poolDirectory(hostRoot: hostRoot) }
@@ -105,21 +105,12 @@ package struct HostInstallation: Sendable {
 
     /// The runner folders of the saved storage.
     package func runnerDirectories() throws -> RunnerDirectoryScan {
-        try storage().map(runnerDirectories(for:)) ?? RunnerDirectory.scan(legacyRunnersRoot)
+        try RunnerDirectory.scan(runnersRoot())
     }
 
-    /// The runner folders of a storage, followed by those that stay in the legacy folder when the others
-    /// move to the storage. See `relocateRunners(from:to:)`.
+    /// The runner folders of a storage.
     package func runnerDirectories(for storage: Storage) throws -> RunnerDirectoryScan {
-        let root = runnersRoot(for: storage)
-        var scan = try RunnerDirectory.scan(root)
-        guard try !Self.isSameDirectory(root, legacyRunnersRoot) else { return scan }
-        let legacy = try RunnerDirectory.scan(legacyRunnersRoot)
-        // A moved runner whose previous folder remains is listed once, from the storage.
-        scan.directories += try legacy.directories.filter { try !$0.isRelocated() }
-        scan.unreadable += legacy.unreadable
-        scan.otherEntries += legacy.otherEntries
-        return scan
+        try RunnerDirectory.scan(runnersRoot(for: storage))
     }
     private var storageRecord: URL { hostRoot.appending(path: "storage-directory") }
     private var buildServiceRecord: URL { hostRoot.appending(path: "build-service-path") }

@@ -9,10 +9,8 @@ struct HostStorageMigrationTests {
         return (root, installation, try installation.initializeStorage(at: root.appending(path: "First")))
     }
 
-    private func runner(
-        _ name: String, installation: HostInstallation, storage: HostInstallation.Storage, hosted: Bool = true, in root: URL? = nil
-    ) throws -> URL {
-        let directory = try (root ?? installation.runnersRoot()).appending(path: name)
+    private func runner(_ name: String, installation: HostInstallation, storage: HostInstallation.Storage, hosted: Bool = true) throws -> URL {
+        let directory = try installation.runnersRoot().appending(path: name)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         if hosted { try Data().write(to: directory.appending(path: ".xcode-runner-host")) }
         let object: [String: Any] = [
@@ -126,8 +124,7 @@ struct HostStorageMigrationTests {
         let target = try await choose(root.appending(path: "Second"), installation: installation)
         let migrated = try await installation.prepareStorageForLaunch()
         #expect(migrated.directory == target)
-        let moved = migrated.runnersDirectory.appending(path: "runner-one/.runner")
-        let registration = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: moved)) as? [String: Any])
+        let registration = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: metadata)) as? [String: Any])
         let newWork = migrated.workDirectory.appending(path: "runner-one")
         #expect(registration["workFolder"] as? String == newWork.path(percentEncoded: false))
         try FileManager.default.createDirectory(at: newWork, withIntermediateDirectories: true)
@@ -182,14 +179,13 @@ struct HostStorageMigrationTests {
         let target = try await choose(root.appending(path: "Second"), installation: installation)
         let migrated = try await installation.prepareStorageForLaunch()
         #expect(migrated.directory == target)
-        let moved = migrated.runnersDirectory.appending(path: "runner-one")
-        let updated = try Data(contentsOf: moved.appending(path: ".runner"))
+        let updated = try Data(contentsOf: metadata)
         #expect(updated.starts(with: [0xEF, 0xBB, 0xBF]))
         let registration = try #require(JSONSerialization.jsonObject(with: updated) as? [String: Any])
         #expect(registration["workFolder"] as? String == migrated.workDirectory.appending(path: "runner-one").path(percentEncoded: false))
         #expect(registration["agentId"] as? Int == 12)
         #expect((registration["unknownSetting"] as? [String: Bool])?["retained"] == true)
-        #expect(try Data(contentsOf: moved.appending(path: ".credentials")) == credentials)
+        #expect(try Data(contentsOf: directory.appending(path: ".credentials")) == credentials)
         #expect(try Data(contentsOf: migrated.workDirectory.appending(path: "retained")) == retained)
         #expect(try Data(contentsOf: physicalWork.appending(path: "retained")) == retained)
         #expect(try source.workDirectory.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == true)
@@ -234,16 +230,13 @@ struct HostStorageMigrationTests {
         try CompilationCacheMaintenance(directory: migrated.compilationCacheDirectory) { _ in }.deleteStaged()
         #expect(!FileManager.default.fileExists(atPath: migratedDeletion.path))
         #expect(FileManager.default.fileExists(atPath: pendingDeletion.appending(path: "data").path))
-        // The runner moves with the storage, and the folder it leaves behind is removed.
-        let moved = migrated.runnersDirectory.appending(path: ".hidden-one")
-        #expect(!FileManager.default.fileExists(atPath: source.runnersDirectory.path(percentEncoded: false)))
-        let updated = try Data(contentsOf: moved.appending(path: ".runner"))
+        let updated = try Data(contentsOf: registration.appending(path: ".runner"))
         #expect(updated.starts(with: [0xEF, 0xBB, 0xBF]))
         let object = try #require(JSONSerialization.jsonObject(with: updated) as? [String: Any])
         #expect(object["workFolder"] as? String == migrated.workDirectory.appending(path: ".hidden-one").path(percentEncoded: false))
         #expect(object["agentId"] as? Int == 12)
         #expect((object["unknownSetting"] as? [String: Bool])?["retained"] == true)
-        #expect(try Data(contentsOf: moved.appending(path: ".credentials")) == credentials)
+        #expect(try Data(contentsOf: registration.appending(path: ".credentials")) == credentials)
         #expect(try Data(contentsOf: target.appending(path: "unrelated")) == Data("unrelated files".utf8))
         #expect(try await installation.prepareStorageForLaunch().directory == target)
     }
@@ -337,8 +330,7 @@ struct HostStorageMigrationTests {
         #expect(try newWork.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == false)
         #expect(try Data(contentsOf: newWork.appending(path: "source")) == Data("checkout".utf8))
         #expect(try Data(contentsOf: physicalWork.appending(path: "source")) == Data("checkout".utf8))
-        let moved = migrated.runnersDirectory.appending(path: "runner-one/.runner")
-        let updated = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: moved)) as? [String: Any])
+        let updated = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
         #expect(updated["workFolder"] as? String == newWork.path(percentEncoded: false))
     }
 
@@ -364,28 +356,6 @@ struct HostStorageMigrationTests {
         #expect(try Data(contentsOf: registration.appending(path: ".runner")) == original)
         #expect(try FileManager.default.destinationOfSymbolicLink(atPath: brokenWork.path(percentEncoded: false)) == linkedPath)
         #expect(!FileManager.default.fileExists(atPath: installation.hostRoot.appending(path: "storage-migration.json").path(percentEncoded: false)))
-        let runnerTarget = try await choose(root.appending(path: "ExistingRunners"), installation: installation)
-        let foreignRunner = runnerTarget.appending(path: "Runners/runner-one")
-        try FileManager.default.createDirectory(at: foreignRunner, withIntermediateDirectories: true)
-        try Data("foreign registration".utf8).write(to: foreignRunner.appending(path: ".runner"))
-        let collision = await #expect(throws: (any Error).self) { try await installation.prepareStorageForLaunch() }
-        #expect(collision?.localizedDescription.contains("already contains runner-one") == true)
-        #expect(try installation.storage()?.directory == source.directory)
-        #expect(try Data(contentsOf: registration.appending(path: ".runner")) == original)
-        #expect(try Data(contentsOf: foreignRunner.appending(path: ".runner")) == Data("foreign registration".utf8))
-        #expect(!FileManager.default.fileExists(atPath: runnerTarget.appending(path: "Work").path(percentEncoded: false)))
-        // The host would start another host's runner there, so it refuses the folder before the commit.
-        let otherRunner = runnerTarget.appending(path: "Runners/other")
-        try FileManager.default.moveItem(at: foreignRunner, to: otherRunner)
-        try Data().write(to: otherRunner.appending(path: ".xcode-runner-host"))
-        let foreignHost = await #expect(throws: (any Error).self) { try await installation.prepareStorageForLaunch() }
-        #expect(foreignHost?.localizedDescription.contains("already contains runner installations") == true)
-        #expect(try installation.storage()?.directory == source.directory)
-        // Moving the runner would take a storage folder inside it along.
-        let insideRunner = try await choose(registration.appending(path: "NewStorage"), installation: installation)
-        let containment = await #expect(throws: (any Error).self) { try await installation.prepareStorageForLaunch() }
-        #expect(containment?.localizedDescription.contains("inside the runner installations") == true)
-        #expect(try FileManager.default.contentsOfDirectory(atPath: insideRunner.path(percentEncoded: false)).isEmpty)
         let third = try await choose(root.appending(path: "Third"), installation: installation)
         #expect(try await installation.prepareStorageForLaunch().directory == third)
         #expect(try FileManager.default.destinationOfSymbolicLink(atPath: brokenWork.path(percentEncoded: false)) == linkedPath)
@@ -402,8 +372,7 @@ struct HostStorageMigrationTests {
         #expect(try installation.storage()?.directory == source.directory)
         try FileManager.default.removeItem(at: registration.appending(path: ".service"))
         let outside = HostInstallation.Storage(directory: root.appending(path: "Individual storage"))
-        // Runners with their own service were installed in the legacy folder and stay there.
-        let individual = try runner("individual", installation: installation, storage: outside, hosted: false, in: installation.legacyRunnersRoot)
+        let individual = try runner("individual", installation: installation, storage: outside, hosted: false)
         try Data().write(to: individual.appending(path: ".service"))
         let file = individual.appending(path: ".runner")
         var object = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
@@ -575,10 +544,6 @@ struct HostStorageMigrationTests {
         try content.write(to: source.compilationCacheDirectory.appending(path: "output"))
         let target = try await choose(root.appending(path: "Second"), installation: installation)
         _ = try await installation.prepareStorageForLaunch()
-        // Return the runner to the source, as if the host stopped after the commit and before moving it.
-        let moved = target.appending(path: "Runners/runner-one")
-        try FileManager.default.createDirectory(at: source.runnersDirectory, withIntermediateDirectories: true)
-        try FileManager.default.moveItem(at: moved, to: directory)
         let committedRegistration = try Data(contentsOf: file)
         let token = UUID().uuidString
         let ownershipName = ".xcode-runner-migration-\(token)"
@@ -601,143 +566,13 @@ struct HostStorageMigrationTests {
         #expect(try Data(contentsOf: file) == committedRegistration)
         #expect(try Data(contentsOf: record) == recorded)
         try FileManager.default.moveItem(at: unavailable, to: target)
-        // The runner still in the previous storage keeps the record until that storage returns.
-        let disconnectedSource = root.appending(path: "Disconnected source")
-        try FileManager.default.moveItem(at: source.directory, to: disconnectedSource)
-        await #expect(throws: (any Error).self) { try await installation.prepareStorageForLaunch() }
-        #expect(try Data(contentsOf: record) == recorded)
-        #expect(try Data(contentsOf: disconnectedSource.appending(path: "Runners/runner-one/.runner")) == committedRegistration)
-        try FileManager.default.moveItem(at: disconnectedSource, to: source.directory)
         #expect(try await installation.prepareStorageForLaunch().directory == target)
         #expect(!FileManager.default.fileExists(atPath: record.path(percentEncoded: false)))
         for name in ["Work", "CompilationCache", "Build"] {
             #expect(!FileManager.default.fileExists(atPath: target.appending(path: name).appending(path: ownershipName).path(percentEncoded: false)))
         }
-        #expect(!FileManager.default.fileExists(atPath: directory.path(percentEncoded: false)))
-        #expect(try Data(contentsOf: moved.appending(path: ".runner")) == committedRegistration)
+        #expect(try Data(contentsOf: file) == committedRegistration)
         #expect(try Data(contentsOf: source.compilationCacheDirectory.appending(path: "output")) == content)
         #expect(try Data(contentsOf: target.appending(path: "CompilationCache/output")) == content)
-    }
-
-    @Test func launchMovesManagedRunnersFromTheLegacyFolderIntoStorage() async throws {
-        let (root, installation, storage) = try fixture()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let manager = FileManager.default
-        let legacy = installation.legacyRunnersRoot
-        let hosted = try runner("runner-one", installation: installation, storage: storage, in: legacy)
-        // The official updater leaves absolute links to versioned folders and the previous versions beside them.
-        for version in ["bin.2.338.0", "bin.2.338.2", "externals.2.338.2"] {
-            try manager.createDirectory(at: hosted.appending(path: version), withIntermediateDirectories: false)
-            try Data(version.utf8).write(to: hosted.appending(path: "\(version)/version"))
-        }
-        try manager.createSymbolicLink(at: hosted.appending(path: "bin"), withDestinationURL: hosted.appending(path: "bin.2.338.2"))
-        try manager.createSymbolicLink(at: hosted.appending(path: "externals"), withDestinationURL: hosted.appending(path: "externals.2.338.2"))
-        try manager.createDirectory(at: hosted.appending(path: ".xcode-home-runner-job"), withIntermediateDirectories: false)
-        try Data("operator notes".utf8).write(to: hosted.appending(path: "bin.backup"))
-        let incomplete = legacy.appending(path: "incomplete")
-        try manager.createDirectory(at: incomplete, withIntermediateDirectories: false)
-        try Data("42\n".utf8).write(to: incomplete.appending(path: ".xcode-runner-installation"))
-        let individual = try runner("individual", installation: installation, storage: storage, hosted: false, in: legacy)
-        try Data().write(to: individual.appending(path: ".service"))
-        try Data().write(to: legacy.appending(path: ".xcode-runner-host.lock"))
-        // A different installation with the same name keeps the runner in the legacy folder.
-        let taken = try runner("runner-two", installation: installation, storage: storage, in: legacy)
-        let foreign = storage.runnersDirectory.appending(path: "runner-two")
-        try manager.createDirectory(at: foreign, withIntermediateDirectories: true)
-        try Data("foreign registration".utf8).write(to: foreign.appending(path: ".runner"))
-        await #expect(throws: (any Error).self) { try await installation.prepareStorageForLaunch() }
-        #expect(try Data(contentsOf: taken.appending(path: ".credentials")) == Data("credential bytes".utf8))
-        #expect(try Data(contentsOf: foreign.appending(path: ".runner")) == Data("foreign registration".utf8))
-        try manager.removeItem(at: foreign)
-
-        let prepared = try await installation.prepareStorageForLaunch()
-        #expect(try installation.runnersRoot() == prepared.runnersDirectory)
-        let moved = prepared.runnersDirectory.appending(path: "runner-one")
-        #expect(try manager.contentsOfDirectory(atPath: prepared.runnersDirectory.path(percentEncoded: false)).sorted() == ["incomplete", "runner-one", "runner-two"])
-        #expect(try Data(contentsOf: moved.appending(path: ".credentials")) == Data("credential bytes".utf8))
-        for (component, version) in [("bin", "bin.2.338.2"), ("externals", "externals.2.338.2")] {
-            #expect(try moved.appending(path: component).resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == false)
-            #expect(try Data(contentsOf: moved.appending(path: "\(component)/version")) == Data(version.utf8))
-        }
-        #expect(try Data(contentsOf: moved.appending(path: "bin.backup")) == Data("operator notes".utf8))
-        for removed in ["bin.2.338.0", "bin.2.338.2", "externals.2.338.2", ".xcode-home-runner-job"] {
-            #expect(!manager.fileExists(atPath: moved.appending(path: removed).path(percentEncoded: false)))
-        }
-        #expect(!manager.fileExists(atPath: hosted.path(percentEncoded: false)))
-        #expect(try manager.contentsOfDirectory(atPath: legacy.path(percentEncoded: false)).sorted() == [".xcode-runner-host.lock", "individual"])
-        #expect(try installation.runnerDirectories().directories.map(\.name).sorted() == ["incomplete", "individual", "runner-one", "runner-two"])
-
-        try manager.removeItem(at: individual)
-        _ = try await installation.prepareStorageForLaunch()
-        #expect(!manager.fileExists(atPath: legacy.path(percentEncoded: false)))
-    }
-
-    @Test func leavingTheDefaultStorageMovesRunnersOutOfTheLegacyFolder() async throws {
-        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let installation = HostInstallation(homeDirectory: root.appending(path: "Home"))
-        let source = try installation.initializeStorage()
-        let directory = try runner("runner-one", installation: installation, storage: source)
-        #expect(try installation.runnersRoot() == installation.legacyRunnersRoot)
-        #expect(try await installation.prepareStorageForLaunch().directory == source.directory)
-        #expect(FileManager.default.fileExists(atPath: directory.appending(path: ".runner").path(percentEncoded: false)))
-
-        let target = try await choose(root.appending(path: "Selected"), installation: installation)
-        let migrated = try await installation.prepareStorageForLaunch()
-        #expect(migrated.directory == target)
-        let moved = migrated.runnersDirectory.appending(path: "runner-one/.runner")
-        let registration = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: moved)) as? [String: Any])
-        #expect(registration["workFolder"] as? String == migrated.workDirectory.appending(path: "runner-one").path(percentEncoded: false))
-        #expect(!FileManager.default.fileExists(atPath: installation.legacyRunnersRoot.path(percentEncoded: false)))
-    }
-
-    @Test func runnerLeftInThePreviousStorageIsRemovedAtALaterLaunch() async throws {
-        let (root, installation, source) = try fixture()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let directory = try runner("runner-one", installation: installation, storage: source)
-        let target = try await choose(root.appending(path: "Second"), installation: installation)
-        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: source.runnersDirectory.path(percentEncoded: false))
-        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: source.runnersDirectory.path(percentEncoded: false)) }
-        let migrated = try await installation.prepareStorageForLaunch()
-        #expect(migrated.directory == target)
-        let moved = migrated.runnersDirectory.appending(path: "runner-one")
-        #expect(try Data(contentsOf: moved.appending(path: ".credentials")) == Data("credential bytes".utf8))
-        #expect(FileManager.default.fileExists(atPath: directory.path(percentEncoded: false)))
-        #expect(!FileManager.default.fileExists(atPath: installation.hostRoot.appending(path: "storage-migration.json").path(percentEncoded: false)))
-        let record = installation.hostRoot.appending(path: "runner-cleanup.json")
-        #expect(FileManager.default.fileExists(atPath: record.path(percentEncoded: false)))
-
-        // Only removals are left, so the previous storage does not hold up the launch.
-        let disconnected = root.appending(path: "Disconnected source")
-        try FileManager.default.moveItem(at: source.directory, to: disconnected)
-        #expect(try await installation.prepareStorageForLaunch().directory == target)
-        #expect(FileManager.default.fileExists(atPath: record.path(percentEncoded: false)))
-        try FileManager.default.moveItem(at: disconnected, to: source.directory)
-
-        // A runner removed after the move does not come back from the folder left behind.
-        try FileManager.default.removeItem(at: moved)
-        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: source.runnersDirectory.path(percentEncoded: false))
-        #expect(try await installation.prepareStorageForLaunch().directory == target)
-        #expect(!FileManager.default.fileExists(atPath: source.runnersDirectory.path(percentEncoded: false)))
-        #expect(!FileManager.default.fileExists(atPath: record.path(percentEncoded: false)))
-        #expect(!FileManager.default.fileExists(atPath: moved.path(percentEncoded: false)))
-    }
-
-    @Test func runnerLeftInTheLegacyFolderIsListedOnceAndRemovedLater() async throws {
-        let (root, installation, storage) = try fixture()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let legacy = installation.legacyRunnersRoot
-        let directory = try runner("runner-one", installation: installation, storage: storage, in: legacy)
-        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: legacy.path(percentEncoded: false))
-        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: legacy.path(percentEncoded: false)) }
-        let prepared = try await installation.prepareStorageForLaunch()
-        #expect(FileManager.default.fileExists(atPath: prepared.runnersDirectory.appending(path: "runner-one/.runner").path(percentEncoded: false)))
-        #expect(FileManager.default.fileExists(atPath: directory.path(percentEncoded: false)))
-        #expect(try installation.runnerDirectories().directories.count == 1)
-
-        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: legacy.path(percentEncoded: false))
-        _ = try await installation.prepareStorageForLaunch()
-        #expect(!FileManager.default.fileExists(atPath: legacy.path(percentEncoded: false)))
-        #expect(FileManager.default.fileExists(atPath: prepared.runnersDirectory.appending(path: "runner-one/.runner").path(percentEncoded: false)))
     }
 }

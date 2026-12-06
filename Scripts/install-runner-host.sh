@@ -53,10 +53,7 @@ applications=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["applicat
 # The host creates the runner folder in storage, which can be on a volume that is not mounted yet.
 mkdir -p "$applications" "$host_root/bin" "$host_root/logs/runners" "$HOME/Library/LaunchAgents"
 host_root="$(cd "$host_root" && pwd -P)"
-# Hosts before the storage runner folder kept their ownership lock beside the runners. Remove this
-# lock once no Mac runs such a host.
-ownership_locks=(--ownership-lock "$host_root/runner-host.lock"
-    --ownership-lock "$HOME/Library/XcodeRunnerKit/runners/.xcode-runner-host.lock")
+ownership_locks=(--ownership-lock "$host_root/runner-host.lock")
 applications="$(cd "$applications" && pwd -P)"
 domain="gui/$(id -u)"
 bootstrap_host() {
