@@ -156,15 +156,6 @@ The first successful build with clean dependency checkouts supplies a seed. New 
 writable copies, which use copy-on-write on APFS. Later builds reuse an idle
 copy. When pins change, the runner removes old copies after their jobs release them. Passing `-clonedSourcePackagesDirPath` to xcodebuild selects your own
 location. Xcode restores expanded binary artifacts for each job. Build scripts can still find checkouts under `DerivedData/SourcePackages`. The build database, products, logs and result bundle belong to each job.
-
-For a hosted macOS `test` with runner-owned DerivedData on external storage,
-the CLI asks Xcode for the resolved build paths. With the default layout and an
-internal startup disk, it places `Build/Products` and `UninstalledProducts` on that disk.
-Leave enough space there for the products of concurrent macOS tests. The CLI
-removes the products when the operation ends and reclaims abandoned directories
-the next time it allocates test products. Jobs with their own build layout or
-DerivedData use their selected paths.
-
 For a local DerivedData directory or `test-without-building`, run the CLI
 locally. Direct submissions work independently of GitHub runner registration.
 

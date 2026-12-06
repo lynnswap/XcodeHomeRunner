@@ -15,7 +15,6 @@ public struct XcodeRunner: Sendable {
     package var remoteOperationLease: Int32?
     package var prepareHostedCompilationCache: (@Sendable () async -> Void)?
     package var removesImplicitDerivedData = false
-    package var stagesHostedMacTestProducts = false
     public var executionPool: HostExecutionPool?
     /// A shared Simulator pool. When nil, runs use executionPool.simulatorPool,
     /// or SimulatorPool.defaultDirectory when no execution pool is configured.
@@ -159,7 +158,6 @@ public struct XcodeRunner: Sendable {
         var cleanupErrors: [any Error] = []
         var log: FileHandle?
         var packageWorkspace: PackageWorkspace?
-        var testProducts: TemporaryTestProducts?
         do {
             try Data().write(to: logURL)
             let handle = try FileHandle(forWritingTo: logURL)
@@ -247,62 +245,33 @@ public struct XcodeRunner: Sendable {
             // A target can enable Swift caching even when the global default is NO.
             let canReplayCachedDiagnostics = hasConfigurationOverride || swiftCacheOverride != "NO"
 
+            var options = PlatformOptions()
+            options.createSession = true
+            // SIGINT can stop the group leader while background children ignore it.
+            options.teardownSequence = [
+                .send(signal: .kill, toProcessGroup: true, allowedDurationToNextStep: .zero),
+            ]
             let leases = [remoteOperationLease, inheritedLeaseDescriptor,
                           packageWorkspace?.lock.fileDescriptor, packageWorkspace?.generation.fileDescriptor].compactMap { $0 }
-            let executable: Executable = .path(.init(executableURL.path(percentEncoded: false)))
-            let workingDirectory = commandSource.workingDirectory.path(percentEncoded: false)
-            func subprocessEnvironment() -> Environment {
-                .inherit.updating(Dictionary(uniqueKeysWithValues: environment.map {
-                    (Environment.Key(stringLiteral: $0.key), Optional($0.value))
-                }))
-            }
-            if stagesHostedMacTestProducts, action == .test, request.derivedDataDirectory == nil,
-               RunnerWorkload.mayIncludeMacDestination(simulatorIdentifier == nil ? destination : nil, additionalArguments: request.arguments),
-               !request.arguments.contains(where: { $0 == "-derivedDataPath" || $0.hasPrefix("-derivedDataPath=") }),
-               try directory.resourceValues(forKeys: [.volumeIsInternalKey]).volumeIsInternal == false {
-                if let root = try TemporaryTestProducts.internalRoot() {
-                    var layoutForMac: TemporaryTestProducts.BuildLayout?
-                    for settingsArguments in Self.buildSettingsArguments(from: arguments) {
-                        let settings = try? await Subprocess.run(
-                            executable, arguments: .init(settingsArguments),
-                            environment: subprocessEnvironment(), workingDirectory: .init(workingDirectory),
-                            platformOptions: Self.processOptions(inheriting: leases), input: .none,
-                            output: .bytes(limit: 8 << 20), error: .discarded
-                        )
-                        try Task.checkCancellation()
-                        guard let settings, settings.terminationStatus.isSuccess,
-                              let layout = TemporaryTestProducts.BuildLayout(settings: Data(settings.standardOutput), derived: commandDerivedData) else {
-                            layoutForMac = nil
-                            break
-                        }
-                        if layout.hasMacTarget { layoutForMac = layout }
+            if !leases.isEmpty {
+                // An xcodebuild that outlives its parent still owns its job, Simulator, and package folder leases.
+                options.preSpawnProcessConfigurator = { _, fileActions in
+                    for descriptor in leases {
+                        let error = posix_spawn_file_actions_addinherit_np(&fileActions, descriptor)
+                        guard error == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(error)) }
                     }
-                    if let layout = layoutForMac {
-                        let allocation = try TemporaryTestProducts.allocate(in: root)
-                        testProducts = allocation.products
-                        for warning in allocation.warnings {
-                            try writeOutput(Data("XcodeRunner: \(warning)\n".utf8))
-                        }
-                        let products = try allocation.products.stage(layout)
-                        try writeOutput(Data("XcodeRunner: Staging macOS test products at \(products.path).\n".utf8))
-                    } else {
-                        try writeOutput(Data("XcodeRunner: Xcode did not report the default test products layout. Using its selected locations.\n".utf8))
-                    }
-                } else {
-                    try writeOutput(Data("XcodeRunner: The system temporary directory is off internal storage. Using the usual macOS test products location.\n".utf8))
                 }
             }
-            let options = Self.processOptions(inheriting: leases + [testProducts?.lease.fileDescriptor].compactMap { $0 })
             var retriedWithoutCaching = false
             var downloadedMetalToolchain = false
             while true {
                 await prepareHostedCompilationCache?()
                 try Task.checkCancellation()
                 let execution = try await Subprocess.run(
-                    executable,
+                    .path(.init(executableURL.path(percentEncoded: false))),
                     arguments: .init(arguments),
-                    environment: subprocessEnvironment(),
-                    workingDirectory: .init(workingDirectory),
+                    environment: .inherit.updating(Dictionary(uniqueKeysWithValues: environment.map { (Environment.Key(stringLiteral: $0.key), Optional($0.value)) })),
+                    workingDirectory: .init(commandSource.workingDirectory.path(percentEncoded: false)),
                     platformOptions: options,
                     input: .none,
                     output: .sequence,
@@ -379,10 +348,6 @@ public struct XcodeRunner: Sendable {
             catch let error as CocoaError where error.code == .fileNoSuchFile { }
             catch { cleanupErrors.append(error) }
         }
-        if let testProducts {
-            do { try testProducts.remove() } catch { cleanupErrors.append(error) }
-            do { try testProducts.lease.close() } catch { cleanupErrors.append(error) }
-        }
         do { try packageWorkspace?.lock.close() } catch { cleanupErrors.append(error) }
         do { try packageWorkspace?.generation.close() } catch { cleanupErrors.append(error) }
         do { try log?.close() } catch { cleanupErrors.append(error) }
@@ -398,42 +363,6 @@ public struct XcodeRunner: Sendable {
             return .failure(XcodeBuildFailure(result: result, underlyingError: executionError, cleanupErrors: cleanupErrors))
         }
         return XcodeBuildOutcome.success(result).addingCleanupErrors(cleanupErrors)
-    }
-
-    private static func processOptions(inheriting leases: [Int32]) -> PlatformOptions {
-        var options = PlatformOptions()
-        options.createSession = true
-        // SIGINT can stop the group leader while background children ignore it.
-        options.teardownSequence = [.send(signal: .kill, toProcessGroup: true, allowedDurationToNextStep: .zero)]
-        if !leases.isEmpty {
-            // An xcodebuild that outlives its parent still owns the folders and devices it uses.
-            options.preSpawnProcessConfigurator = { _, fileActions in
-                for descriptor in leases {
-                    let error = posix_spawn_file_actions_addinherit_np(&fileActions, descriptor)
-                    guard error == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(error)) }
-                }
-            }
-        }
-        return options
-    }
-
-    static func buildSettingsArguments(from arguments: [String]) -> [[String]] {
-        var settingsArguments: [String] = []
-        var destinations: [String] = []
-        var iterator = arguments.makeIterator()
-        // The settings command accepts one destination and can create a result bundle even on error.
-        while let argument = iterator.next() {
-            if argument == "-destination", let destination = iterator.next() {
-                destinations.append(destination)
-            } else if argument.hasPrefix("-destination=") {
-                destinations.append(String(argument.dropFirst("-destination=".count)))
-            } else if argument == "-resultBundlePath" {
-                _ = iterator.next()
-            } else if !argument.hasPrefix("-resultBundlePath=") {
-                settingsArguments.append(argument)
-            }
-        }
-        return destinations.map { settingsArguments + ["-destination", $0, "-showBuildSettings", "-json"] }
     }
 
     /// Creates a user-only directory without creating missing ancestors.
@@ -461,116 +390,6 @@ public struct XcodeRunner: Sendable {
         let code = errno
         if ifMissing && code == EEXIST { return }
         throw NSError(domain: NSPOSIXErrorDomain, code: Int(code), userInfo: [NSURLErrorKey: url])
-    }
-}
-
-/// An internal products folder whose lease keeps parallel builds and recovery from deleting it in use.
-struct TemporaryTestProducts {
-    let directory: URL
-    let lease: FileHandle
-
-    struct BuildLayout {
-        let products: URL
-        let intermediates: URL
-        let hasMacTarget: Bool
-
-        private struct Target: Decodable {
-            let buildSettings: [String: String]
-        }
-
-        init?(settings: Data, derived: URL) {
-            let build = derived.appending(path: "Build", directoryHint: .isDirectory)
-            products = build.appending(path: "Products", directoryHint: .isDirectory)
-            intermediates = build.appending(path: "Intermediates.noindex", directoryHint: .isDirectory)
-            guard let targets = try? JSONDecoder().decode([Target].self, from: settings), !targets.isEmpty else { return nil }
-            hasMacTarget = targets.contains { $0.buildSettings["PLATFORM_NAME"] == "macosx" }
-            let allowedBuildPaths = [products, intermediates.appending(path: "UninstalledProducts")].map(\.pathComponents)
-            guard targets.allSatisfy({ target in
-                let values = target.buildSettings
-                guard values["SYMROOT"] == products.path, values["OBJROOT"] == intermediates.path else { return false }
-                return ["CONFIGURATION_BUILD_DIR", "TARGET_BUILD_DIR"].allSatisfy { key in
-                    guard let path = values[key] else { return false }
-                    let components = URL(filePath: path).standardized.pathComponents
-                    return allowedBuildPaths.contains { components.starts(with: $0) }
-                }
-            }) else { return nil }
-        }
-    }
-
-    func stage(_ layout: BuildLayout) throws -> URL {
-        let files = FileManager.default
-        let products = directory.appending(path: "Products", directoryHint: .isDirectory)
-        let uninstalled = directory.appending(path: "UninstalledProducts", directoryHint: .isDirectory)
-        try files.createDirectory(at: layout.intermediates, withIntermediateDirectories: true)
-        try XcodeRunner.createDirectory(products, ifMissing: false)
-        try XcodeRunner.createDirectory(uninstalled, ifMissing: false)
-        // Xcode's deployment layout uses relative links from Products to UninstalledProducts.
-        try files.createSymbolicLink(at: directory.appending(path: layout.intermediates.lastPathComponent), withDestinationURL: layout.intermediates)
-        try files.createSymbolicLink(at: layout.intermediates.appending(path: uninstalled.lastPathComponent), withDestinationURL: uninstalled)
-        try files.createSymbolicLink(at: layout.products, withDestinationURL: products)
-        return products
-    }
-
-    static func internalRoot() throws -> URL? {
-        let size = confstr(_CS_DARWIN_USER_TEMP_DIR, nil, 0)
-        guard size > 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-        var path = [CChar](repeating: 0, count: size)
-        guard confstr(_CS_DARWIN_USER_TEMP_DIR, &path, size) == size else { throw POSIXError(.EIO) }
-        let temporary = URL(fileURLWithFileSystemRepresentation: path, isDirectory: true, relativeTo: nil)
-        guard try temporary.resourceValues(forKeys: [.volumeIsInternalKey]).volumeIsInternal == true else { return nil }
-        return temporary.appending(path: "XcodeRunnerTestProducts", directoryHint: .isDirectory)
-    }
-
-    static func allocate(in root: URL) throws -> (products: Self, warnings: [String]) {
-        try XcodeRunner.createDirectory(root, ifMissing: true)
-        // Recover space even if there is too little left to allocate a new folder.
-        let warnings = try removeAbandoned(in: root)
-        let rootLease = try openDirectory(root, flags: O_EXLOCK)
-        defer { try? rootLease.close() }
-        let directory = root.appending(path: UUID().uuidString, directoryHint: .isDirectory)
-        try XcodeRunner.createDirectory(directory, ifMissing: false)
-        return (Self(directory: directory, lease: try openDirectory(directory, flags: O_EXLOCK)), warnings)
-    }
-
-    private static func removeAbandoned(in root: URL) throws -> [String] {
-        var warnings: [String] = []
-        var abandoned: [Self] = []
-        do {
-            // Serialize creation with the scan so a new directory already has a lease when seen.
-            let rootLease = try openDirectory(root, flags: O_EXLOCK)
-            defer { try? rootLease.close() }
-            do {
-                for entry in try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
-                    where UUID(uuidString: entry.lastPathComponent) != nil {
-                    do {
-                        abandoned.append(Self(directory: entry, lease: try openDirectory(entry, flags: O_EXLOCK | O_NONBLOCK)))
-                    } catch let error as NSError where error.code == Int(EWOULDBLOCK) || error.code == Int(ENOENT) {
-                        // A running or recently completed build owns this entry.
-                    } catch {
-                        warnings.append("Could not open previous macOS test products at \(entry.path): \(error.localizedDescription)")
-                    }
-                }
-            } catch {
-                warnings.append("Could not find previous macOS test products: \(error.localizedDescription)")
-            }
-        }
-        for entry in abandoned {
-            defer { try? entry.lease.close() }
-            do { try entry.remove() }
-            catch { warnings.append("Could not remove previous macOS test products at \(entry.directory.path): \(error.localizedDescription)") }
-        }
-        return warnings
-    }
-
-    private static func openDirectory(_ url: URL, flags: Int32) throws -> FileHandle {
-        let descriptor = open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | flags)
-        guard descriptor >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [NSURLErrorKey: url]) }
-        return FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
-    }
-
-    func remove() throws {
-        do { try removeBuildDirectory(directory) }
-        catch let error as CocoaError where error.code == .fileNoSuchFile { }
     }
 }
 

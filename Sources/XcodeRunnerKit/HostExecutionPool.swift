@@ -13,33 +13,22 @@ package enum RunnerWorkload: String, CaseIterable, Sendable {
     }
 
     package init(destination: String, additionalArguments: [String]) {
-        self = Self.destinations(startingWith: destination, additionalArguments: additionalArguments)
-            .allSatisfy { Self.platform(in: $0) == "macOS" } ? .macOS : .simulator
-    }
-
-    static func mayIncludeMacDestination(_ destination: String?, additionalArguments: [String]) -> Bool {
-        destinations(startingWith: destination, additionalArguments: additionalArguments).contains {
-            // Xcode can select a Mac by its destination ID without an explicit platform.
-            platform(in: $0).map { $0 == "macOS" } ?? true
-        }
-    }
-
-    private static func destinations(startingWith destination: String?, additionalArguments: [String]) -> [String] {
         let forwarded = additionalArguments.indices.compactMap { index -> String? in
             let argument = additionalArguments[index]
             if argument.hasPrefix("-destination=") { return String(argument.dropFirst("-destination=".count)) }
             guard argument == "-destination", index + 1 < additionalArguments.count else { return nil }
             return additionalArguments[index + 1]
         }
-        return [destination].compactMap { $0 } + forwarded
+        self = ([destination] + forwarded).allSatisfy(Self.isMacDestination) ? .macOS : .simulator
     }
 
-    private static func platform(in destination: String) -> String? {
-        destination.split(separator: ",").compactMap { part -> String? in
+    private static func isMacDestination(_ destination: String) -> Bool {
+        let platform = destination.split(separator: ",").compactMap { part -> String? in
             let field = part.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
             guard field.count == 2, field[0] == "platform" || field[0] == "generic/platform" else { return nil }
             return field[1]
         }.first
+        return platform == "macOS"
     }
 
     package func pool(in base: HostExecutionPool) -> HostExecutionPool {
