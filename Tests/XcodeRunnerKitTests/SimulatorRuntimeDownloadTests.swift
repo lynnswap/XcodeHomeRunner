@@ -42,6 +42,7 @@ struct SimulatorRuntimeDownloadTests {
     @Test func visionOSRuntimeUsesItsDownloadPlatformName() async throws {
         let fixture = try Fixture()
         defer { fixture.remove() }
+        #expect(SimulatorConfiguration.downloadArguments(forRuntime: "com.apple.CoreSimulator.SimRuntime.visionOS-27-0") == nil)
         let runtimeIdentifier = "com.apple.CoreSimulator.SimRuntime.xrOS-27-0"
         try fixture.writeRuntimes([], to: "before.json")
         try fixture.writeRuntimes([["identifier": runtimeIdentifier, "isAvailable": true]], to: "after.json")
@@ -98,6 +99,24 @@ struct SimulatorRuntimeDownloadTests {
         }
         #expect(!FileManager.default.fileExists(atPath: fixture.root.appending(path: "created").path))
         #expect(!FileManager.default.fileExists(atPath: fixture.root.appending(path: "downloaded").path))
+    }
+
+    @Test func manualInstallationVerifiesTheRequestedOSAcrossBuilds() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let runtime: [String: Any] = [
+            "identifier": Fixture.runtimeIdentifier, "name": "iOS 27.0", "version": "27.0", "buildversion": "24A1", "isAvailable": false,
+        ]
+        let deviceSpecific = runtime.merging(["identifier": Fixture.runtimeIdentifier + "-iPhone19-4", "isAvailable": true]) { _, new in new }
+        try fixture.writeRuntimes([deviceSpecific], to: "before.json")
+        try fixture.writeRuntimes([runtime], to: "after.json")
+        let release = SimulatorRuntimeVersion(platform: .iOS, version: "27.0")
+        await #expect(throws: (any Error).self) { try await fixture.tool.install(release) { _ in } }
+        let available = runtime.merging(["buildversion": "24A2", "isAvailable": true]) { _, new in new }
+        try fixture.writeRuntimes([runtime, available], to: "after.json")
+        try await fixture.tool.install(release) { _ in }
+        #expect(try await Set(fixture.tool.installedRuntimes().map(\.id)).count == 2)
+        #expect(try fixture.calls().filter { $0.hasPrefix("download:") }.count == 1)
     }
 
     private struct Fixture {

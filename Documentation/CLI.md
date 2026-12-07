@@ -99,6 +99,29 @@ workers by default. After a run the pool removes user apps and resets the
 keychain, permissions, location, and status bar. Add `--fresh-simulator` for
 tests that change system data or require a new device.
 
+### Manage a runner’s Simulator runtimes
+
+Open **Simulator Runtimes** in the runner Mac’s Xcode settings to see installed
+builds and their availability. Choose **Add Runtime** to find a platform and
+OS version, then click **Install**. Xcode chooses the build for that version.
+The window and CLI report the Xcode used for installation. They use the
+`DEVELOPER_DIR` in the runner’s job defaults, then its saved Xcode, then the
+system selection. Individual builds can override the developer directory.
+
+From a dashboard, use the Mac name or ID from `host runners`:
+
+```sh
+"$runner" host runtimes list --mac mini
+"$runner" host runtimes list --available --mac mini --json
+"$runner" host runtimes install iOS 26.5 --mac mini
+```
+
+Omit `--mac` to manage the host itself. Use `--local` to address the runner
+service on the current Mac. Both commands accept `--json`. The install
+command waits until the runner confirms the runtime is usable. If you close
+the window or interrupt the CLI, the runner continues installing. Reopen
+the window or run `host runtimes list` to check progress.
+
 ## Shared execution limit
 
 On a configured host, `--local` builds and tests join that Mac's pool for

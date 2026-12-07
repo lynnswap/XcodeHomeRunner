@@ -34,6 +34,7 @@ enum HostLinkRequest: Codable, Sendable {
     case runnerSlots
     /// Reads this runner's activity, or a runner reached through its managing host.
     case activity(mac: HostPairing.ID?, after: RunnerMetricSample.SampleClock?)
+    case simulatorRuntimes(SimulatorRuntimeRequest, mac: HostPairing.ID?)
     case settings(HostSettingsRequest)
     case syncJobOptions(HostJobOptions)
     case github(GitHubRequest)
@@ -209,6 +210,7 @@ enum HostLinkReply: Codable, Sendable {
     case runnerGrant(GitHubRunnerScaleSet.Grant)
     case finishingGitHubJob
     case activity([RunnerMetricSample])
+    case simulatorRuntimes(SimulatorRuntimeReply)
     case packageResponse(PackageFetch.Response)
     case packageData(Data)
     case packageEnd
@@ -406,7 +408,7 @@ enum HostLink {
     /// - A new value in a reply or a report is optional.
     /// - A state that a report names is a type that keeps a raw value it does not know, as `HostState` does. Enums
     ///   that reports carry gain no cases.
-    static let version = 25
+    static let version = 26
     /// The oldest version whose messages this version reads. A Mac that runs an earlier one is shown as running
     /// another version, and the Macs do not pair. Versions before 7 answered only their own version.
     ///

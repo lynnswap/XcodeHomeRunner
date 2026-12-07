@@ -1144,9 +1144,8 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
                 return try await RunnerEnvironment.probeXcode(in: directory, includeRuntimes: includeRuntimes)
             }
             // Registrations made before Xcode was saved with the labels can use only labels verified on this Mac.
-            let selection = try settings.optionsForJobs().values(for: .environment)["DEVELOPER_DIR"]
-                ?? installation.developerDirectory()?.path(percentEncoded: false)
-            return try await RunnerEnvironment.selectedXcode(selection: selection, includeRuntimes: includeRuntimes)
+            let jobXcode = try settings.optionsForJobs().values(for: .environment)["DEVELOPER_DIR"]
+            return try await RunnerEnvironment.selectedXcode(for: installation, jobXcode: jobXcode, includeRuntimes: includeRuntimes)
         } catch {
             try Task.checkCancellation()
             return nil

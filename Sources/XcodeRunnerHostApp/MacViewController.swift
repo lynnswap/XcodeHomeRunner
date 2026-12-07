@@ -165,6 +165,7 @@ private struct SimulatorsSection: View {
 /// The Xcode that the Mac's jobs use when they name none.
 @MainActor
 private struct XcodeSection: View {
+    @State private var showsRuntimes = false
     @Bindable var model: MacPaneModel
     let report: HostSettingsReport
 
@@ -176,6 +177,10 @@ private struct XcodeSection: View {
             }
             .disabled(model.isSavingXcode)
             .accessibilityIdentifier("xcode-for-jobs")
+            if report.supportsSimulatorRuntimes == true {
+                Button("Simulator Runtimes…") { showsRuntimes = true }
+                    .sheet(isPresented: $showsRuntimes) { SimulatorRuntimesView(model: model) }
+            }
             if let problem = model.savedXcodeProblem { ErrorText(problem) }
             if let error = report.xcodeError { ErrorText(error) }
             if let error = model.xcodeSaveError { ErrorText(error) }

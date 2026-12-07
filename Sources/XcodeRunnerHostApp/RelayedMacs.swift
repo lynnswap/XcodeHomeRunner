@@ -45,6 +45,11 @@ final class RelayedMacs: MacList {
     func status(of id: HostPairing.ID) -> PairedMacs.Status { report?.macs.first { $0.id == id }?.status ?? .notFound }
     func settings(of id: HostPairing.ID) -> PairedMacSettings? { settings[id] }
 
+    func runtimes(_ request: SimulatorRuntimeRequest, on id: HostPairing.ID) async throws -> SimulatorRuntimeReply {
+        guard let hosts else { throw CancellationError() }
+        return try await hosts.runtimes(request, on: id, through: host)
+    }
+
     func readActivity(of id: HostPairing.ID, after clock: RunnerMetricSample.SampleClock?) async throws -> [RunnerMetricSample] {
         guard let hosts else { throw CancellationError() }
         return try await hosts.readActivity(of: id, through: host, after: clock)

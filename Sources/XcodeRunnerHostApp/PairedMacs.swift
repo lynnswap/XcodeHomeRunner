@@ -1180,6 +1180,16 @@ final class PairedMacs: MacList {
         return try await requestSettings(.read, from: mac)
     }
 
+    func runtimes(_ request: SimulatorRuntimeRequest, on id: HostPairing.ID) async throws -> SimulatorRuntimeReply {
+        try await runtimes(request, on: nil, through: id)
+    }
+
+    func runtimes(_ request: SimulatorRuntimeRequest, on managed: HostPairing.ID?, through id: HostPairing.ID) async throws -> SimulatorRuntimeReply {
+        guard let mac = mac(id), let endpoint = endpoints[id] else { throw HostLinkError.unreachable("The Mac was not found.") }
+        let message = HostLinkRequest.simulatorRuntimes(request, mac: managed)
+        return try await send(message, to: mac, at: endpoint, timeout: message.replyTimeout).runtimeReply()
+    }
+
     func readActivity(of id: HostPairing.ID, after clock: RunnerMetricSample.SampleClock?) async throws -> [RunnerMetricSample] {
         try await readActivity(of: nil, through: id, after: clock)
     }
@@ -1348,6 +1358,8 @@ extension HostLinkRequest {
             case .install: PairedMacs.changeTimeout
             default: HostLink.requestTimeout
             }
+        case .simulatorRuntimes(.list, _), .simulatorRuntimes(.install, _): PairedMacs.changeTimeout
+        case .simulatorRuntimes(_, let mac): mac == nil ? HostLink.requestTimeout : HostLink.requestTimeout * 2
         case .runnerSlots: HostLink.requestTimeout * 2
         case .activity(let mac, _): mac == nil ? HostLink.requestTimeout : HostLink.requestTimeout * 2
         case .operation, .unpair:

@@ -1583,16 +1583,30 @@ extension RemoteOperation {
             struct Runtime: Decodable {
                 let identifier: String
                 let isAvailable: Bool
+                let buildversion: String?
                 let supportedDeviceTypes: [DeviceType]
+
+                func supports(_ type: String) -> Bool { supportedDeviceTypes.contains { $0.identifier == type } }
             }
             struct Listing: Decodable {
                 let runtimes: [Runtime]
                 let devicetypes: [DeviceType]
             }
             let listing = try JSONDecoder().decode(Listing.self, from: try await xcrun(["simctl", "list", "--json"]))
-            if let installed = listing.runtimes.first(where: { $0.identifier == runtime }) {
-                guard installed.isAvailable, installed.supportedDeviceTypes.contains(where: { $0.identifier == type }) else {
-                    throw RemoteOperationFailure("The installed \(runtime) runtime cannot run \(type).")
+            let installed = listing.runtimes.filter { $0.identifier == runtime }
+            if !installed.isEmpty {
+                let available = installed.filter(\.isAvailable)
+                let supported = available.filter { $0.supports(type) }
+                let incompatible = RemoteOperationFailure("The installed \(runtime) runtime cannot run \(type).")
+                guard !supported.isEmpty else { throw incompatible }
+                if supported.count != available.count {
+                    // simctl create resolves a shared identifier. Without a mapping for this OS, only device
+                    // creation can settle mixed support; listing order does not identify the chosen build.
+                    struct SDKMatch: Decodable { let chosenRuntimeBuild: String? }
+                    let data = try await xcrun(["simctl", "runtime", "match", "list", "-j"])
+                    let choices = try JSONDecoder().decode([String: SDKMatch].self, from: data).values.compactMap(\.chosenRuntimeBuild)
+                    if let selected = available.first(where: { build in build.buildversion.map(choices.contains) == true }),
+                       !selected.supports(type) { throw incompatible }
                 }
             } else {
                 guard SimulatorConfiguration.downloadArguments(forRuntime: runtime) != nil else {
