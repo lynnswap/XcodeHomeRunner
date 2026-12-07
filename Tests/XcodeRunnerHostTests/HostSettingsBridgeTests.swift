@@ -285,7 +285,7 @@ struct HostSettingsBridgeTests {
             "xcrun": """
                 if test "$1" = xcodebuild; then shift; exec "$DEVELOPER_DIR/usr/bin/xcodebuild" "$@"; fi
                 if test "$*" = '--find xcodebuild'; then echo "$DEVELOPER_DIR/usr/bin/xcodebuild"; exit 0; fi
-                if test "$*" = 'simctl runtime match list -j'; then echo '{"iphoneos26.5":{"chosenRuntimeBuild":"23F77"}}'; exit 0; fi
+                if test "$*" = 'simctl runtime match list -j'; then cat "$DEVELOPER_DIR/matches.json"; exit; fi
                 case "$*" in 'simctl list runtimes --json'|'simctl list --json') ;; *) exit 1;; esac
                 if test -f "$DEVELOPER_DIR/installed"; then
                     cat "$DEVELOPER_DIR/inventory.json"
@@ -322,6 +322,8 @@ struct HostSettingsBridgeTests {
         guard case .list(let inventory) = try await runtimes(.list(available: false)) else { throw HostLinkError.unexpectedReply }
         #expect(inventory.mac == "Managed")
         #expect(inventory.installed.map(\.buildVersion) == ["23F10", "23F77"])
+        let matches = developer.appending(path: "matches.json")
+        try Data(#"{"iphoneos26.5":{"chosenRuntimeBuild":"23F77"}}"#.utf8).write(to: matches)
         let test = RemoteOperation(repository: "Project", name: "Project", directory: "", action: "test",
                                    arguments: ["--simulator-runtime=\(identifier)", "--simulator-device-type=phone"])
         try await test.checkDestination(savedXcode: developer, jobXcode: developer.path, allowRuntimeDownload: false)
@@ -330,6 +332,8 @@ struct HostSettingsBridgeTests {
         await #expect(throws: RemoteOperationFailure.self) {
             try await otherDevice.checkDestination(savedXcode: developer, jobXcode: developer.path, allowRuntimeDownload: false)
         }
+        try Data("{}".utf8).write(to: matches)
+        try await test.checkDestination(savedXcode: developer, jobXcode: developer.path, allowRuntimeDownload: false)
 
         await managed.management.shutDown()
         await host.managedMacs.shutDown()

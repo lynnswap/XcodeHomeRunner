@@ -1596,17 +1596,17 @@ extension RemoteOperation {
             let installed = listing.runtimes.filter { $0.identifier == runtime }
             if !installed.isEmpty {
                 let available = installed.filter(\.isAvailable)
-                var selected = available.first
-                if let first = available.first, available.dropFirst().contains(where: { $0.supports(type) != first.supports(type) }) {
-                    // simctl create receives an identifier, so use the selected SDK’s build when competing builds
-                    // disagree. For older OS releases without an SDK mapping, retain simctl’s listing order.
+                let supported = available.filter { $0.supports(type) }
+                let incompatible = RemoteOperationFailure("The installed \(runtime) runtime cannot run \(type).")
+                guard !supported.isEmpty else { throw incompatible }
+                if supported.count != available.count {
+                    // simctl create resolves a shared identifier. Without a mapping for this OS, only device
+                    // creation can settle mixed support; listing order does not identify the chosen build.
                     struct SDKMatch: Decodable { let chosenRuntimeBuild: String? }
                     let data = try await xcrun(["simctl", "runtime", "match", "list", "-j"])
                     let choices = try JSONDecoder().decode([String: SDKMatch].self, from: data).values.compactMap(\.chosenRuntimeBuild)
-                    selected = available.first { build in build.buildversion.map(choices.contains) == true } ?? first
-                }
-                guard selected?.supports(type) == true else {
-                    throw RemoteOperationFailure("The installed \(runtime) runtime cannot run \(type).")
+                    if let selected = available.first(where: { build in build.buildversion.map(choices.contains) == true }),
+                       !selected.supports(type) { throw incompatible }
                 }
             } else {
                 guard SimulatorConfiguration.downloadArguments(forRuntime: runtime) != nil else {
