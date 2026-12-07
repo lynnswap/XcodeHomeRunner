@@ -285,6 +285,7 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
     let resourceSample: RunnerMetricSample?
     /// Older runners and relays only pass the latest sample in their settings reports.
     let supportsActivityHistory: Bool?
+    let supportsSimulatorRuntimes: Bool?
     let additionalPoolStatus: [String: HostExecutionPool.Status]?
     let hostState: HostState
     let isPaused: Bool
@@ -324,6 +325,7 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
         resourceSample = settings.resourceHistory.samples.last
         additionalPoolStatus = settings.additionalPoolStatus
         supportsActivityHistory = true
+        supportsSimulatorRuntimes = true
         hostState = settings.hostState
         isPaused = settings.isPaused
         runnerLabels = settings.runnerLabels
@@ -417,6 +419,7 @@ final class HostSettingsModel: HostSettingsDisplay {
     let managedMacs: PairedMacs
     /// Answers a dashboard's requests about the Macs that this host manages.
     let managedMacsRelay = ManagedMacsRelay()
+    let simulatorRuntimes = SimulatorRuntimeManager()
     let settingsService: HostSettingsService
     /// Runs the builds and tests that dashboards send to this Mac.
     let operations: RemoteOperations

@@ -1590,8 +1590,11 @@ extension RemoteOperation {
                 let devicetypes: [DeviceType]
             }
             let listing = try JSONDecoder().decode(Listing.self, from: try await xcrun(["simctl", "list", "--json"]))
-            if let installed = listing.runtimes.first(where: { $0.identifier == runtime }) {
-                guard installed.isAvailable, installed.supportedDeviceTypes.contains(where: { $0.identifier == type }) else {
+            let installed = listing.runtimes.filter { $0.identifier == runtime }
+            if !installed.isEmpty {
+                guard installed.contains(where: { build in
+                    build.isAvailable && build.supportedDeviceTypes.contains { $0.identifier == type }
+                }) else {
                     throw RemoteOperationFailure("The installed \(runtime) runtime cannot run \(type).")
                 }
             } else {

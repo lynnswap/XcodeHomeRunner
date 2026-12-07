@@ -141,6 +141,13 @@ final class MacPaneModel: PaneSaving {
         }
     }
 
+    func runtimes(_ request: SimulatorRuntimeRequest) async throws -> SimulatorRuntimeReply {
+        switch source {
+        case .thisMac(let settings): try await settings.simulatorRuntimes.answer(request, settings: settings)
+        case .listed(let macs, let id): try await macs.runtimes(request, on: id)
+        }
+    }
+
     // MARK: Runner services
 
     var isChangingPause: Bool { paired?.isChangingPause ?? false }

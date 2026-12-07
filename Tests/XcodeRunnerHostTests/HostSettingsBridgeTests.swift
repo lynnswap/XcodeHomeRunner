@@ -38,6 +38,25 @@ struct HostSettingsBridgeTests {
         #expect(try GitHubHostConfiguration.load(from: record).repositories == [first])
     }
 
+    @Test func runtimeCatalogOffersOneDownloadPerCompatibleOSVersion() throws {
+        let runtime: [String: Any] = [
+            "category": "simulator", "platform": "com.apple.platform.iphoneos",
+            "simulatorVersion": ["version": "27.0"], "fileSize": 200,
+        ]
+        func entry(_ fields: [String: Any]) -> [String: Any] { runtime.merging(fields) { _, value in value } }
+        let data = try PropertyListSerialization.data(fromPropertyList: ["downloadables": [
+            runtime, entry(["fileSize": 100, "architectures": ["arm64"]]),
+            entry(["platform": "com.apple.platform.xros"]),
+            entry(["fileSize": 50, "hostRequirements": ["maxHostVersion": "26.99.0"]]),
+            entry(["fileSize": 25, "hostRequirements": ["minXcodeVersion": "27.2"]]),
+        ]], format: .binary, options: 0)
+        let downloads = try RuntimeDownload.decodeCatalog(data, macOS: "27.0", xcode: "27.1", architecture: "arm64")
+        #expect(downloads.map(\.minimumBytes) == [100, 200])
+        let intel = try RuntimeDownload.decodeCatalog(data, macOS: "27.0", xcode: "27.1", architecture: "x86_64")
+        #expect(intel.map(\.release.platform) == [.iOS])
+        #expect(downloads.first?.release == .init(platform: .iOS, version: "27.0"))
+    }
+
     @Test func runnerHistoryFollowsElapsedTimeWhenTheClockChanges() {
         let session = UUID()
         let first = RunnerMetricSample(time: .now, clock: .init(session: session, elapsed: 0), cpu: nil, memory: nil)
@@ -251,6 +270,60 @@ struct HostSettingsBridgeTests {
         await #expect(throws: HostSettingsError.self) {
             _ = try await HostControl.Status.output(host: nil, mac: "Another Mac", over: bridge)
         }
+
+        let developer = root.appending(path: "Fixture Xcode.app/Contents/Developer")
+        let tools = developer.appending(path: "usr/bin")
+        try FileManager.default.createDirectory(at: tools, withIntermediateDirectories: true)
+        for (name, script) in [
+            "xcodebuild": """
+                case "$1" in
+                    -version) echo 'Xcode 27.2';;
+                    -downloadPlatform) test "$2 $3 $4" = 'iOS -buildVersion 26.5' && touch "$DEVELOPER_DIR/installed";;
+                    *) exit 1;;
+                esac
+                """,
+            "xcrun": """
+                if test "$1" = xcodebuild; then shift; exec "$DEVELOPER_DIR/usr/bin/xcodebuild" "$@"; fi
+                if test "$*" = '--find xcodebuild'; then echo "$DEVELOPER_DIR/usr/bin/xcodebuild"; exit 0; fi
+                case "$*" in 'simctl list runtimes --json'|'simctl list --json') ;; *) exit 1;; esac
+                if test -f "$DEVELOPER_DIR/installed"; then
+                    cat "$DEVELOPER_DIR/inventory.json"
+                else
+                    echo '{"runtimes":[]}'
+                fi
+                """,
+        ] {
+            let url = tools.appending(path: name)
+            try ("#!/bin/sh\n" + script).write(to: url, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+        }
+        let identifier = "com.apple.CoreSimulator.SimRuntime.iOS-26-5"
+        let installed: [String: Any] = [
+            "identifier": identifier, "name": "iOS 26.5", "version": "26.5", "buildversion": "23F77",
+            "isAvailable": true, "supportedDeviceTypes": [["identifier": "phone"]],
+        ]
+        let unavailable = installed.merging(["buildversion": "23F10", "isAvailable": false]) { _, new in new }
+        try JSONSerialization.data(withJSONObject: ["runtimes": [unavailable, installed], "devicetypes": []])
+            .write(to: developer.appending(path: "inventory.json"))
+        _ = try managed.installation.saveDeveloperDirectory(developer)
+        let pane = MacPaneModel(macs: host.managedMacs, id: mac.id, removed: {})
+        guard case .installation(let started) = try await pane.runtimes(.install(.init(platform: .iOS, version: "26.5"))) else {
+            throw HostLinkError.unexpectedReply
+        }
+        func runtimes(_ request: SimulatorRuntimeRequest) async throws -> SimulatorRuntimeReply {
+            try await HostControl.reply(to: .simulatorRuntimes(request, mac: mac.id), over: bridge).runtimeReply()
+        }
+        try await waitUntil {
+            guard case .installation(let current) = try await runtimes(.status(started.id)) else { throw HostLinkError.unexpectedReply }
+            if let error = current.error { throw HostSettingsError(error) }
+            return current.finished
+        }
+        guard case .list(let inventory) = try await runtimes(.list(available: false)) else { throw HostLinkError.unexpectedReply }
+        #expect(inventory.mac == "Managed")
+        #expect(inventory.installed.map(\.buildVersion) == ["23F10", "23F77"])
+        let test = RemoteOperation(repository: "Project", name: "Project", directory: "", action: "test",
+                                   arguments: ["--simulator-runtime=\(identifier)", "--simulator-device-type=phone"])
+        try await test.checkDestination(savedXcode: developer, jobXcode: developer.path, allowRuntimeDownload: false)
 
         await managed.management.shutDown()
         await host.managedMacs.shutDown()

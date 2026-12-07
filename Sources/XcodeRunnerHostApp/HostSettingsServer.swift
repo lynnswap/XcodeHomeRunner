@@ -91,6 +91,8 @@ final class HostSettingsRequestHandler: NSObject, HostSettingsBridgeProtocol {
     private func answer(_ request: HostLinkRequest) async -> (reply: HostLinkReply, followUp: FollowUp?) {
         let settings = settings
         switch request {
+        case .simulatorRuntimes(let request, let mac):
+            return (await settings.answerRuntimes(request, mac: mac), nil)
         case .settings(let request):
             let reply = await settings.answer(request)
             let followUp: FollowUp = { await settings.finish(request, answeredWith: reply, registersRunners: true) }

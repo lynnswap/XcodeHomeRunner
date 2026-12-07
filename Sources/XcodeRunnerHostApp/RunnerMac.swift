@@ -75,12 +75,16 @@ enum RunnerEnvironment {
     }
 
     static func detect(_ installation: HostInstallation, jobXcode: String? = nil) async throws -> Detection {
-        let selection = try jobXcode ?? installation.developerDirectory()?.path(percentEncoded: false)
-        let xcode = try await selectedXcode(selection: selection, includeRuntimes: true)
+        let xcode = try await selectedXcode(for: installation, jobXcode: jobXcode, includeRuntimes: true)
         let installed = InstalledXcode.installed().map(\.version)
         return Detection(labels: labels(macOS: ProcessInfo.processInfo.operatingSystemVersion,
             selected: xcode?.version, installed: installed, runtimes: xcode?.runtimes ?? []).sorted(),
             developerDirectory: xcode?.developerDirectory)
+    }
+
+    static func selectedXcode(for installation: HostInstallation, jobXcode: String?, includeRuntimes: Bool) async throws -> Xcode? {
+        let selection = try jobXcode ?? installation.developerDirectory()?.path(percentEncoded: false)
+        return try await selectedXcode(selection: selection, includeRuntimes: includeRuntimes)
     }
 
     static func selectedXcode(selection: String?, includeRuntimes: Bool) async throws -> Xcode? {

@@ -13,7 +13,7 @@ struct HostControl: AsyncParsableCommand {
         commandName: "xcode-runner host",
         abstract: "Manage the paired host and its runners, or the local service on an unpaired host Mac.",
         subcommands: [
-            Status.self, Runners.self, Configure.self, Pause.self, Resume.self, Restart.self, Labels.self, GitHub.self, Pairing.self, Macs.self,
+            Status.self, Runners.self, Runtimes.self, Configure.self, Pause.self, Resume.self, Restart.self, Labels.self, GitHub.self, Pairing.self, Macs.self,
         ]
     )
 
@@ -809,6 +809,16 @@ struct HostControl: AsyncParsableCommand {
         over bridge: (HostSettingsBridgeRequest) async throws -> HostSettingsBridgeResponse = HostSettingsBridge.request,
         _ request: (HostPairing.ID) throws -> ManagedMacsRequest
     ) async throws -> ManagedMacsReport.Mac {
+        let id = try await managedID(mac, on: host, over: bridge)
+        guard case .macs(let report) = try await reply(to: .macs(request(id)), on: host, over: bridge),
+              let answered = report.macs.first(where: { $0.id == id }) else { throw unexpectedAnswer }
+        return answered
+    }
+
+    @MainActor static func managedID(
+        _ mac: String, on host: PairedMac?,
+        over bridge: (HostSettingsBridgeRequest) async throws -> HostSettingsBridgeResponse = HostSettingsBridge.request
+    ) async throws -> HostPairing.ID {
         guard case .macs(let list) = try await reply(to: .macs(.read(refreshing: nil)), on: host, over: bridge) else {
             throw unexpectedAnswer
         }
@@ -820,9 +830,7 @@ struct HostControl: AsyncParsableCommand {
         guard named.count == 1 else {
             throw HostSettingsError("The host manages \(named.count) Macs named \(mac). Pass the ID of one.")
         }
-        guard case .macs(let report) = try await reply(to: .macs(request(match.id)), on: host, over: bridge),
-              let answered = report.macs.first(where: { $0.id == match.id }) else { throw unexpectedAnswer }
-        return answered
+        return match.id
     }
 
     /// Signs the host out or reloads its repositories, and prints its answer. The host reports what went wrong with

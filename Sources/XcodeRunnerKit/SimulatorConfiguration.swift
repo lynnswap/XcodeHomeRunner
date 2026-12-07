@@ -16,13 +16,7 @@ public struct SimulatorConfiguration: Sendable {
 
     /// The platform and build version xcodebuild can download for a standard runtime identifier.
     package static func downloadArguments(forRuntime identifier: String) -> [String]? {
-        let prefix = "com.apple.CoreSimulator.SimRuntime."
-        guard identifier.hasPrefix(prefix) else { return nil }
-        let parts = identifier.dropFirst(prefix.count).split(separator: "-", omittingEmptySubsequences: false)
-        let platforms = ["iOS": "iOS", "tvOS": "tvOS", "watchOS": "watchOS", "xrOS": "visionOS"]
-        guard parts.count >= 3, let runtimePlatform = parts.first, let platform = platforms[String(runtimePlatform)],
-              parts.dropFirst().allSatisfy({ !$0.isEmpty && $0.allSatisfy(\.isNumber) }) else { return nil }
-        return ["-downloadPlatform", platform, "-buildVersion", parts.dropFirst().joined(separator: ".")]
+        SimulatorRuntimeVersion(runtimeIdentifier: identifier)?.downloadArguments
     }
 }
 
@@ -43,7 +37,7 @@ public struct SimulatorCleanupFailure: Error, LocalizedError {
     }
 }
 
-struct SimulatorTool: Sendable {
+package struct SimulatorTool: Sendable {
     var executableURL = URL(filePath: "/usr/bin/xcrun")
     var developerDirectory: URL?
     var inheritedLeaseDescriptor: Int32?
@@ -77,10 +71,18 @@ struct SimulatorTool: Sendable {
         }
     }
 
+    private struct RuntimeListing<Element: Decodable>: Decodable {
+        let runtimes: [Element]
+    }
+
+    func listRuntimes<Element: Decodable>(_ type: Element.Type) async throws -> [Element] {
+        let output = try await call(["list", "runtimes", "--json"], outputLimit: .max)
+        return try JSONDecoder().decode(RuntimeListing<Element>.self, from: Data(output.utf8)).runtimes
+    }
+
     private func runtime(_ identifier: String) async throws -> Runtime? {
-        struct Listing: Decodable { let runtimes: [Runtime] }
-        let output = try await call(["list", "runtimes", "--json"])
-        return try JSONDecoder().decode(Listing.self, from: Data(output.utf8)).runtimes.first { $0.identifier == identifier }
+        let matches = try await listRuntimes(Runtime.self).filter { $0.identifier == identifier }
+        return matches.first(where: \.isAvailable) ?? matches.first
     }
 
     func prepareRuntime(_ identifier: String) async throws {
@@ -170,7 +172,7 @@ struct SimulatorTool: Sendable {
             .standardizedFileURL.resolvingSymlinksInPath()
     }
 
-    private func call(_ arguments: [String]) async throws -> String {
+    private func call(_ arguments: [String], outputLimit: Int = 1_048_576) async throws -> String {
         var options = PlatformOptions()
         options.createSession = true
         options.teardownSequence = [.send(signal: .kill, toProcessGroup: true, allowedDurationToNextStep: .zero)]
@@ -190,7 +192,7 @@ struct SimulatorTool: Sendable {
             arguments: .init(["simctl"] + arguments),
             environment: .inherit.updating(environment),
             platformOptions: options,
-            output: .string(limit: 1_048_576),
+            output: .string(limit: outputLimit),
             error: .string(limit: 1_048_576)
         )
         guard result.terminationStatus.isSuccess else {

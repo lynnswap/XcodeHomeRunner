@@ -131,6 +131,12 @@ final class HostManagement {
                     connected: { version in await self.connected(pairing.id, version: version) }
                 ) { request, reply, next in
                     switch request {
+                    case .simulatorRuntimes(let request, let mac):
+                        guard let settings = await self.settings, mac == nil || role == .dashboard else {
+                            try await reply(.refused("This Mac cannot manage runtimes on the requested runner."))
+                            return
+                        }
+                        try await reply(settings.answerRuntimes(request, mac: mac))
                     case .activity(let mac, let clock):
                         guard let settings = await self.settings else {
                             try await reply(.refused("\(self.name) cannot share its activity."))

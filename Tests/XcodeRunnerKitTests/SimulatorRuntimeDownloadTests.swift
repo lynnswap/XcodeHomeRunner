@@ -100,6 +100,24 @@ struct SimulatorRuntimeDownloadTests {
         #expect(!FileManager.default.fileExists(atPath: fixture.root.appending(path: "downloaded").path))
     }
 
+    @Test func manualInstallationVerifiesTheRequestedOSAcrossBuilds() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let runtime: [String: Any] = [
+            "identifier": Fixture.runtimeIdentifier, "name": "iOS 27.0", "version": "27.0", "buildversion": "24A1", "isAvailable": false,
+        ]
+        let deviceSpecific = runtime.merging(["identifier": Fixture.runtimeIdentifier + "-iPhone19-4", "isAvailable": true]) { _, new in new }
+        try fixture.writeRuntimes([deviceSpecific], to: "before.json")
+        try fixture.writeRuntimes([runtime], to: "after.json")
+        let release = SimulatorRuntimeVersion(platform: .iOS, version: "27.0")
+        await #expect(throws: (any Error).self) { try await fixture.tool.install(release) { _ in } }
+        let available = runtime.merging(["buildversion": "24A2", "isAvailable": true]) { _, new in new }
+        try fixture.writeRuntimes([runtime, available], to: "after.json")
+        try await fixture.tool.install(release) { _ in }
+        #expect(try await Set(fixture.tool.installedRuntimes().map(\.id)).count == 2)
+        #expect(try fixture.calls().filter { $0.hasPrefix("download:") }.count == 1)
+    }
+
     private struct Fixture {
         static let runtimeIdentifier = "com.apple.CoreSimulator.SimRuntime.iOS-27-0"
         static let deviceIdentifier = "01010101-0202-0303-0404-050505050505"
