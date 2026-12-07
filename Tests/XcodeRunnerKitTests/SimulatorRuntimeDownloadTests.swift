@@ -42,6 +42,7 @@ struct SimulatorRuntimeDownloadTests {
     @Test func visionOSRuntimeUsesItsDownloadPlatformName() async throws {
         let fixture = try Fixture()
         defer { fixture.remove() }
+        #expect(SimulatorConfiguration.downloadArguments(forRuntime: "com.apple.CoreSimulator.SimRuntime.visionOS-27-0") == nil)
         let runtimeIdentifier = "com.apple.CoreSimulator.SimRuntime.xrOS-27-0"
         try fixture.writeRuntimes([], to: "before.json")
         try fixture.writeRuntimes([["identifier": runtimeIdentifier, "isAvailable": true]], to: "after.json")

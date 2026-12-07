@@ -27,7 +27,7 @@ package struct SimulatorRuntimeVersion: Hashable, Codable, Sendable, Identifiabl
         let prefix = "com.apple.CoreSimulator.SimRuntime."
         guard runtimeIdentifier.hasPrefix(prefix) else { return nil }
         let parts = runtimeIdentifier.dropFirst(prefix.count).split(separator: "-", omittingEmptySubsequences: false)
-        guard parts.count >= 3, let name = parts.first,
+        guard parts.count >= 3, let name = parts.first, name != "visionOS",
               let platform = Platform(rawValue: name == "xrOS" ? "visionOS" : String(name)),
               parts.dropFirst().allSatisfy({ !$0.isEmpty && $0.allSatisfy(\.isNumber) }) else { return nil }
         self.init(platform: platform, version: parts.dropFirst().joined(separator: "."))

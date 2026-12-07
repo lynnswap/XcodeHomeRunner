@@ -285,6 +285,7 @@ struct HostSettingsBridgeTests {
             "xcrun": """
                 if test "$1" = xcodebuild; then shift; exec "$DEVELOPER_DIR/usr/bin/xcodebuild" "$@"; fi
                 if test "$*" = '--find xcodebuild'; then echo "$DEVELOPER_DIR/usr/bin/xcodebuild"; exit 0; fi
+                if test "$*" = 'simctl runtime match list -j'; then echo '{"iphoneos26.5":{"chosenRuntimeBuild":"23F77"}}'; exit 0; fi
                 case "$*" in 'simctl list runtimes --json'|'simctl list --json') ;; *) exit 1;; esac
                 if test -f "$DEVELOPER_DIR/installed"; then
                     cat "$DEVELOPER_DIR/inventory.json"
@@ -302,8 +303,8 @@ struct HostSettingsBridgeTests {
             "identifier": identifier, "name": "iOS 26.5", "version": "26.5", "buildversion": "23F77",
             "isAvailable": true, "supportedDeviceTypes": [["identifier": "phone"]],
         ]
-        let unavailable = installed.merging(["buildversion": "23F10", "isAvailable": false]) { _, new in new }
-        try JSONSerialization.data(withJSONObject: ["runtimes": [unavailable, installed], "devicetypes": []])
+        let other = installed.merging(["buildversion": "23F10", "supportedDeviceTypes": [["identifier": "other"]]]) { _, new in new }
+        try JSONSerialization.data(withJSONObject: ["runtimes": [other, installed], "devicetypes": []])
             .write(to: developer.appending(path: "inventory.json"))
         _ = try managed.installation.saveDeveloperDirectory(developer)
         let pane = MacPaneModel(macs: host.managedMacs, id: mac.id, removed: {})
@@ -324,6 +325,11 @@ struct HostSettingsBridgeTests {
         let test = RemoteOperation(repository: "Project", name: "Project", directory: "", action: "test",
                                    arguments: ["--simulator-runtime=\(identifier)", "--simulator-device-type=phone"])
         try await test.checkDestination(savedXcode: developer, jobXcode: developer.path, allowRuntimeDownload: false)
+        let otherDevice = RemoteOperation(repository: "Project", name: "Project", directory: "", action: "test",
+                                         arguments: ["--simulator-runtime=\(identifier)", "--simulator-device-type=other"])
+        await #expect(throws: RemoteOperationFailure.self) {
+            try await otherDevice.checkDestination(savedXcode: developer, jobXcode: developer.path, allowRuntimeDownload: false)
+        }
 
         await managed.management.shutDown()
         await host.managedMacs.shutDown()

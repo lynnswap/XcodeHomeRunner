@@ -1583,7 +1583,10 @@ extension RemoteOperation {
             struct Runtime: Decodable {
                 let identifier: String
                 let isAvailable: Bool
+                let buildversion: String?
                 let supportedDeviceTypes: [DeviceType]
+
+                func supports(_ type: String) -> Bool { supportedDeviceTypes.contains { $0.identifier == type } }
             }
             struct Listing: Decodable {
                 let runtimes: [Runtime]
@@ -1592,9 +1595,17 @@ extension RemoteOperation {
             let listing = try JSONDecoder().decode(Listing.self, from: try await xcrun(["simctl", "list", "--json"]))
             let installed = listing.runtimes.filter { $0.identifier == runtime }
             if !installed.isEmpty {
-                guard installed.contains(where: { build in
-                    build.isAvailable && build.supportedDeviceTypes.contains { $0.identifier == type }
-                }) else {
+                let available = installed.filter(\.isAvailable)
+                var selected = available.first
+                if let first = available.first, available.dropFirst().contains(where: { $0.supports(type) != first.supports(type) }) {
+                    // simctl create receives an identifier, so use the selected SDK’s build when competing builds
+                    // disagree. For older OS releases without an SDK mapping, retain simctl’s listing order.
+                    struct SDKMatch: Decodable { let chosenRuntimeBuild: String? }
+                    let data = try await xcrun(["simctl", "runtime", "match", "list", "-j"])
+                    let choices = try JSONDecoder().decode([String: SDKMatch].self, from: data).values.compactMap(\.chosenRuntimeBuild)
+                    selected = available.first { build in build.buildversion.map(choices.contains) == true } ?? first
+                }
+                guard selected?.supports(type) == true else {
                     throw RemoteOperationFailure("The installed \(runtime) runtime cannot run \(type).")
                 }
             } else {
