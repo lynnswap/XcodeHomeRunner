@@ -140,6 +140,63 @@ struct HostPairingTests {
         await macs.shutDown()
     }
 
+    @Test func managementAcceptsItsPairedMacAfterItsPortBecomesAvailable() async throws {
+        let occupied = try await listener(key: SymmetricKey(size: .bits256)) { _, _, _ in }
+        defer { occupied.task.cancel() }
+        let management = HostManagement(
+            store: MemorySecretStore(), name: "Managed", advertises: false,
+            listeningEndpoint: occupied.endpoint
+        )
+        let macs = PairedMacs(store: MemorySecretStore(), name: "Manager", role: .manager, browses: false)
+        let mac = try await pair(macs, with: management)
+        try await waitUntil { management.errorMessage != nil }
+        #expect(management.managementPort == nil)
+
+        occupied.task.cancel()
+        _ = await occupied.task.result
+        try await waitUntil { management.managementPort != nil }
+        #expect(management.errorMessage == nil)
+        let reply = try await HostLink.send(.unpair, to: occupied.endpoint, key: mac.pairing.symmetricKey, identity: mac.id.uuidString)
+        guard case .unpaired = reply else {
+            Issue.record("Expected the recovered listener to acknowledge the unpair request, got \(reply)")
+            return
+        }
+        await management.shutDown()
+        await macs.shutDown()
+    }
+
+    @Test func shortServiceRunsBackOffUntilAServiceStaysUp() {
+        var previous: Duration?
+        for seconds in [1, 2, 4, 8, 16, 32, 60, 60] {
+            let delay = HostLink.serviceRetryDelay(afterRunningFor: .zero, previousDelay: previous)
+            #expect(delay == .seconds(seconds))
+            previous = delay
+        }
+        #expect(HostLink.serviceRetryDelay(afterRunningFor: .seconds(60), previousDelay: previous) == .seconds(1))
+    }
+
+    @Test func pairedMacStatusWhileBrowsingWaitsForLocalNetworkAccess() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let managed = managedMac(at: root)
+        let macs = PairedMacs(store: MemorySecretStore(), name: "Manager", role: .manager, browses: false)
+        let mac = try await pair(macs, with: managed.management)
+        try await waitUntil { managed.management.managementPort != nil }
+        await macs.checkStatus(of: mac.id, at: try local(managed.management.managementPort))
+        #expect(macs.status(of: mac.id) == .online)
+
+        macs.browsingStateChanged(.waiting(.dns(DNSServiceErrorType(kDNSServiceErr_PolicyDenied))))
+        #expect(macs.status(of: mac.id) == .checking)
+        #expect(macs.endpoint(for: mac) == nil)
+        #expect(macs.message == "Allow XcodeHomeRunner in System Settings > Privacy & Security > Local Network to find other Macs.")
+        macs.browsingStateChanged(.ready)
+        #expect(macs.message == nil)
+        #expect(macs.status(of: mac.id) == .notFound)
+
+        await managed.management.shutDown()
+        await macs.shutDown()
+    }
+
     @Test func aMacChangesEndpointsWhileReceivingJobDefaults() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

@@ -49,6 +49,7 @@ final class HostManagement {
     private let store: any SecretStore
     let name: String
     private let advertises: Bool
+    private let listeningEndpoint: NWEndpoint?
     private let version: Int
     private var hostID = UUID()
     private(set) var manager: HostPairing?
@@ -66,7 +67,12 @@ final class HostManagement {
     private(set) var versionMismatches: [HostPairing.ID: VersionMismatch] = [:]
     /// Why the last pairing window closed without pairing.
     private(set) var pairingMessage: String?
-    private(set) var errorMessage: String?
+    private var pairingError: String?
+    private var listeningErrors: [HostPairing.ID: String] = [:]
+    var errorMessage: String? {
+        let errors = [pairingError].compactMap { $0 } + listeningErrors.values.sorted()
+        return errors.isEmpty ? nil : errors.joined(separator: "\n")
+    }
     /// Answers the paired Macs' requests to read and change this Mac's settings and runners.
     @ObservationIgnored weak var settings: HostSettingsModel?
     /// Outlives a window that closed when the Macs paired, until the asking Mac gets the reply.
@@ -80,13 +86,17 @@ final class HostManagement {
     /// - Parameters:
     ///   - advertises: Whether listeners register Bonjour services. Tests connect to the listening ports instead.
     ///   - version: The version of this Mac's messages.
-    init(store: any SecretStore, name: String, advertises: Bool = true, version: Int = HostLink.version) {
+    init(
+        store: any SecretStore, name: String, advertises: Bool = true, version: Int = HostLink.version,
+        listeningEndpoint: NWEndpoint? = nil
+    ) {
         self.store = store
         self.name = name
         self.advertises = advertises
+        self.listeningEndpoint = listeningEndpoint
         self.version = version
         do { try readPairings() }
-        catch { errorMessage = "Could not read this Mac's pairing: \(error.localizedDescription)" }
+        catch { pairingError = "Could not read this Mac's pairing: \(error.localizedDescription)" }
     }
 
     private func readPairings() throws {
@@ -95,7 +105,7 @@ final class HostManagement {
         manager = record?.manager
         dashboards = record?.dashboards ?? []
         hasReadPairings = true
-        errorMessage = nil
+        pairingError = nil
     }
 
     /// Keychain may first become available after the host has launched.
@@ -123,11 +133,15 @@ final class HostManagement {
         // This Mac advertises one service for each pairing, and a service name has to be its only one of that type.
         let serviceName = role == .manager ? name : pairing.id.uuidString
         listeners[pairing.id] = Task {
-            do {
+            await HostLink.maintainService(onFailure: { error in
+                showListeningFailure(error, for: pairing)
+            }) {
                 try await HostLink.listen(
                     key: pairing.symmetricKey, identity: pairing.id.uuidString, version: version,
                     advertising: advertises ? .bonjour(name: serviceName, type: HostLink.managementService, txtRecord: txtRecord) : nil,
-                    ready: { port in await self.listenerIsReady(port, for: pairing.id) },
+                    localEndpoint: listeningEndpoint,
+                    ready: { port in self.listenerIsReady(port, for: pairing.id) },
+                    waiting: { error in self.showListeningFailure(error, for: pairing) },
                     connected: { version in await self.connected(pairing.id, version: version) }
                 ) { request, reply, next in
                     switch request {
@@ -283,9 +297,6 @@ final class HostManagement {
                         await self.stopListening(to: pairing.id)
                     }
                 }
-            } catch is CancellationError {
-            } catch {
-                showListeningFailure(error, for: pairing)
             }
         }
     }
@@ -295,6 +306,7 @@ final class HostManagement {
         pairingTask = nil
         listeners = [:]
         ports = [:]
+        listeningErrors = [:]
         for task in tasks { task.cancel() }
         for task in tasks { await task.value }
     }
@@ -433,7 +445,7 @@ final class HostManagement {
         do {
             try store.write(JSONEncoder().encode(record))
         } catch {
-            errorMessage = "Could not save the pairing: \(error.localizedDescription)"
+            pairingError = "Could not save the pairing: \(error.localizedDescription)"
             throw PairingRefusal("\(name) could not save the pairing.")
         }
         pairingWindow = nil
@@ -466,20 +478,21 @@ final class HostManagement {
         do {
             try store.write(JSONEncoder().encode(record))
         } catch {
-            errorMessage = "Could not remove the pairing: \(error.localizedDescription)"
+            pairingError = "Could not remove the pairing: \(error.localizedDescription)"
             return .failure(error)
         }
         let managerChanged = manager?.id != record.manager?.id
         manager = record.manager
         dashboards = record.dashboards
         if managerChanged { managementChanged() }
-        errorMessage = nil
+        pairingError = nil
         return .success(())
     }
 
     private func stopListening(to id: HostPairing.ID) {
         listeners.removeValue(forKey: id)?.cancel()
         ports[id] = nil
+        listeningErrors[id] = nil
         versionMismatches[id] = nil
     }
 
@@ -507,13 +520,13 @@ final class HostManagement {
     private func listenerIsReady(_ port: NWEndpoint.Port, for id: HostPairing.ID) {
         guard listeners[id] != nil else { return }
         ports[id] = port
+        listeningErrors[id] = nil
     }
 
     private func showListeningFailure(_ error: any Error, for pairing: HostPairing) {
-        guard manager == pairing || dashboards.contains(pairing) else { return }
-        listeners[pairing.id] = nil
+        guard listeners[pairing.id] != nil else { return }
         ports[pairing.id] = nil
-        errorMessage = "Could not accept connections from \(pairing.name): \(error.localizedDescription)"
+        listeningErrors[pairing.id] = "Could not accept connections from \(pairing.name): \(error.localizedDescription)"
     }
 }
 

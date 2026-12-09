@@ -400,7 +400,12 @@ final class PairedMacs: MacList {
     var isDiscovering: Bool { discoveryUsers > 0 }
     /// The dashboard reaches the runner Macs through its paired host.
     private var relayed: [HostPairing.ID: RelayedMacs] = [:]
-    private(set) var message: String?
+    private var pairingMessage: String?
+    private var browsingError: (any Error)?
+    var message: String? {
+        let messages = [pairingMessage, browsingError.map(Self.browsingProblem)].compactMap { $0 }
+        return messages.isEmpty ? nil : messages.joined(separator: "\n")
+    }
     private(set) var discoveryMessage: String?
     private(set) var codeConfirmation: CodeConfirmation?
     private var confirmation: (id: UUID, continuation: CheckedContinuation<Void, any Error>)?
@@ -419,6 +424,7 @@ final class PairedMacs: MacList {
     @ObservationIgnored private var statusChecks: [HostPairing.ID: Task<Void, Never>] = [:]
     private var isShuttingDown = false
     private var browsing: Task<Void, Never>?
+    @ObservationIgnored private var currentBrowser: NetworkBrowser<Bonjour>?
     private var pairableBrowsing: Task<Void, Never>?
 
     /// - Parameters:
@@ -439,7 +445,7 @@ final class PairedMacs: MacList {
             macs = try readPairings()
             for mac in macs { settings[mac.id] = PairedMacSettings() }
         } catch {
-            message = "Could not read the paired Macs: \(error.localizedDescription)"
+            pairingMessage = "Could not read the paired Macs: \(error.localizedDescription)"
         }
     }
 
@@ -460,7 +466,10 @@ final class PairedMacs: MacList {
     }
 
     func mac(_ id: HostPairing.ID) -> PairedMac? { macs.first { $0.id == id } }
-    func status(of id: HostPairing.ID) -> Status { statuses[id] ?? .notFound }
+    func status(of id: HostPairing.ID) -> Status {
+        if browsingError != nil { return .checking }
+        return statuses[id] ?? .notFound
+    }
     func settings(of id: HostPairing.ID) -> PairedMacSettings? { settings[id] }
     var pairedWith: MacReference { .thisMac }
     var listedMacs: [ListedMac] { macs.map(\.listed) }
@@ -485,6 +494,7 @@ final class PairedMacs: MacList {
     /// Finds the paired Macs on the local network. Browsing waits for the first pairing, so a Mac that paired with
     /// no Macs does not ask for local network access.
     func start() {
+        guard !isShuttingDown else { return }
         if role == .manager, browses, managingHost != nil {
             packageServiceStarted = true
             updatePackageListeners()
@@ -493,22 +503,44 @@ final class PairedMacs: MacList {
         browsing = Task {
             await withTaskGroup { group in
                 group.addTask {
-                    let browser = NetworkBrowser(for: .bonjour(HostLink.managementService, includeTxtRecord: true))
-                    do {
-                        try await browser.run { found in await self.managementServicesChanged(found) }
-                    } catch is CancellationError {
-                    } catch {
-                        await self.showBrowsingFailure(error)
-                    }
-                }
-                group.addTask {
                     while true {
                         do { try await Task.sleep(for: Self.statusInterval) } catch { return }
                         await self.checkFoundMacs()
                     }
                 }
+                await HostLink.maintainService(onFailure: { error in
+                    currentBrowser = nil
+                    browsingError = error
+                    managementServicesChanged([])
+                }) {
+                    try await browsePairedMacs()
+                }
+                group.cancelAll()
             }
         }
+    }
+
+    private func browsePairedMacs() async throws {
+        let browser = NetworkBrowser(for: .bonjour(HostLink.managementService, includeTxtRecord: true))
+        currentBrowser = browser
+        browser.onStateUpdate { browser, state in
+            guard self.currentBrowser === browser else { return }
+            self.browsingStateChanged(state)
+        }
+        try await browser.run { [weak browser] found in
+            guard let browser, self.currentBrowser === browser else { return }
+            self.managementServicesChanged(found)
+        }
+    }
+
+    func browsingStateChanged(_ state: NetworkBrowser<Bonjour>.State) {
+        switch state {
+        case .waiting(let error): browsingError = error
+        case .ready: browsingError = nil
+        default: return
+        }
+        // On resuming, the browser reports changes. Probe previously advertised endpoints even if none moved.
+        advertisedServicesChanged()
     }
 
     private func updatePackageListeners() {
@@ -517,21 +549,19 @@ final class PairedMacs: MacList {
         }
         for mac in macs where packageListeners[mac.id] == nil {
             let pairing = mac.pairing
-            settings[mac.id]?.packageListenerError = nil
+            let state = settings[mac.id]
             packageListeners[mac.id] = Task {
-                do {
+                let showFailure: @MainActor (any Error) -> Void = { error in
+                    state?.packageListenerError = "Could not serve packages: " + error.localizedDescription
+                }
+                await HostLink.maintainService(onFailure: showFailure) {
                     try await HostLink.listen(
                         key: pairing.symmetricKey, identity: pairing.id.uuidString,
                         advertising: .bonjour(name: PackageFetch.serviceName(pairing.id), type: HostLink.managementService),
-                        ready: { _ in }, connected: { _ in }
+                        ready: { _ in state?.packageListenerError = nil }, waiting: showFailure, connected: { _ in }
                     ) { request, reply, next in
                         try await self.answerPackageRequest(request, from: pairing, reply: reply, next: next)
                     }
-                } catch is CancellationError {
-                } catch {
-                    guard !Task.isCancelled, self.mac(pairing.id)?.pairing == pairing else { return }
-                    self.packageListeners[pairing.id] = nil
-                    self.settings[pairing.id]?.packageListenerError = "Could not serve packages: " + error.localizedDescription
                 }
             }
         }
@@ -572,7 +602,7 @@ final class PairedMacs: MacList {
         packageListeners.removeAll()
         let updates = self.updates.values.map(\.task)
         statusChecks.removeAll()
-        browsing = nil
+        stopBrowsing()
         pairableBrowsing = nil
         for task in tasks { task.cancel() }
         for update in updates { update.cancel() }
@@ -680,7 +710,7 @@ final class PairedMacs: MacList {
             }
             throw CocoaError(.fileWriteUnknown, userInfo: [NSLocalizedDescriptionKey: detail])
         }
-        message = nil
+        pairingMessage = nil
         updatePairings(next)
         return mac
     }
@@ -747,7 +777,7 @@ final class PairedMacs: MacList {
         do {
             saved = try readPairings()
         } catch {
-            message = "Could not read the paired Macs: \(error.localizedDescription)"
+            pairingMessage = "Could not read the paired Macs: \(error.localizedDescription)"
             return
         }
         updatePairings(saved)
@@ -762,14 +792,20 @@ final class PairedMacs: MacList {
         for mac in saved where settings[mac.id] == nil { settings[mac.id] = PairedMacSettings() }
         macs = saved
         if macs.isEmpty || hasLegacyHosts {
-            browsing?.cancel()
-            browsing = nil
-            advertised = [:]
+            stopBrowsing()
         } else if browsing == nil {
             start()
         } else {
             advertisedServicesChanged()
         }
+    }
+
+    private func stopBrowsing() {
+        browsing?.cancel()
+        browsing = nil
+        currentBrowser = nil
+        browsingError = nil
+        managementServicesChanged([])
     }
 
     /// Confirms that the Mac being paired shows the same code as `codeConfirmation`.
@@ -827,9 +863,9 @@ final class PairedMacs: MacList {
             let next = saved.filter { $0.id != id }
             if saved != next { try save(next) }
             updatePairings(next)
-            message = notice
+            pairingMessage = notice
         } catch {
-            message = ["Could not remove \(mac.name): \(error.localizedDescription)", notice].compactMap { $0 }.joined(separator: " ")
+            pairingMessage = ["Could not remove \(mac.name): \(error.localizedDescription)", notice].compactMap { $0 }.joined(separator: " ")
         }
     }
 
@@ -1265,7 +1301,7 @@ final class PairedMacs: MacList {
 
     /// Checks the paired Macs whose service appeared or moved, and forgets the status of the ones no longer found.
     private func advertisedServicesChanged() {
-        let current = advertised.filter { mac($0.key) != nil }
+        let current = browsingError == nil ? advertised.filter { mac($0.key) != nil } : [:]
         let previous = endpoints
         for id in previous.keys where current[id] == nil { setEndpoint(nil, for: id) }
         for (id, endpoint) in current where previous[id] != endpoint {
@@ -1303,7 +1339,6 @@ final class PairedMacs: MacList {
     }
 
     private func checkFoundMacs() async {
-        if packageServiceStarted { updatePackageListeners() }
         await withTaskGroup { group in
             for id in endpoints.keys {
                 group.addTask { await self.refresh(id) }
@@ -1320,17 +1355,14 @@ final class PairedMacs: MacList {
 
     private func showDiscoveryWaiting(_ error: any Error) {
         guard pairableBrowsing != nil else { return }
-        if case .dns(let code) = error as? NWError, code == kDNSServiceErr_PolicyDenied {
-            discoveryMessage = "Allow XcodeHomeRunner in System Settings > Privacy & Security > Local Network to find other Macs."
-        } else {
-            discoveryMessage = "Could not look for Macs on the local network: \(error.localizedDescription)"
-        }
+        discoveryMessage = Self.browsingProblem(error)
     }
 
-    private func showBrowsingFailure(_ error: any Error) {
-        browsing = nil
-        advertised = [:]
-        message = "Could not look for paired Macs on the local network: \(error.localizedDescription)"
+    private static func browsingProblem(_ error: any Error) -> String {
+        if case .dns(let code) = error as? NWError, code == kDNSServiceErr_PolicyDenied {
+            return "Allow XcodeHomeRunner in System Settings > Privacy & Security > Local Network to find other Macs."
+        }
+        return "Could not look for Macs on the local network: \(error.localizedDescription)"
     }
 }
 
