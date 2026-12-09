@@ -417,6 +417,31 @@ enum HostLink {
     /// A connection whose key the other Mac rejects keeps waiting instead of failing, so requests stop after this long.
     static let requestTimeout = Duration.seconds(10)
 
+    /// A run lasting a full retry interval ends the previous streak of short-lived attempts.
+    static func serviceRetryDelay(afterRunningFor uptime: Duration, previousDelay: Duration?) -> Duration {
+        let maximumDelay = Duration.seconds(60)
+        guard let previousDelay, uptime < maximumDelay else { return .seconds(1) }
+        return min(previousDelay * 2, maximumDelay)
+    }
+
+    @MainActor static func maintainService(
+        onFailure: (any Error) -> Void, run: @MainActor () async throws -> Void
+    ) async {
+        var previousDelay: Duration?
+        while !Task.isCancelled {
+            let started = ContinuousClock.now
+            do {
+                try await run()
+            } catch {
+                guard !Task.isCancelled else { return }
+                onFailure(error)
+            }
+            let delay = serviceRetryDelay(afterRunningFor: started.duration(to: .now), previousDelay: previousDelay)
+            previousDelay = delay
+            do { try await Task.sleep(for: delay) } catch { return }
+        }
+    }
+
     typealias ServerProtocol = Coder<Versioned<HostLinkReply>, Versioned<HostLinkRequest>, NetworkJSONCoder>
     typealias ClientProtocol = Coder<Versioned<HostLinkRequest>, Versioned<HostLinkReply>, NetworkJSONCoder>
     typealias PairingServerProtocol = Coder<PairingReply, PairingRequest, NetworkJSONCoder>
@@ -508,7 +533,7 @@ enum HostLink {
         }
     }
 
-    /// Accepts connections that use `key` until the task is cancelled.
+    /// Accepts connections that use `key` until the task is cancelled or the listener fails.
     ///
     /// A request that this Mac cannot read, or one from a version before `oldestVersion`, is answered with
     /// `unsupported` and not handled. So is a following message that this Mac cannot read, which ends its request.
@@ -516,23 +541,35 @@ enum HostLink {
     ///
     /// - Parameters:
     ///   - version: The version of this Mac's messages.
-    ///   - ready: Called with the listening port once the listener is ready.
+    ///   - ready: Called with the listening port each time the listener becomes ready.
+    ///   - waiting: Called with the reason the listener is waiting for a network.
     ///   - connected: Called with the version of each request's sender.
     ///   - handle: Answers a request through `reply`, and can act after replying. `next` waits for the following
     ///     message of a request that takes several, and throws when the connection ends.
     static func listen(
         key: SymmetricKey, identity: String, version: Int = version, advertising service: BonjourListenerProvider?,
-        ready: @escaping @Sendable (NWEndpoint.Port) async -> Void,
+        localEndpoint: NWEndpoint? = nil,
+        ready: @escaping @MainActor (NWEndpoint.Port) -> Void,
+        waiting: @escaping @MainActor (NWError) -> Void = { _ in },
         connected: @escaping @Sendable (_ version: Int) async -> Void,
         handle: @escaping @Sendable (
             HostLinkRequest, _ reply: @escaping @Sendable (HostLinkReply) async throws -> Void,
             _ next: @escaping @Sendable () async throws -> HostLinkRequest
         ) async throws -> Void
     ) async throws {
-        let listener = try NetworkListener(for: service, using: serverParameters(key: key, identity: identity))
-        listener.onStateUpdate { listener, state in
-            guard case .ready = state, let port = listener.port else { return }
-            Task { await ready(port) }
+        let parameters = serverParameters(key: key, identity: identity).localEndpoint(localEndpoint)
+        let listener = try NetworkListener(for: service, using: parameters)
+        // A state update queued on the main actor must not publish a port after this attempt has ended.
+        let isListening = Mutex(true)
+        defer { isListening.withLock { $0 = false } }
+        listener.onStateUpdate { @MainActor listener, state in
+            guard isListening.withLock({ $0 }) else { return }
+            switch state {
+            case .ready:
+                if let port = listener.port { ready(port) }
+            case .waiting(let error): waiting(error)
+            default: break
+            }
         }
         try await listener.run { connection in
             do {
