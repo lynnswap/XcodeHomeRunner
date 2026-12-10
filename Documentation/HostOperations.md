@@ -1,0 +1,80 @@
+# Host operations
+
+## Update and verify a rollout
+
+1. Turn off **Take new jobs** and wait for running jobs and cleanup to finish.
+2. On Macs that execute dashboard workflows, install the [engine matching the new app](Development.md#install-the-workflow-engine). Repeat the [host installation](NativeHost.md#install) with an app signed by the same team. Update the managing host first, then its runners and dashboards. The installer keeps `XcodeHomeRunner.previous.app`. On a dashboard, replace the app in Applications.
+3. Compare the dashboard CLI’s `--version` with `.buildProvenance` in `host status` and `host status --mac NAME`. A null value means the build is unknown. A dirty build includes uncommitted changes beyond its reported commit.
+4. Turn **Take new jobs** back on for each Mac you drained.
+
+If a host fails to start, check `launchctl print "gui/$(id -u)/lynnpd.xcodehomerunner"`. Host logs are under `~/Library/Application Support/XcodeRunnerKit/logs`. Check `runner-host.stderr.log` for startup failures, `runners/<runner-name>.log` for service output, and the runner installation’s `_diag` folder for GitHub diagnostics.
+
+## Host status JSON
+
+`host status` and `host status --mac NAME` report the target’s fields at the top level, including `.runners`, `.runnerSlots` and `.activeStorageDirectory`. Check `.status` and `.readAt` on a managed Mac because an offline Mac may have a cached report. Missing `.runners` means the count is unknown. An empty array means the Mac reported no services. Scripts that support older clients can read `(.settings // .)` in jq.
+
+`host runners` requests current capacity. `host macs status` returns the last samples in `.runnerMacs[].slots`. A slot count may be absent if the pool could not be read.
+
+## Move storage
+
+Choose a folder in the runner’s **Storage** settings and save. The destination must be free of `Work`, `CompilationCache` and `Build`. Drain jobs and stop other tools using the files, then choose **Restart to Apply…**. The host copies job data, preserves the originals and registers new runners. If the volume is unavailable, restore access and restart.
+
+| Job data folder | Contents |
+| --- | --- |
+| `Work` | Runner workspaces and temporary files |
+| `Build` | Per-job DerivedData, logs and results |
+| `CompilationCache` | Compiler output by repository or remote namespace |
+| `RemotePackages` | Swift package seeds and writable working copies |
+| `Runners` | GitHub runner installations and credentials |
+
+When the storage path contains whitespace, installations use `~/Library/XcodeRunnerKit/runners`. Read `runnersRoot` from local `host storage status --json` before working on a runner installation.
+
+The host stages obsolete compiler cache generations under `.obsolete-generations` for background deletion. For cleanup failures, check the `Compilation cache` category of the `lynnpd.xcodehomerunner` subsystem in Console.
+
+## Diagnose a queued GitHub job
+
+Check the job’s `runs-on` labels against the runner’s current environment and workload limit. A paused Mac or a limit of zero accepts no new jobs for that queue. Check **Actions Repositories** for sign-in and permission errors. The managing host needs **Actions: read** to discover queued jobs in private repositories.
+
+For a specific wait, inspect `logs/github-job-timeline.jsonl` on the executing Mac. Entries use UTC. Read `github-job-timeline.previous.jsonl` first if the period crosses a rotation.
+
+| Question | Evidence |
+| --- | --- |
+| Did the host discover the job? | Check `queueRead` on the managing host and `queueObserved` on the executing Mac. Match the numeric Actions job ID and `workflowRunID`. |
+| Did the runner offer capacity? | Match `pollSent` and `pollResponded` by `pollID`. For zero capacity, check `capacityReason` and the workload’s `poolSample`. |
+| How long did it wait locally? | Compare `admissionQueued` with `slotAcquired`. The workload pool’s `slot-admissions.jsonl` also covers local CLI jobs. |
+| Which job ran? | Follow the listener session from offer or assignment through `runnerLaunched` and `jobStarted`. GitHub may send a different job to the runner than the candidate the host offered capacity for. |
+
+Use `repositoryID`, `listener.scaleSetID` and a nonzero `runnerRequestID` to follow a request across sessions. A workflow run can have several jobs. Use `jobID` when the request ID is missing, or `pollID` for an aggregate assignment. Dashboard submissions use `submissionID`. For a stopped dashboard job, `dashboardOperationStopped` records the reason. Check the `GitHub job timeline` category in Console for write failures.
+
+## Local settings and MCP
+
+`host settings get` lists each setting, available choices and when changes apply. `host settings update` changes the supplied fields in one scope on this Mac. To change the local concurrency limit on an installed host, run
+
+```sh
+"$HOME/Library/Application Support/XcodeRunnerKit/bin/xcode-runner" host settings update '{"scope":"pool","maximumConcurrentJobs":2}'
+```
+
+If the result is `savedWithErrors`, inspect `errors` before retrying. The running app is required for `githubRepositories`, `runnerLabels` and `paused`. The stdio MCP server exposes `get_settings` and `update_settings`. To connect over SSH, configure the client to launch the bundled server.
+
+```sh
+ssh -T ci-host 'exec "$HOME/Library/Application Support/XcodeRunnerKit/bin/xcode-runner" mcp'
+```
+
+## Migrate an existing runner
+
+When upgrading from XcodeRunnerHost or a per-host GitHub App, sign in again and grant the shared GitHub App access to the same repositories. Existing registrations and job data are preserved.
+
+To move an individually registered runner to the host, drain its jobs. Its installation must already be under `runnersRoot` and its physical work path must be `<job-data>/Work/<runner-name>`. Run the migration script from the installed app.
+
+```sh
+bash "$HOME/Applications/XcodeHomeRunner.app/Contents/Resources/HostSetup/enable-hosted-runner.sh" \
+  "<runnersRoot>/runner-name"
+```
+
+Select the repository on the managing host to accept jobs. For a manual registration, download the [macOS ARM64 runner archive](https://github.com/actions/runner/releases/tag/v2.338.0) and run the following from an authenticated `gh` session on the runner.
+
+```sh
+setup="$HOME/Applications/XcodeHomeRunner.app/Contents/Resources/HostSetup"
+gh api -X POST repos/OWNER/REPO/actions/runners/registration-token --jq .token |
+  bash "$setup/install-github-runner.sh" OWNER/REPO runner-name /path/to/runner.tar.gz
+```
