@@ -134,7 +134,7 @@ def install_platform(platform, environment):
                 targets = selected_builds()
                 ready = [image for image in simctl("runtime", "list").values() if image.get("state") == "Ready"
                          and matches(image.get("runtimeIdentifier", ""), image.get("build"),
-                                     image.get("version"), targets, scanning=True)]
+                                     image.get("version"), targets, scanning=not image.get("mountPath"))]
                 if not ready:
                     if not catalog_builds:
                         print(f"No verified {platform} runtime for SDK {sdk_version}. If the local build mapping "
@@ -147,7 +147,8 @@ def install_platform(platform, environment):
                 deadline = time.monotonic() + 300
                 while not (installed := available()):
                     if time.monotonic() >= deadline:
-                        raise ValueError(f"Timed out waiting for the {platform} runtime for SDK {sdk_version} to mount.")
+                        detail = f" Download exited with status {download.returncode}." if download.returncode else ""
+                        raise ValueError(f"Timed out waiting for the {platform} runtime for SDK {sdk_version} to mount.{detail}")
                     time.sleep(2)
     print(f"{platform} {installed} Simulator runtime is available.", flush=True)
 
