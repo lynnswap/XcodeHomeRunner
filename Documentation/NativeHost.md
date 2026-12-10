@@ -41,6 +41,29 @@ and links `~/Library/Application Support/XcodeRunnerKit/bin/xcode-runner` to
 the embedded CLI. The host stays awake while the runner account is logged in.
 Complete Xcode’s license acceptance and first-launch setup on each runner.
 
+## Install the same Xcode on several runner Macs
+
+From the Mac that has the Xcode app, pass its path and the SSH destinations for
+the runner accounts. Each account needs Remote Login access, `python3` on its
+SSH path, and permission to write to `/Applications`. This example uses a dashboard app in `/Applications`.
+On an installer-managed Mac, use `"$HOME/Library/Application Support/XcodeRunnerKit/bin/xcode-runner"`.
+
+```sh
+runner=/Applications/XcodeHomeRunner.app/Contents/Helpers/xcode-runner
+"$runner" host install-xcode /Applications/Xcode_27.3.app runner@mac-mini.local runner@mac-studio.local
+```
+
+Each Mac verifies the Apple-signed bundle, installs it under the same name in
+`/Applications`, and sets it as **Xcode for jobs**. Add `--run-first-launch`
+to install first-launch components and accept the Xcode license on Macs that
+need setup. Setup runs as the runner account. If Xcode requires administrator
+approval, open the installed copy on that Mac, complete setup, and rerun the
+command. Managed GitHub runners pick up the new developer directory when
+their managing host next synchronizes registrations.
+The command reuses an installed copy with the same build. If a different
+build already occupies that path, give the source app a distinct name.
+A failure on one Mac is reported and the command continues with the others.
+
 ## Verify a rollout
 
 On the dashboard, use the CLI from the updated app. Compare its build with the

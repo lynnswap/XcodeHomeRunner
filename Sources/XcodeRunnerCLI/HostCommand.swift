@@ -8,7 +8,7 @@ struct Host: AsyncParsableCommand {
         abstract: "Manage the paired host, its runners, and this Mac’s local service.",
         subcommands: [
             Status.self, Runners.self, Runtimes.self, Configure.self, Pause.self, Resume.self, Restart.self, Labels.self, GitHub.self, Pairing.self,
-            Macs.self, Storage.self, BuildService.self, Settings.self,
+            Macs.self, Storage.self, BuildService.self, Settings.self, InstallXcode.self,
         ]
     )
 
