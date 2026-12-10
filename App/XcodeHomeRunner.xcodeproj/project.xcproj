@@ -48,6 +48,7 @@
         { "path": "stop-runner-service.py", "target-membership": [ "XcodeHomeRunner/copy/Copy Host Setup" ] },
         { "path": "cleanup-runner-temp.py", "target-membership": [ "XcodeHomeRunner/copy/Copy Host Setup" ] },
         { "path": "install-runner-host.sh", "target-membership": [ "XcodeHomeRunner/copy/Copy Host Setup" ] },
+        { "path": "authorize-first-launch.sh", "target-membership": [ "XcodeHomeRunner/copy/Copy Host Setup" ] },
       ],
     },
     { "kind": "folder", "path": "xcode-runner", "target-membership": [ "xcode-runner" ] },

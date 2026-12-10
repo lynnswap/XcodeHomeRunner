@@ -20,10 +20,68 @@ import tempfile
 import threading
 import time
 import uuid
+from unittest.mock import patch
 from execution_pool_probe import build_execution_pool_probe
 
 scripts = Path(__file__).resolve().parent
 executable = Path(sys.argv[1]).resolve()
+
+
+def check_xcode_platform_setup():
+    receiver = runpy.run_path(str(scripts.parent / "Sources/XcodeRunnerCLI/install-xcode.py"))
+    identifier = "com.apple.CoreSimulator.SimRuntime.iOS-27-3"
+
+    def output(args, **kwargs):
+        if args[0] == "/usr/bin/curl":
+            if not online:
+                return b'<?xml version="1.0"?><plist><dict>'
+            return plistlib.dumps({"sdkToSimulatorMappings": [{"sdkIdentifier": "iphoneos27.3",
+                                  "sdkBuildUpdate": "24C60", "simulatorBuildUpdate": "24C64"}]})
+        if args[1:] == ["--sdk", "iphoneos", "--show-sdk-build-version"]:
+            return "24C60\n"
+        if args[1:] == ["--sdk", "iphoneos", "--show-sdk-version"]:
+            return "27.3\n"
+        if args[1:] == ["simctl", "list", "runtimes", "-j"]:
+            images = [(identifier + "-iPhone19-4", "24C60"), (identifier, "24C5037i")]
+            if mounted:
+                images.append((identifier, "24C64"))
+            return json.dumps({"runtimes": [{"identifier": name, "version": "27.3.1" if build == "24C64" else "27.3",
+                                             "buildversion": build,
+                                             "isAvailable": True} for name, build in images]})
+        if args[1:] == ["simctl", "runtime", "match", "list", "-j"]:
+            if not online and not mounted:
+                return "{}"
+            chosen = "24C5037i" if online else (mounted_choice if mounted else "24C60")
+            return json.dumps({"iphoneos27.3": {"chosenRuntimeBuild": chosen, "sdkBuild": "24C60"}})
+        assert args[1:] == ["simctl", "runtime", "list", "-j"], args
+        return json.dumps({"image": {"version": "27.3.1", "build": "24C64",
+                                     "runtimeIdentifier": identifier, "state": "Ready"}})
+
+    def run(args, **kwargs):
+        nonlocal mounted
+        expected = ["-downloadPlatform", "iOS"] + (["-buildVersion", "24C64"] if online else [])
+        if args[1:] == expected:
+            return subprocess.CompletedProcess(args, 70)  # Xcode reports that the image is already downloaded.
+        assert args[1:] == ["simctl", "runtime", "scan-and-mount"], args
+        mounted = True
+        return subprocess.CompletedProcess(args, 0)
+
+    with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, HOME=home), \
+         patch.object(subprocess, "check_output", output), patch.object(subprocess, "run", run):
+        mounted_choice = "24C64"
+        for online in (False, True):
+            receiver["catalog_mappings"].cache_clear()
+            mounted = False
+            receiver["install_platform"]("iOS", {})
+            assert mounted, "The SDK needs its matching generic runtime even when other builds are available."
+        online = False
+        mounted_choice = "24C60"  # This SDK only reports its own build; the previous catalog resolves it.
+        receiver["catalog_mappings"].cache_clear()
+        with patch.object(subprocess, "run", side_effect=AssertionError("The installed build should be reused")):
+            receiver["install_platform"]("iOS", {})
+
+
+check_xcode_platform_setup()
 computer_name = subprocess.run(["/usr/sbin/scutil", "--get", "ComputerName"], capture_output=True, text=True)
 if computer_name.returncode == 0:
     mac_name = computer_name.stdout.rstrip("\n")
