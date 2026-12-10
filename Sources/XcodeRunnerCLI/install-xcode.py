@@ -95,10 +95,10 @@ def install_platform(platform, environment):
     def simctl(*args):
         return json.loads(subprocess.check_output(["/usr/bin/xcrun", "simctl", *args, "-j"], env=environment))
 
-    def matches(name, build, version, targets, scanning=False):
+    def matches(name, build, version, targets, allow_release_match=False):
         generic = name.startswith(prefix) and all(part.isdigit() for part in name[len(prefix):].split("-"))
         # An unmounted image may not participate in the local mapping until the scan completes.
-        if scanning and not catalog_builds:
+        if allow_release_match and not catalog_builds:
             # CoreSimulator may only resolve the build after mounting the image.
             same_release = version and version.split(".")[:2] == sdk_version.split(".")[:2]
             return generic and (build in targets or same_release)
@@ -134,7 +134,8 @@ def install_platform(platform, environment):
                 targets = selected_builds()
                 ready = [image for image in simctl("runtime", "list").values() if image.get("state") == "Ready"
                          and matches(image.get("runtimeIdentifier", ""), image.get("build"),
-                                     image.get("version"), targets, scanning=not image.get("mountPath"))]
+                                     image.get("version"), targets, allow_release_match=not image.get("mountPath")
+                                     or (download.returncode == 0 and not targets))]
                 if not ready:
                     if not catalog_builds:
                         print(f"No verified {platform} runtime for SDK {sdk_version}. If the local build mapping "
