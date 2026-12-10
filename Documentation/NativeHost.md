@@ -39,7 +39,7 @@ compiler cache. Omit that argument to use
 The installer puts the app in `~/Applications`, starts a user LaunchAgent,
 and links `~/Library/Application Support/XcodeRunnerKit/bin/xcode-runner` to
 the embedded CLI. The host stays awake while the runner account is logged in.
-Complete Xcode’s license acceptance and first-launch setup on each runner.
+Use the following command to set up Xcode on the runners.
 
 ## Install the same Xcode on several runner Macs
 
@@ -50,19 +50,48 @@ On an installer-managed Mac, use `"$HOME/Library/Application Support/XcodeRunner
 
 ```sh
 runner=/Applications/XcodeHomeRunner.app/Contents/Helpers/xcode-runner
-"$runner" host install-xcode /Applications/Xcode_27.3.app runner@mac-mini.local runner@mac-studio.local
+"$runner" host install-xcode /Applications/Xcode_27.3.app runner@mac-mini.local runner@mac-studio.local \
+  --authorize-first-launch --platform iOS
 ```
 
-Each Mac verifies the Apple-signed bundle, installs it under the same name in
-`/Applications`, and sets it as **Xcode for jobs**. Add `--run-first-launch`
-to install first-launch components and accept the Xcode license on Macs that
-need setup. Setup runs as the runner account. If Xcode requires administrator
-approval, open the installed copy on that Mac, complete setup, and rerun the
-command. Managed GitHub runners pick up the new developer directory when
-their managing host next synchronizes registrations.
+This installs Xcode and the iOS Simulator runtime matching its iOS SDK. Each Mac
+saves **Xcode for jobs** once the selected runtimes are available. Repeat
+`--platform` for watchOS, tvOS, or visionOS. Omit it to install just Xcode.
+If the runner cannot reach Apple’s simulator catalog, it uses its cached
+mappings or CoreSimulator’s selection. If neither identifies the installed
+build, reconnect and rerun the command to verify it before switching Xcode.
+
+To use `--authorize-first-launch`, [enroll the helper](#authorize-xcode-setup-on-a-runner)
+once per runner. Run the command in a terminal on the source Mac. If a runner needs first-launch
+setup, its `sudo` can prompt for the runner account’s password there. That account
+needs administrator access. Setup installs Apple’s components and accepts the
+Xcode license. It uses a private, signature-verified copy of Xcode for the
+privileged operation. `--run-first-launch` runs setup as the runner account
+without requesting administrator access.
+
+Managed GitHub runners pick up the new developer directory when their managing
+host next synchronizes registrations.
 The command reuses an installed copy with the same build. If a different
 build already occupies that path, give the source app a distinct name.
 A failure on one Mac is reported and the command continues with the others.
+
+### Authorize Xcode setup on a runner
+
+During trusted provisioning on the runner, install the helper from your
+verified XcodeHomeRunner distribution. From a trusted source checkout, run:
+
+```sh
+sudo /bin/mkdir -p /Library/PrivilegedHelperTools
+sudo /usr/bin/install -S -o root -g wheel -m 0755 Scripts/authorize-first-launch.sh \
+  /Library/PrivilegedHelperTools/lynnpd.xcodehomerunner.first-launch
+```
+
+The app also ships the same file in `Contents/Resources/HostSetup`. Use
+its path in place of `Scripts/authorize-first-launch.sh` when installing
+from the app. Repeat the install command to update the helper.
+The helper runs on demand. The runner's existing sudo policy controls
+authorization. Use an SSH account and login environment you trust for
+administrator prompts.
 
 ## Verify a rollout
 
