@@ -39,7 +39,7 @@ For a specific wait, inspect `logs/github-job-timeline.jsonl` on the executing M
 
 | Question | Evidence |
 | --- | --- |
-| Did the host discover the job? | Check `queueRead` on the managing host and `queueObserved` on the executing Mac. Match the numeric Actions job ID and `workflowRunID`. |
+| Did the host discover the job? | On the managing host, `queueRead` reports the repository request. On the executing Mac, match the Actions job ID to `queueObserved.candidateJobID` and the run to `workflowRunID`. |
 | Did the runner offer capacity? | Match `pollSent` and `pollResponded` by `pollID`. For zero capacity, check `capacityReason` and the workload’s `poolSample`. |
 | How long did it wait locally? | Compare `admissionQueued` with `slotAcquired`. The workload pool’s `slot-admissions.jsonl` also covers local CLI jobs. |
 | Which job ran? | Follow the listener session from offer or assignment through `runnerLaunched` and `jobStarted`. GitHub may send a different job to the runner than the candidate the host offered capacity for. |
@@ -48,7 +48,7 @@ Use `repositoryID`, `listener.scaleSetID` and a nonzero `runnerRequestID` to fol
 
 ## Local settings and MCP
 
-`host settings get` lists each setting, available choices and when changes apply. `host settings update` changes the supplied fields in one scope on this Mac. To change the local concurrency limit on an installed host, run
+`host settings get` lists each setting, available choices and when changes apply. `host settings update` changes the supplied fields in one scope on this Mac. To set the installed host’s Simulator limit to two, run
 
 ```sh
 "$HOME/Library/Application Support/XcodeRunnerKit/bin/xcode-runner" host settings update '{"scope":"pool","maximumConcurrentJobs":2}'
@@ -75,6 +75,6 @@ Select the repository on the managing host to accept jobs. For a manual registra
 
 ```sh
 setup="$HOME/Applications/XcodeHomeRunner.app/Contents/Resources/HostSetup"
-gh api -X POST repos/OWNER/REPO/actions/runners/registration-token --jq .token |
+gh api --hostname github.com -X POST repos/OWNER/REPO/actions/runners/registration-token --jq .token |
   bash "$setup/install-github-runner.sh" OWNER/REPO runner-name /path/to/runner.tar.gz
 ```

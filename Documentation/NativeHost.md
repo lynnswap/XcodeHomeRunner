@@ -66,7 +66,7 @@ Jobs run serially on one Mac against the submitted checkout. Use GitHub Actions 
 
 ## Connect GitHub
 
-For public repositories, set **Settings → Actions → General → Require approval for all external contributors**. For private repositories, disable fork PR workflows or require approval. Review the code before approving it, including code executed by `pull_request_target`.
+For public repositories, set **Settings → Actions → General → Require approval for all external contributors**. For private repositories, disable fork PR workflows or require approval. Review the code before approving a run. Restrict `pull_request_target` jobs to trusted code.
 
 1. In the host or paired dashboard’s **Settings → GitHub**, choose **Connect GitHub…**. Enter the code from the app on GitHub’s device page.
 2. Choose **Add Repositories on GitHub…** for a personal account or **Add Organization…** for an organization. Install the [XcodeHomeRunner GitHub App](https://github.com/apps/xcodehomerunner) and select the repositories. An organization owner may need to approve the installation.
