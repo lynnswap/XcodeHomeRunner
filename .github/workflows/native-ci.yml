@@ -51,7 +51,7 @@ jobs:
       - name: Test macOS library and CLI
         id: tests
         run: |
-          if [[ ! -d "$RUNNER_TEMP/PackageCAS" ]]; then
+          if [[ ! -d "$RUNNER_TEMP/PackageCAS" && -d "${XCODE_RUNNER_PUBLIC_CACHE:-}" ]]; then
             ditto "$XCODE_RUNNER_PUBLIC_CACHE" "$RUNNER_TEMP/PackageCAS"
           fi
           cli="$RUNNER_TEMP/bin/xcode-runner"
