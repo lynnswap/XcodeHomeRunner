@@ -57,6 +57,7 @@ final class RemoteOperations {
         var peers: [UUID: RemoteOperationClient.SubmissionHold] = [:]
         var ended = false
         var dispatching = false
+        var firstRunnerIndex: Int?
         var authorizingHold: Hold?
         var legacyHoldDisconnected = false
 
@@ -95,6 +96,19 @@ final class RemoteOperations {
         }
     }
     private var pending: [PendingID: Pending] = [:]
+    private var nextRunnerIndex = 0
+
+    /// nil represents this Mac. Retries keep their turn while a submission waits for capacity.
+    fileprivate func runnerOrder(for request: Pending?, peers: [PairedMac]) -> [PairedMac?] {
+        guard !peers.isEmpty else { return [nil] }
+        let runners: [PairedMac?] = [nil] + peers
+        let start = (request?.firstRunnerIndex ?? nextRunnerIndex) % runners.count
+        if request?.firstRunnerIndex == nil {
+            request?.firstRunnerIndex = start
+            nextRunnerIndex = (start + 1) % runners.count
+        }
+        return Array(runners[start...] + runners[..<start])
+    }
     private let operationStorage: RemoteOperationStorage
 
     init(installation: HostInstallation, tool: URL, runnerName: String, keepaliveTimeout: Duration = RemoteOperation.keepaliveTimeout) {
@@ -1299,8 +1313,7 @@ enum HostAvailability: Error {
 }
 
 extension HostSettingsModel {
-    /// Try this Mac and then the Macs it manages. A manager sends each worker a single-host request,
-    /// so a forwarded operation never travels on to another pool.
+    /// Forwarded requests stay on the receiving Mac, even when it manages other runners.
     func dispatch(
         _ operation: RemoteOperation, from dashboard: HostPairing.ID, includingManagedMacs: Bool, allowRuntimeDownload: Bool,
         next: @escaping @Sendable () async throws -> HostLinkRequest,
@@ -1337,11 +1350,7 @@ extension HostSettingsModel {
         defer { operations.endDispatch(request, expectsRetry: expectsRetry) }
         var busy = false
         var needsDownload = false
-        var localWithdrawalReason = "runnerUnavailable"
         var reasons: [String] = []
-        var labels: [String] = []
-        var workload = operation.workload
-        var workflowXcode: String?
         // Only a manager can supply an ID on the wire. A dashboard supplies the checkout's name.
         let cacheRepositoryID: Int?
         if !includingManagedMacs, let forwardedID = operation.cacheRepositoryID {
@@ -1349,81 +1358,18 @@ extension HostSettingsModel {
         } else {
             cacheRepositoryID = await github.compilationCacheRepositoryID(for: operation.githubRepository)
         }
-        let reservation: HostExecutionPool.Reservation?
-        do {
-            guard !isPaused else {
-                localWithdrawalReason = "runnerPaused"
-                throw RemoteOperationFailure("Paused.")
-            }
-            guard let storage = operations.storage else { throw RemoteOperationFailure("Storage unavailable.") }
-            try await RemoteOperations.requireStorage(storage)
-            let defaults = try optionsForJobs()
-            if let workflow = operation.workflow {
-                workflowXcode = try defaults.values(for: .environment)["DEVELOPER_DIR"] ?? installation.developerDirectory()?.path
-                (labels, workload) = try await operations.route(for: workflow, jobXcode: workflowXcode)
-            } else {
-                labels = []
-                let jobXcode = try defaults.values(for: .environment)["DEVELOPER_DIR"]
-                try await operation.checkDestination(savedXcode: installation.developerDirectory(), jobXcode: jobXcode, allowRuntimeDownload: allowRuntimeDownload)
-            }
-            let selected = workload.pool(in: pool)
-            let configuration = try selected.configuration()
-            if configuration?.maximumConcurrentJobs == 0 {
-                throw HostAvailability.unavailable("\(HostPane.macName) has no slots enabled for \(workload.rawValue).")
-            }
-            let admission = configuration == nil ? pool : selected
-            reservation = try await operations.reserve(operation, pending: request, in: admission, workload: workload)
-            busy = reservation == nil
-        } catch HostAvailability.needsRuntimeDownload {
-            needsDownload = true
-            localWithdrawalReason = "needsRuntimeDownload"
-            reservation = nil
-        } catch HostAvailability.unavailable(let reason) {
-            reasons.append(reason)
-            reservation = nil
-        } catch {
-            try Task.checkCancellation()
-            reasons.append(error.localizedDescription)
-            reservation = nil
-        }
-        if !busy { operations.clearLocalWaiter(request, reason: localWithdrawalReason) }
-        if let reservation {
-            let matchedLabels = labels
-            let selectedWorkload = workload
-            let selectedWorkflowXcode = workflowXcode
-            expectsRetry = true
-            do {
-                try await reservation.withDescriptor { descriptor in
-                    try await request?.checkWaiting()
-                    guard await !self.isPaused else { throw HostAvailability.unavailable("Paused.") }
-                    try await self.operations.run(operation, for: dashboard, workload: selectedWorkload,
-                                                   slot: (descriptor, reservation.workload, reservation.index),
-                                                   labels: matchedLabels, workflowXcode: selectedWorkflowXcode,
-                                                   cacheRepositoryID: cacheRepositoryID, next: next, reply: { answer in
-                        if case .operation(.accepted) = answer {
-                            try await self.operations.sendAcceptance(answer, for: request, reply: reply)
-                        } else {
-                            try await reply(answer)
-                        }
-                    })
-                }
-                return
-            } catch HostAvailability.unavailable(let reason) {
-                expectsRetry = false
-                reasons.append(reason)
-            }
-        }
-        if includingManagedMacs {
-            // The worker knows only its manager's pairing. Keep different dashboards' checkout folders distinct.
-            let forwarded = RemoteOperation(
-                repository: "\(dashboard.uuidString)/\(operation.repository)", name: operation.name,
-                directory: operation.directory, action: operation.action, arguments: operation.arguments,
-                workflow: operation.workflow, submission: operation.submission, supportsKeepalive: operation.supportsKeepalive,
-                githubRepository: operation.githubRepository, cacheRepositoryID: cacheRepositoryID
-            )
-            operations.forgetRemovedPeers(request, keeping: managedMacs.macs)
-            for mac in managedMacs.macs {
-                try request?.checkWaiting()
+        let peers = includingManagedMacs ? managedMacs.macs : []
+        operations.forgetRemovedPeers(request, keeping: peers)
+        for runner in operations.runnerOrder(for: request, peers: peers) {
+            try request?.checkWaiting()
+            if let mac = runner {
+                // The worker knows only its manager's pairing. Keep different dashboards' checkout folders distinct.
+                var routed = RemoteOperation(
+                    repository: "\(dashboard.uuidString)/\(operation.repository)", name: operation.name,
+                    directory: operation.directory, action: operation.action, arguments: operation.arguments,
+                    workflow: operation.workflow, submission: operation.submission, supportsKeepalive: operation.supportsKeepalive,
+                    githubRepository: operation.githubRepository, cacheRepositoryID: cacheRepositoryID
+                )
                 guard let endpoint = managedMacs.endpoint(for: mac) else {
                     if operations.canRetryDispatch(request, on: mac.id) { busy = true }
                     else {
@@ -1433,7 +1379,6 @@ extension HostSettingsModel {
                     continue
                 }
                 do {
-                    var routed = forwarded
                     do {
                         _ = try await managedMacs.synchronizedSettings(of: mac, at: endpoint)
                         routed.submissionHold = try await operations.retainSubmission(request, on: mac, at: endpoint)
@@ -1470,6 +1415,79 @@ extension HostSettingsModel {
                     reasons.append("\(mac.name): \(reason)")
                 }
                 expectsRetry = false
+                continue
+            }
+
+            var localWithdrawalReason = "runnerUnavailable"
+            var labels: [String] = []
+            var workload = operation.workload
+            var workflowXcode: String?
+            let reservation: HostExecutionPool.Reservation?
+            do {
+                guard !isPaused else {
+                    localWithdrawalReason = "runnerPaused"
+                    throw RemoteOperationFailure("Paused.")
+                }
+                guard let storage = operations.storage else { throw RemoteOperationFailure("Storage unavailable.") }
+                try await RemoteOperations.requireStorage(storage)
+                let defaults = try optionsForJobs()
+                if let workflow = operation.workflow {
+                    workflowXcode = try defaults.values(for: .environment)["DEVELOPER_DIR"] ?? installation.developerDirectory()?.path
+                    (labels, workload) = try await operations.route(for: workflow, jobXcode: workflowXcode)
+                } else {
+                    labels = []
+                    let jobXcode = try defaults.values(for: .environment)["DEVELOPER_DIR"]
+                    try await operation.checkDestination(savedXcode: installation.developerDirectory(), jobXcode: jobXcode, allowRuntimeDownload: allowRuntimeDownload)
+                }
+                let selected = workload.pool(in: pool)
+                let configuration = try selected.configuration()
+                if configuration?.maximumConcurrentJobs == 0 {
+                    throw HostAvailability.unavailable("\(HostPane.macName) has no slots enabled for \(workload.rawValue).")
+                }
+                let admission = configuration == nil ? pool : selected
+                reservation = try await operations.reserve(operation, pending: request, in: admission, workload: workload)
+                if reservation == nil {
+                    busy = true
+                    continue
+                }
+            } catch HostAvailability.needsRuntimeDownload {
+                needsDownload = true
+                localWithdrawalReason = "needsRuntimeDownload"
+                reservation = nil
+            } catch HostAvailability.unavailable(let reason) {
+                reasons.append(reason)
+                reservation = nil
+            } catch {
+                try Task.checkCancellation()
+                reasons.append(error.localizedDescription)
+                reservation = nil
+            }
+            operations.clearLocalWaiter(request, reason: localWithdrawalReason)
+            if let reservation {
+                let matchedLabels = labels
+                let selectedWorkload = workload
+                let selectedWorkflowXcode = workflowXcode
+                expectsRetry = true
+                do {
+                    try await reservation.withDescriptor { descriptor in
+                        try await request?.checkWaiting()
+                        guard await !self.isPaused else { throw HostAvailability.unavailable("Paused.") }
+                        try await self.operations.run(operation, for: dashboard, workload: selectedWorkload,
+                                                       slot: (descriptor, reservation.workload, reservation.index),
+                                                       labels: matchedLabels, workflowXcode: selectedWorkflowXcode,
+                                                       cacheRepositoryID: cacheRepositoryID, next: next, reply: { answer in
+                            if case .operation(.accepted) = answer {
+                                try await self.operations.sendAcceptance(answer, for: request, reply: reply)
+                            } else {
+                                try await reply(answer)
+                            }
+                        })
+                    }
+                    return
+                } catch HostAvailability.unavailable(let reason) {
+                    expectsRetry = false
+                    reasons.append(reason)
+                }
             }
         }
         try request?.checkWaiting()

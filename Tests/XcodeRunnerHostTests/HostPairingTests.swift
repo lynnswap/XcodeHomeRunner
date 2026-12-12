@@ -2163,6 +2163,18 @@ struct HostPairingTests {
 
         let checkout = try await Checkout.containing(directory.appending(path: "App/Empty"))
         let output = root.appending(path: "Output")
+        // Rotate through both idle Macs and back to the host.
+        for (index, expected) in [storage, workerStorage, storage].enumerated() {
+            let log = Output()
+            _ = try await RemoteOperationClient.run(
+                ["build", "--scheme=App"], in: checkout, host: shown,
+                outputDirectory: root.appending(path: "Build-\(index)"), endpoint: { _ in endpoint }
+            ) { log.append($0) }
+            #expect(log.text.contains("host storage: \(expected.directory.path(percentEncoded: false))"))
+            try await waitUntil { try await host.pool.status()?.activeJobCount == 0 }
+            try await waitUntil { try await worker.pool.status()?.activeJobCount == 0 }
+        }
+
         let received = Output()
         let progress = Output()
         let discoveryInterrupted = Mutex(false)
