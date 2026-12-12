@@ -37,6 +37,8 @@ struct HostControl: AsyncParsableCommand {
 
         @Option(name: [.customLong("simulator-jobs"), .customLong("maximum-jobs")], help: "Maximum concurrent Simulator jobs. Zero disables admission.")
         var maximumJobs: Int?
+        @Option(name: .customLong("vm-count"), help: "Concurrent single-use VMs on a dedicated public runner (1 or 2). Requires --mac.")
+        var vmCount: Int?
         @Option(name: .customLong("macos-jobs"), help: "Maximum concurrent native macOS builds and tests.")
         var macOSJobs: Int?
         @Option(help: "Maximum concurrent jobs explicitly routed to the short-check queue.")
@@ -57,6 +59,15 @@ struct HostControl: AsyncParsableCommand {
         @OptionGroup var mac: MacOption
 
         func validate() throws {
+            if let vmCount {
+                guard PublicRunnerStatus.supportedVMCounts.contains(vmCount), mac.mac != nil else {
+                    throw ValidationError("Use --vm-count 1 or 2 with --mac on a public runner.")
+                }
+                guard settingsRequests.isEmpty, selection == nil else {
+                    throw ValidationError("Change the VM count in a separate command.")
+                }
+                return
+            }
             guard !settingsRequests.isEmpty || selection != nil else {
                 throw ValidationError("Name a setting to change.")
             }
@@ -98,6 +109,10 @@ struct HostControl: AsyncParsableCommand {
 
         func run() async throws {
             let host = try await mac.destination()
+            if let vmCount, let name = mac.mac {
+                try await HostControl.setVMCount(vmCount, mac: name, on: host)
+                return
+            }
             if macOSJobs != nil || checkJobs != nil {
                 guard try await HostControl.settings(host: host, mac: mac.mac)?.additionalPoolStatus != nil else {
                     throw HostSettingsError("Update XcodeHomeRunner on the selected Mac to configure macOS jobs.")
@@ -612,7 +627,11 @@ struct HostControl: AsyncParsableCommand {
 
         static func summary(_ mac: RunnerMacStatus) -> String {
             let slots = mac.slots
-            if let vm = mac.publicVM { return "\(mac.name)  Public VM · \(vm.repositoryTitle) · \(vm.state.rawValue)" }
+            if let vm = mac.publicVM {
+                let slots = vm.state == .offline ? [] : vm.details?.slots ?? []
+                let states = slots.map { "VM \($0.number) \($0.state.rawValue)" }
+                return (["\(mac.name)  Public VM", vm.repositoryTitle, vm.state.rawValue] + states).joined(separator: " · ")
+            }
             var rows = ["\(mac.name)  \(slots.summary)"]
             if let workloads = slots.workloads {
                 for work in workloads { rows.append("  \(work.name)  \(work.summary)") }
@@ -880,6 +899,17 @@ struct HostControl: AsyncParsableCommand {
               var answered = report.macs.first(where: { $0.id == id }) else { throw unexpectedAnswer }
         answered.publicVM = report.runnerMacs?.first { $0.id == id }?.publicVM
         return answered
+    }
+
+    @MainActor private static func setVMCount(_ count: Int, mac: String, on host: PairedMac?) async throws {
+        let (id, vm) = try await managedRunner(mac, on: host, over: .init())
+        guard let target = vm?.target, vm?.details?.vmCount != nil else {
+            throw HostSettingsError("Select a public runner that supports changing its VM count.")
+        }
+        let change = ManagedMacsRequest.changePublic(.setVMCount(count), target: target, mac: id)
+        guard case .macs(let report) = try await reply(to: .macs(change), on: host),
+              let updated = report.runnerMacs?.first(where: { $0.id == id })?.publicVM else { throw unexpectedAnswer }
+        try write(updated)
     }
 
     @MainActor static func managedID(

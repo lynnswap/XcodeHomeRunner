@@ -72,7 +72,7 @@ private struct PublicRunnerSections: View {
             }
             if let paused = vm.details?.isPaused, let target = vm.target {
                 Toggle("Take new jobs", isOn: Binding(get: { !paused }, set: { model.setPublicPaused(!$0, target: target) }))
-                    .disabled(model.isChangingPause || model.savingPublicStorage || vm.state == .offline)
+                    .disabled(model.isChangingPause || model.savingPublicStorage || model.changingVMCount || vm.state == .offline)
                     .accessibilityIdentifier("take-new-jobs")
                 if paused {
                     Text("Active jobs finish before the runner pauses.").font(.callout).foregroundStyle(.secondary)
@@ -81,12 +81,41 @@ private struct PublicRunnerSections: View {
             }
             LabeledContent("Repository") { Text(vm.repositoryTitle).textSelection(.enabled) }
             LabeledContent("Runner label") { Text(PublicRunnerStatus.label).textSelection(.enabled) }
-            LabeledContent("Maximum concurrent jobs", value: PublicRunnerStatus.jobLimit.formatted())
+            if let count = vm.details?.vmCount, let target = vm.target {
+                Picker("Concurrent VMs", selection: Binding(
+                    get: { count },
+                    set: { model.setVMCount($0, target: target) }
+                )) {
+                    ForEach(PublicRunnerStatus.supportedVMCounts, id: \.self) { number in
+                        Text(number.formatted()).tag(number)
+                    }
+                }
+                .accessibilityIdentifier("public-vm-count")
+                .disabled(model.isChangingPause || model.savingPublicStorage || model.changingVMCount || vm.state == .offline)
+                if let error = model.vmCountError { ErrorText(error) }
+                if let details = vm.details, PublicRunnerStatus.supportedVMCounts.contains(count),
+                   details.memoryBytes <= UInt64(Int64.max / Int64(count)) {
+                    let bytes = Int64(details.memoryBytes) * Int64(count)
+                    Text("Up to \(bytes, format: .byteCount(style: .binary)) of guest memory. Reducing the count lets active jobs finish.")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+            } else {
+                LabeledContent("Maximum concurrent jobs", value: "1")
+            }
             if let details = vm.details, vm.state != .offline, let bytes = details.volumeFreeBytes {
                 LabeledContent("Host storage available") { Text(bytes, format: .byteCount(style: .decimal)) }
             }
         }
         if let details = vm.details {
+            if let slots = details.slots, !slots.isEmpty, vm.state != .offline {
+                Section("Virtual Machines") {
+                    ForEach(slots) { slot in
+                        LabeledContent("VM \(slot.number)", value: slot.state.rawValue)
+                        if let guest = slot.guest { LabeledContent("Preflight cache hits", value: guest.preflight.summary) }
+                        if let error = slot.error { ErrorText(error) }
+                    }
+                }
+            }
             if let storage = details.storage, let target = vm.target {
                 Section("Storage") {
                     ForEach(storage.volumes ?? []) { VolumeUsageRow(volume: $0) }
@@ -116,11 +145,11 @@ private struct PublicRunnerSections: View {
                 LabeledContent("Virtual CPUs", value: details.cpuCount.formatted())
                 LabeledContent("Allocated memory") { Text(Int64(clamping: details.memoryBytes), format: .byteCount(style: .binary)) }
                 LabeledContent("Network", value: "GitHub HTTPS proxy")
-                if let guest = details.guest {
+                if let guest = details.guest, details.slots == nil {
                     LabeledContent("Preflight cache hits", value: guest.preflight.summary)
                 }
             } header: {
-                Text("Single-use macOS VM")
+                Text("Per-VM Settings")
             } footer: {
                 if vm.state == .offline {
                     Text("Last reported \(details.hostSample.time, format: .dateTime).")

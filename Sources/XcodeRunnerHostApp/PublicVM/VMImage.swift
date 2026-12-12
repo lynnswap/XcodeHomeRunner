@@ -16,7 +16,6 @@ import XcodeRunnerHostSupport
     let cache: URL
     private let auxiliary: URL
     private let lock: FileHandle
-    private var current: URL { root.appending(path: ".xhr-transient-vm") }
     private let files = FileManager.default
 
     init(root: URL, holding imageLock: FileHandle? = nil) throws {
@@ -49,7 +48,7 @@ import XcodeRunnerHostSupport
 
     /// Only OS installation and trusted provisioning get a network adapter. Neither receives a job.
     func provision(tools: URL, password: String) async throws {
-        let platform = try platform(guest: false)
+        let platform = try platform()
         let machine = try makeMachine(platform: platform, disks: [
             try DiskImage(opening: .open(url: system, mode: .readWrite)),
             try DiskImage(opening: .open(url: tools, mode: .readOnly))
@@ -71,13 +70,13 @@ import XcodeRunnerHostSupport
         try files.setAttributes([.posixPermissions: 0o400], ofItemAtPath: auxiliary.path)
     }
 
-    private func platform(guest: Bool) throws -> VZMacPlatformConfiguration {
+    private func platform(guestDirectory: URL? = nil) throws -> VZMacPlatformConfiguration {
         guard let model = VZMacHardwareModel(dataRepresentation: try Data(contentsOf: root.appending(path: "HardwareModel"))),
               model.isSupported else { throw HostSettingsError("The VM hardware model is unavailable on this Mac.") }
         let platform = VZMacPlatformConfiguration()
         platform.hardwareModel = model
-        if guest {
-            let copy = current.appending(path: "AuxiliaryStorage")
+        if let guestDirectory {
+            let copy = guestDirectory.appending(path: "AuxiliaryStorage")
             try files.copyItem(at: auxiliary, to: copy)
             try files.setAttributes([.posixPermissions: 0o600], ofItemAtPath: copy.path)
             platform.auxiliaryStorage = VZMacAuxiliaryStorage(url: copy)
@@ -185,18 +184,23 @@ import XcodeRunnerHostSupport
         case building(URL), validating(URL), published
     }
 
-    func discardInterruptedGuest() throws {
+    func discardInterruptedGuest(slot: Int) throws {
+        let current = root.appending(path: PublicVMSlot.directoryName(slot))
         // Clean up an interrupted run only inside an initialized, locked image directory.
         guard files.fileExists(atPath: root.appending(path: "HardwareModel").path),
               files.fileExists(atPath: system.path) else { throw HostSettingsError("Missing macOS template.") }
-        try VMStorage.discardGuest(in: root)
+        try VMStorage.discardGuest(at: current)
     }
 
-    func withGuest(cacheSource: CacheSource = .published, perform: @MainActor (VMWire, VMListener) async throws -> Void) async throws {
-        try discardInterruptedGuest()
+    func withGuest(
+        slot: Int = 1, cacheSource: CacheSource = .published,
+        perform: @MainActor (VMWire, VMListener) async throws -> Void
+    ) async throws {
+        let current = root.appending(path: PublicVMSlot.directoryName(slot))
+        try discardInterruptedGuest(slot: slot)
         try files.createDirectory(at: current, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         do {
-            let systemDisk = try overlay(system)
+            let systemDisk = try overlay(system, in: current)
             let cacheDisk: DiskImage
             let allowsHTTPS: Bool
             switch cacheSource {
@@ -204,13 +208,13 @@ import XcodeRunnerHostSupport
                 cacheDisk = try DiskImage(opening: .open(url: staged, mode: .readWrite))
                 allowsHTTPS = false
             case .validating(let staged):
-                cacheDisk = try overlay(staged)
+                cacheDisk = try overlay(staged, in: current)
                 allowsHTTPS = false
             case .published:
-                cacheDisk = try overlay(cache)
+                cacheDisk = try overlay(cache, in: current)
                 allowsHTTPS = true
             }
-            let machine = try makeMachine(platform: platform(guest: true), disks: [systemDisk, cacheDisk], bootstrap: false)
+            let machine = try makeMachine(platform: platform(guestDirectory: current), disks: [systemDisk, cacheDisk], bootstrap: false)
             let listener = VMListener()
             try await machine.start()
             do {
@@ -235,7 +239,7 @@ import XcodeRunnerHostSupport
         try files.removeItem(at: current)
     }
 
-    private func overlay(_ base: URL) throws -> DiskImage {
+    private func overlay(_ base: URL, in current: URL) throws -> DiskImage {
         let disk = try DiskImage(opening: .open(url: base, mode: .readOnly))
         return try disk.appending(.asifLayer(url: current.appending(path: base.lastPathComponent), type: .overlay))
     }

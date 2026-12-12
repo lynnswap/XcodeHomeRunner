@@ -66,6 +66,9 @@ struct RunnersView: View {
         }
         if let vm = mac.publicVM {
             LabeledContent("Repository", value: vm.repositoryTitle)
+            if let slots = vm.details?.slots, vm.state != .offline {
+                ForEach(slots) { slot in LabeledContent("VM \(slot.number)", value: slot.state.rawValue) }
+            }
         } else if let workloads = mac.slots.workloads {
             ForEach(workloads) { work in
                 LabeledContent(work.name) {
@@ -78,8 +81,7 @@ struct RunnersView: View {
                 Text("\(active) of \(limit) in use · \(waiting) waiting").monospacedDigit()
             }
         }
-        Button(mac.publicVM == nil ? "Runner Settings…" : "Runner Details…",
-               systemImage: mac.publicVM == nil ? "slider.horizontal.3" : "info.circle") {
+        Button("Runner Settings…", systemImage: "slider.horizontal.3") {
             model.pane = .settings(mac.id.map(HostPane.managedMac) ?? .mac)
         }
     }

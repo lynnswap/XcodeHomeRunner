@@ -1150,6 +1150,46 @@ struct HostPairingTests {
         #expect(!macs.isDiscovering)
     }
 
+    #if arch(arm64)
+    @Test func concurrentPublicVMsDrainOnlyTheRetiringSlot() throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let installation = HostInstallation(homeDirectory: root)
+        try FileManager.default.createDirectory(at: installation.hostRoot, withIntermediateDirectories: true)
+        let file = installation.hostRoot.appending(path: "settings.json")
+        let settings = try VMStorage(initial: root, record: file)
+        let controls = PublicRunnerControls(installation: installation, storage: settings)
+        let first = PublicVMSlot(1, controls: controls)
+        let second = PublicVMSlot(2, controls: controls)
+        #expect(controls.vmCount == 1)
+        #expect(first.suffix.isEmpty && second.suffix != first.suffix)
+        #expect(PublicVMSlot.directoryName(1) != PublicVMSlot.directoryName(2))
+        #expect(second.report == nil)
+        controls.apply(.init(id: UUID(), operation: .setVMCount(2)))
+        #expect(try VMStorage(initial: root, record: file).vmCount == 2)
+        try controls.checkAdmission(slot: 1)
+        try controls.checkAdmission(slot: 2)
+        first.state = .running
+        second.state = .startingJob
+        controls.apply(.init(id: UUID(), operation: .setVMCount(1)))
+        #expect(first.report?.state == .running)
+        #expect(second.report?.state == .finishing)
+        #expect(throws: PublicRunnerControls.Paused.self) { try controls.checkAdmission(slot: 2) }
+        try controls.checkAdmission(slot: 1)
+        second.state = .preparingVM
+        #expect(second.report == nil)
+        controls.apply(.init(id: UUID(), operation: .setVMCount(3)))
+        #expect(controls.receipt?.error != nil && controls.vmCount == 1)
+        controls.apply(.init(id: UUID(), operation: .setVMCount(2)))
+        controls.apply(.init(id: UUID(), operation: .setPaused(true)))
+        #expect(first.report?.state == .finishing && second.report?.state == .paused)
+        controls.apply(.init(id: UUID(), operation: .setPaused(false)))
+        #expect(!first.draining && !second.draining)
+        try settings.request(root.deletingLastPathComponent().appending(path: UUID().uuidString).path)
+        #expect(first.draining && second.draining)
+    }
+    #endif
+
     @Test func publicStorageSwitchesOnlyAfterVerifyingTheCopiedTemplate() async throws {
         let files = FileManager.default
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
@@ -1173,6 +1213,7 @@ struct HostPairingTests {
         try files.removeItem(at: alias)
         try files.createSymbolicLink(at: alias, withDestinationURL: root)
         #expect(aliased.directory == source.resolvingSymlinksInPath())
+        try storage.setVMCount(2)
         try storage.request(destination.path)
         let resumed = try VMStorage(initial: source, record: record)
         #expect(resumed.directory.path == source.path)
@@ -1210,7 +1251,7 @@ struct HostPairingTests {
         await resumed.moveIfNeeded { _, _ in throw HostSettingsError("Verification failed.") }
         let restarted = try VMStorage(initial: source, record: record)
         #expect(restarted.directory.path == destination.path)
-        #expect(restarted.pending == nil)
+        #expect(restarted.pending == nil && restarted.vmCount == 2)
         #expect(!files.fileExists(atPath: root.appending(path: "Failed").path))
         #expect(restarted.status(volumes: nil).error?.contains("Verification failed.") == true)
     }
@@ -1285,6 +1326,7 @@ struct HostPairingTests {
         )
         let storage = try VMStorage(initial: runner.installation.hostRoot, record: root.appending(path: "vm.json"))
         details.storage = storage.status(volumes: [])
+        details.vmCount = 1
         let update = HostLinkRequest.publicRunnerReport(
             repositoryID: repository.id, state: .running, details: details, activity: [first, latest]
         )
@@ -1336,6 +1378,27 @@ struct HostPairingTests {
             #expect(pane.publicVM?.state == (paused ? .finishing : .running))
             #expect(!pane.isChangingPause && pane.pauseError == nil)
         }
+        pane.setVMCount(2, target: target)
+        try await waitUntil { host.managedMacs.settings(of: mac.id)?.awaitingPublicChange == true }
+        let beforeCount = HostLinkRequest.publicRunnerReport(repositoryID: repository.id, state: .running, details: details, activity: [])
+        guard case .publicRunnerChange(let countChange) = try await HostLink.send(
+            beforeCount, to: endpoint, key: mac.pairing.symmetricKey, identity: mac.id.uuidString
+        ) else {
+            Issue.record("Missing VM count request.")
+            return
+        }
+        controls.apply(countChange)
+        details.vmCount = controls.vmCount
+        details.receipt = controls.receipt
+        details.slots = [
+            .init(number: 1, state: .running, guest: details.guest, error: nil),
+            .init(number: 2, state: .preparingVM, guest: nil, error: nil)
+        ]
+        let afterCount = HostLinkRequest.publicRunnerReport(repositoryID: repository.id, state: .running, details: details, activity: [])
+        _ = try await HostLink.send(afterCount, to: endpoint, key: mac.pairing.symmetricKey, identity: mac.id.uuidString)
+        try await waitUntil { !pane.changingVMCount }
+        #expect(pane.publicVM?.details?.vmCount == 2 && pane.vmCountError == nil)
+        #expect(pane.publicVM?.details?.slots == details.slots)
         let newFolder = root.appending(path: "NewVM").path
         #expect(pane.showsSave && !pane.hasEdits)
         pane.editPublicStorage(newFolder, target: target)
