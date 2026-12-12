@@ -175,52 +175,26 @@ struct PoolSettingsDraft: Equatable {
     }
 }
 
-/// A Mac's host status and execution settings, as a window shows them for this Mac and for the Macs paired with it.
-@MainActor
-protocol HostSettingsDisplay {
-    var hostState: HostState { get }
-    /// Whether the Mac takes no new jobs. Its runners stay registered and appear offline on GitHub.
-    var isPaused: Bool { get }
-    /// The labels that the Mac's runners get besides `xcode-runnerkit`, so that a workflow can choose the Mac.
-    var runnerLabels: [String] { get }
-    var runners: [RunnerSettingsRow] { get }
-    var runnerScanError: String? { get }
-    var poolStatus: HostExecutionPool.Status? { get }
-    var workloadStatuses: [String: HostExecutionPool.Status] { get }
-    var hasLoadedPoolStatus: Bool { get }
-    var poolError: String? { get }
-    var simulatorPoolError: String? { get }
-    var configurationCleanupError: String? { get }
-    var savedStorageDirectory: URL? { get }
-    var activeStorageDirectory: URL? { get }
-    var storageError: String? { get }
-    /// The Xcode that the Mac's jobs use when they name none, or `nil` for the Xcode that `xcode-select` names.
-    var savedDeveloperDirectory: URL? { get }
-    var installedXcodes: [InstalledXcode] { get }
-    /// Whether the saved Xcode's folder no longer exists on the Mac, so that jobs that name no Xcode fail.
-    var savedXcodeIsMissing: Bool { get }
-    var xcodeError: String? { get }
-    /// The build service that the Mac's jobs use when they name none. With `nil`, they use the one that their
-    /// environment names, or the one in their Xcode.
-    var savedBuildService: URL? { get }
-    /// Whether no file is at the saved build service's path on the Mac, so that the jobs that use it fail.
-    var savedBuildServiceIsMissing: Bool { get }
-    var buildServiceError: String? { get }
-    var canApplyPoolConfiguration: Bool { get }
-    var canEditStorage: Bool { get }
-    /// Whether the host can restart itself. A host that launchd did not start cannot.
-    var canRestart: Bool { get }
+extension HostExecutionPool.Status {
+    func jobCounts(including other: [String: Self]) -> (active: Int, waiting: Int, limit: Int) {
+        var counts = (active: activeJobCount, waiting: waitingJobCount, limit: configuration.maximumConcurrentJobs)
+        for status in other.values {
+            counts.active += status.activeJobCount
+            counts.waiting += status.waitingJobCount
+            counts.limit += status.configuration.maximumConcurrentJobs
+        }
+        return counts
+    }
 }
 
-extension HostSettingsDisplay {
+extension HostSettingsReport {
+    var workloadStatuses: [String: HostExecutionPool.Status] { additionalPoolStatus ?? [:] }
+
     /// Whether Save saves every pool setting, because the pool has none saved.
     var isNewPool: Bool { poolStatus == nil && poolError == nil }
 
     var jobCounts: (active: Int, waiting: Int, limit: Int)? {
-        guard let poolStatus else { return nil }
-        let statuses = [poolStatus] + Array(workloadStatuses.values)
-        return (statuses.reduce(0) { $0 + $1.activeJobCount }, statuses.reduce(0) { $0 + $1.waitingJobCount },
-                statuses.reduce(0) { $0 + $1.configuration.maximumConcurrentJobs })
+        poolStatus?.jobCounts(including: workloadStatuses)
     }
 
     var jobSummary: String {
@@ -347,12 +321,6 @@ struct HostSettingsReport: Codable, Equatable, Sendable {
     }
 }
 
-// Conforming in the type's declaration would isolate the report to the main actor, where network connections do not
-// encode and decode it.
-extension HostSettingsReport: HostSettingsDisplay {
-    var workloadStatuses: [String: HostExecutionPool.Status] { additionalPoolStatus ?? [:] }
-}
-
 /// One Mac's save. A new window can read the same pending settings while the writes finish in order.
 @MainActor @Observable
 final class SettingsSave<Field: Hashable> {
@@ -376,8 +344,57 @@ final class SettingsSave<Field: Hashable> {
     }
 }
 
-enum RunnerSetting {
+enum RunnerSetting: CaseIterable {
     case pool, runnerLabels, xcode, buildService, storage
+}
+
+/// A refresh follows the saved value only in fields the user left alone.
+@MainActor @Observable
+final class RunnerSettingsDraft {
+    let save = SettingsSave<RunnerSetting>()
+    var errors: [RunnerSetting: String] = [:]
+    var pool = PoolSettingsDraft()
+    var runnerLabels = ""
+    var selectedXcode: String?
+    var buildService = ""
+    var storageDirectory = ""
+
+    func updateLabels(from previous: [String], to saved: [String]) {
+        if runnerLabels == RunnerLabels.text(previous) { runnerLabels = RunnerLabels.text(saved) }
+    }
+
+    func updateXcode(from previous: URL?, to saved: URL?) {
+        if selectedXcode == previous?.path(percentEncoded: false) { selectedXcode = saved?.path(percentEncoded: false) }
+    }
+
+    func updateBuildService(from previous: URL?, to saved: URL?) {
+        if buildService == previous?.path(percentEncoded: false) ?? "" { buildService = saved?.path(percentEncoded: false) ?? "" }
+    }
+
+    func updateStorage(from previous: URL?, to saved: URL?) {
+        if storageDirectory == previous?.path(percentEncoded: false) ?? "" { storageDirectory = saved?.path(percentEncoded: false) ?? "" }
+    }
+
+    func editedFields(in report: HostSettingsReport) -> Set<RunnerSetting> {
+        var fields: Set<RunnerSetting> = []
+        if pool.isEdited { fields.insert(.pool) }
+        if RunnerLabels.parse(runnerLabels) != report.runnerLabels { fields.insert(.runnerLabels) }
+        if selectedXcode != report.savedDeveloperDirectory?.path(percentEncoded: false) { fields.insert(.xcode) }
+        // An unread build service path can only be replaced by an edit.
+        if report.reportsBuildService, buildService != report.savedBuildService?.path(percentEncoded: false) ?? "" {
+            fields.insert(.buildService)
+        }
+        if storageDirectory != report.savedStorageDirectory?.path(percentEncoded: false) ?? "" { fields.insert(.storage) }
+        return fields
+    }
+
+    func revert(to report: HostSettingsReport) {
+        pool.revert()
+        runnerLabels = RunnerLabels.text(report.runnerLabels)
+        selectedXcode = report.savedDeveloperDirectory?.path(percentEncoded: false)
+        buildService = report.savedBuildService?.path(percentEncoded: false) ?? ""
+        storageDirectory = report.savedStorageDirectory?.path(percentEncoded: false) ?? ""
+    }
 }
 
 @MainActor @Observable
@@ -400,7 +417,7 @@ final class HostSettingsDraft {
 }
 
 @MainActor @Observable
-final class HostSettingsModel: HostSettingsDisplay {
+final class HostSettingsModel {
     let installation: HostInstallation
     let pool: HostExecutionPool
     let github: GitHubHostSettings
@@ -423,25 +440,22 @@ final class HostSettingsModel: HostSettingsDisplay {
     private(set) var isPaused: Bool
     private(set) var pauseError: String?
     var registeredEnvironmentLabels: [String] = []
-    private(set) var runnerLabels: [String] = []
-    /// The labels being edited, separated by commas.
-    var runnerLabelsInput = ""
-    private(set) var isSavingRunnerLabels = false
-    private(set) var runnerLabelsError: String?
+    private(set) var runnerLabels: [String] = [] {
+        didSet { runnerDraft.updateLabels(from: oldValue, to: runnerLabels) }
+    }
+    let runnerDraft = RunnerSettingsDraft()
+    /// Writes in progress include requests from other Macs, independent of what this window queued.
+    private(set) var writes: Set<RunnerSetting> = []
+    var isApplyingPoolConfiguration: Bool { writes.contains(.pool) }
     var runners: [RunnerSettingsRow] = []
     var runnerScanError: String?
     private(set) var additionalPoolStatus: [String: HostExecutionPool.Status] = [:]
-    var workloadStatuses: [String: HostExecutionPool.Status] { additionalPoolStatus }
     private(set) var poolStatus: HostExecutionPool.Status?
     private(set) var poolError: String?
     private(set) var simulatorPoolError: String?
-    private(set) var saveError: String?
     private(set) var configurationCleanupError: String?
-    private(set) var isSaving = false
     private(set) var hasLoadedPoolStatus = false
-    var poolDraft = PoolSettingsDraft()
     let hostDraft = HostSettingsDraft()
-    let runnerSave = SettingsSave<RunnerSetting>()
     private(set) var activeStorageDirectory: URL?
     private(set) var externalVolumes: [RunnerVolume]?
 
@@ -450,25 +464,20 @@ final class HostSettingsModel: HostSettingsDisplay {
     }
 
     private(set) var storageError: String?
-    private(set) var storageSaveError: String?
-    private(set) var savedStorageDirectory: URL?
-    private(set) var isSavingStorage = false
-    var storageDirectoryInput = ""
-    private(set) var savedDeveloperDirectory: URL?
+    private(set) var savedStorageDirectory: URL? {
+        didSet { runnerDraft.updateStorage(from: oldValue, to: savedStorageDirectory) }
+    }
+    private(set) var savedDeveloperDirectory: URL? {
+        didSet { runnerDraft.updateXcode(from: oldValue, to: savedDeveloperDirectory) }
+    }
     private(set) var installedXcodes: [InstalledXcode] = []
     private(set) var savedXcodeIsMissing = false
     private(set) var xcodeError: String?
-    private(set) var xcodeSaveError: String?
-    private(set) var isSavingXcode = false
-    /// The selected Xcode's `Contents/Developer` directory, or an empty string for the system selection.
-    var xcodeSelectionInput = ""
-    private(set) var savedBuildService: URL?
+    private(set) var savedBuildService: URL? {
+        didSet { runnerDraft.updateBuildService(from: oldValue, to: savedBuildService) }
+    }
     private(set) var savedBuildServiceIsMissing = false
     private(set) var buildServiceError: String?
-    private(set) var buildServiceSaveError: String?
-    private(set) var isSavingBuildService = false
-    /// The path of the build service's executable, or an empty string to save none.
-    var buildServiceInput = ""
     private(set) var jobOptions: HostJobOptions?
     private(set) var jobOptionsReadError: String?
 
@@ -551,20 +560,15 @@ final class HostSettingsModel: HostSettingsDisplay {
         self.managedMacs = managedMacs ?? PairedMacs(
             store: KeychainSecretStore.managedMacs(hostRoot: installation.hostRoot), name: HostPane.macName, role: .manager
         )
-        do {
-            savedStorageDirectory = try installation.requestedStorageDirectory() ?? installation.storage()?.directory
-            storageDirectoryInput = savedStorageDirectory?.path(percentEncoded: false) ?? ""
-        } catch {
-            storageSaveError = "Could not read the saved storage folder: \(error.localizedDescription)"
-        }
+        refreshStorageSelection()
         refreshJobOptions()
         refreshXcodes()
         refreshBuildService()
         do {
             runnerLabels = try installation.runnerLabels()
-            runnerLabelsInput = RunnerLabels.text(runnerLabels)
+            runnerDraft.runnerLabels = RunnerLabels.text(runnerLabels)
         } catch {
-            runnerLabelsError = "Could not read the runner labels: \(error.localizedDescription)"
+            runnerDraft.errors[.runnerLabels] = "Could not read the runner labels: \(error.localizedDescription)"
         }
         // The Macs paired with this Mac read and change its settings through the owner of this Mac's window.
         self.management.settings = self
@@ -580,7 +584,6 @@ final class HostSettingsModel: HostSettingsDisplay {
         storageError = nil
         if savedStorageDirectory == nil {
             savedStorageDirectory = storage.directory
-            storageDirectoryInput = storage.directory.path(percentEncoded: false)
         }
     }
 
@@ -602,11 +605,11 @@ final class HostSettingsModel: HostSettingsDisplay {
     }
 
     /// Whether the storage folder can be edited and saved. It stays available while the host needs attention.
-    var canEditStorage: Bool { !isSavingStorage && hostState != .stopping && !hasAcceptedRestart }
+    var canEditStorage: Bool { !writes.contains(.storage) && hostState != .stopping && !hasAcceptedRestart }
 
     /// A restart waits for a save in progress, whose folder or limit the next launch would otherwise not have.
     var canRestart: Bool {
-        restartHost != nil && hostState != .stopping && !hasAcceptedRestart && !isSaving && !isSavingStorage
+        restartHost != nil && hostState != .stopping && !hasAcceptedRestart && writes.isDisjoint(with: [.pool, .storage])
     }
 
     /// Restarts the host, which applies a saved storage folder. Runner services stop until it has started again.
@@ -618,17 +621,17 @@ final class HostSettingsModel: HostSettingsDisplay {
     /// Saves the edited labels from this Mac's window, and puts them on this Mac's runners when this Mac registers
     /// them itself.
     func saveRunnerLabelsInput() async {
-        guard !isSavingRunnerLabels else { return }
-        isSavingRunnerLabels = true
-        defer { isSavingRunnerLabels = false }
+        guard !writes.contains(.runnerLabels) else { return }
+        writes.insert(.runnerLabels)
+        defer { writes.remove(.runnerLabels) }
         do {
             let previous = runnerLabels
-            try saveRunnerLabels(RunnerLabels.parse(runnerLabelsInput))
-            runnerLabelsError = nil
-            runnerLabelsInput = RunnerLabels.text(runnerLabels)
+            try saveRunnerLabels(RunnerLabels.parse(runnerDraft.runnerLabels))
+            runnerDraft.errors[.runnerLabels] = nil
+            runnerDraft.runnerLabels = RunnerLabels.text(runnerLabels)
             if runnerLabels != previous { await github.synchronize() }
         } catch {
-            runnerLabelsError = error.localizedDescription
+            runnerDraft.errors[.runnerLabels] = error.localizedDescription
         }
     }
 
@@ -639,14 +642,12 @@ final class HostSettingsModel: HostSettingsDisplay {
         guard hostState != .stopping, !hasAcceptedRestart, !github.isBusy else {
             throw HostSettingsError("\(HostPane.macName) cannot save runner labels now. Try again in a moment.")
         }
-        let shown = RunnerLabels.text(runnerLabels)
         do {
             try installation.saveRunnerLabels(labels)
         } catch {
             throw HostSettingsError("Could not save the runner labels: \(error.localizedDescription)")
         }
         runnerLabels = labels
-        if runnerLabelsInput == shown { runnerLabelsInput = RunnerLabels.text(labels) }
     }
 
     /// Reads the record again, which can change outside this window as the saved storage folder and Xcode can. The
@@ -680,10 +681,10 @@ final class HostSettingsModel: HostSettingsDisplay {
     func saveStorageSelection() async {
         guard canEditStorage else { return }
         do {
-            storageDirectoryInput = try await saveStorageDirectory(storageDirectoryInput).path(percentEncoded: false)
-            storageSaveError = nil
+            runnerDraft.storageDirectory = try await saveStorageDirectory(runnerDraft.storageDirectory).path(percentEncoded: false)
+            runnerDraft.errors[.storage] = nil
         } catch {
-            storageSaveError = error.localizedDescription
+            runnerDraft.errors[.storage] = error.localizedDescription
         }
     }
 
@@ -691,13 +692,11 @@ final class HostSettingsModel: HostSettingsDisplay {
     private func saveStorageDirectory(_ path: String) async throws(HostSettingsError) -> URL {
         // Another Mac's pane cannot choose a folder on this Mac, so the message offers only a path.
         guard path.hasPrefix("/") else { throw HostSettingsError("Enter an absolute folder path.") }
-        let previous = savedStorageDirectory?.path(percentEncoded: false) ?? ""
-        isSavingStorage = true
-        defer { isSavingStorage = false }
+        writes.insert(.storage)
+        defer { writes.remove(.storage) }
         do {
             let directory = try await installation.requestStorageDirectory(URL(filePath: path))
             savedStorageDirectory = directory
-            if storageDirectoryInput == previous { storageDirectoryInput = directory.path(percentEncoded: false) }
             return directory
         } catch {
             throw HostSettingsError("Could not save the storage folder: \(error.localizedDescription)")
@@ -719,7 +718,7 @@ final class HostSettingsModel: HostSettingsDisplay {
             response = await panel.begin()
         }
         if response == .OK, let directory = panel.url {
-            storageDirectoryInput = directory.path(percentEncoded: false)
+            runnerDraft.storageDirectory = directory.path(percentEncoded: false)
         }
     }
 
@@ -737,7 +736,7 @@ final class HostSettingsModel: HostSettingsDisplay {
             response = await panel.begin()
         }
         if response == .OK, let executable = panel.url {
-            buildServiceInput = executable.path(percentEncoded: false)
+            runnerDraft.buildService = executable.path(percentEncoded: false)
         }
     }
 
@@ -756,29 +755,11 @@ final class HostSettingsModel: HostSettingsDisplay {
         }
     }
 
-    var savedSimulatorRetention: HostExecutionPool.SimulatorRetention {
-        poolStatus?.configuration.simulatorRetention ?? .idleTimeout(minutes: 20)
-    }
-
-    var simulatorRetentionDescription: String {
-        if !hasLoadedPoolStatus { return "Checking…" }
-        if poolError != nil { return "Unavailable" }
-        if poolStatus == nil { return "Not configured" }
-        return switch savedSimulatorRetention {
-        case .forever: "Keep indefinitely"
-        case .idleTimeout(let minutes): "Remove after \(minutes) idle minutes"
-        }
-    }
-
     /// Reads the saved Xcode, which the CLI and MCP can change, and lists the installed ones when the list is old.
     private func refreshXcodes() {
-        let previousInput = savedDeveloperDirectory?.path(percentEncoded: false) ?? ""
         do {
             savedDeveloperDirectory = try installation.developerDirectory()
             xcodeError = nil
-            if xcodeSelectionInput == previousInput {
-                xcodeSelectionInput = savedDeveloperDirectory?.path(percentEncoded: false) ?? ""
-            }
         } catch {
             xcodeError = "Could not read the saved Xcode: \(error.localizedDescription)"
         }
@@ -792,26 +773,25 @@ final class HostSettingsModel: HostSettingsDisplay {
     }
 
     func saveXcodeSelection() async {
-        guard !isSavingXcode else { return }
+        guard !writes.contains(.xcode) else { return }
         do {
             let previous = savedDeveloperDirectory
-            try saveDeveloperDirectory(xcodeSelectionInput.isEmpty ? nil : xcodeSelectionInput)
-            xcodeSaveError = nil
+            try saveDeveloperDirectory(runnerDraft.selectedXcode)
+            runnerDraft.selectedXcode = savedDeveloperDirectory?.path(percentEncoded: false)
+            runnerDraft.errors[.xcode] = nil
             if savedDeveloperDirectory != previous { await github.synchronize() }
         } catch {
-            xcodeSaveError = error.localizedDescription
+            runnerDraft.errors[.xcode] = error.localizedDescription
         }
     }
 
     /// Saves the Xcode for this Mac's jobs from this Mac's window or from a Mac paired with it.
     private func saveDeveloperDirectory(_ path: String?) throws(HostSettingsError) {
         if let path, !path.hasPrefix("/") { throw HostSettingsError("Enter an absolute path to an Xcode's Contents/Developer folder.") }
-        let previous = savedDeveloperDirectory?.path(percentEncoded: false) ?? ""
-        isSavingXcode = true
-        defer { isSavingXcode = false }
+        writes.insert(.xcode)
+        defer { writes.remove(.xcode) }
         do {
             savedDeveloperDirectory = try installation.saveDeveloperDirectory(path.map { URL(filePath: $0) })
-            if xcodeSelectionInput == previous { xcodeSelectionInput = savedDeveloperDirectory?.path(percentEncoded: false) ?? "" }
             refreshXcodes()
         } catch {
             throw HostSettingsError("Could not save the Xcode: \(error.localizedDescription)")
@@ -820,11 +800,9 @@ final class HostSettingsModel: HostSettingsDisplay {
 
     /// Reads the saved build service, which the CLI and MCP can change.
     private func refreshBuildService() {
-        let previousInput = savedBuildService?.path(percentEncoded: false) ?? ""
         do {
             savedBuildService = try installation.buildServiceExecutableURL()
             buildServiceError = nil
-            if buildServiceInput == previousInput { buildServiceInput = savedBuildService?.path(percentEncoded: false) ?? "" }
         } catch {
             // The unread path is not shown, so only saving another one replaces it.
             buildServiceError = "Could not read the saved build service: \(error.localizedDescription) Save a path to replace it."
@@ -835,26 +813,24 @@ final class HostSettingsModel: HostSettingsDisplay {
     }
 
     func saveBuildServiceSelection() async {
-        guard !isSavingBuildService else { return }
+        guard !writes.contains(.buildService) else { return }
         do {
-            try saveBuildService(buildServiceInput.isEmpty ? nil : buildServiceInput)
+            try saveBuildService(runnerDraft.buildService.isEmpty ? nil : runnerDraft.buildService)
             // The saved path is the entered one without its `.` and `..` components.
-            buildServiceInput = savedBuildService?.path(percentEncoded: false) ?? ""
-            buildServiceSaveError = nil
+            runnerDraft.buildService = savedBuildService?.path(percentEncoded: false) ?? ""
+            runnerDraft.errors[.buildService] = nil
         } catch {
-            buildServiceSaveError = error.localizedDescription
+            runnerDraft.errors[.buildService] = error.localizedDescription
         }
     }
 
     /// Saves the build service for this Mac's jobs from this Mac's window or from a Mac paired with it.
     private func saveBuildService(_ path: String?) throws(HostSettingsError) {
         if let path, !path.hasPrefix("/") { throw HostSettingsError("Enter an absolute path to a build service's executable.") }
-        let previous = savedBuildService?.path(percentEncoded: false) ?? ""
-        isSavingBuildService = true
-        defer { isSavingBuildService = false }
+        writes.insert(.buildService)
+        defer { writes.remove(.buildService) }
         do {
             savedBuildService = try installation.saveBuildServiceExecutableURL(path.map { URL(filePath: $0) })
-            if buildServiceInput == previous { buildServiceInput = savedBuildService?.path(percentEncoded: false) ?? "" }
             refreshBuildService()
         } catch {
             throw HostSettingsError("Could not save the build service: \(error.localizedDescription)")
@@ -873,7 +849,7 @@ final class HostSettingsModel: HostSettingsDisplay {
             poolStatus = status
             poolError = nil
             hasLoadedPoolStatus = true
-            poolDraft.update(from: status?.configuration)
+            runnerDraft.pool.update(from: status?.configuration)
         } catch is CancellationError {
             return
         } catch {
@@ -938,14 +914,10 @@ final class HostSettingsModel: HostSettingsDisplay {
     }
 
     private func refreshStorageSelection() {
-        let previousInput = savedStorageDirectory?.path(percentEncoded: false) ?? ""
         do {
             savedStorageDirectory = try installation.requestedStorageDirectory() ?? installation.storage()?.directory
-            if storageDirectoryInput == previousInput {
-                storageDirectoryInput = savedStorageDirectory?.path(percentEncoded: false) ?? ""
-            }
         } catch {
-            storageSaveError = "Could not read the saved storage folder: \(error.localizedDescription)"
+            runnerDraft.errors[.storage] = "Could not read the saved storage folder: \(error.localizedDescription)"
         }
     }
 
@@ -958,34 +930,33 @@ final class HostSettingsModel: HostSettingsDisplay {
             }
         } catch is CancellationError {
         } catch {
-            saveError = "Could not save the default execution pool settings: \(error.localizedDescription)"
+            runnerDraft.errors[.pool] = "Could not save the default execution pool settings: \(error.localizedDescription)"
         }
     }
 
     var canApplyPoolConfiguration: Bool {
-        hasLoadedPoolStatus && !isSaving && !github.isBusy && hostState != .stopping && !hasAcceptedRestart
+        hasLoadedPoolStatus && !isApplyingPoolConfiguration && !github.isBusy && hostState != .stopping && !hasAcceptedRestart
     }
 
     func applyPoolConfiguration() async {
         guard canApplyPoolConfiguration else { return }
         let changes: HostExecutionPool.ConfigurationUpdate
         do {
-            changes = try poolDraft.changes(isNewPool: isNewPool)
+            changes = try runnerDraft.pool.changes(isNewPool: poolStatus == nil && poolError == nil)
         } catch {
-            saveError = error.localizedDescription
+            runnerDraft.errors[.pool] = error.localizedDescription
             return
         }
-        let changesLimits = changes.changesLimits
-        isSaving = true
-        defer { isSaving = false }
+        writes.insert(.pool)
+        defer { writes.remove(.pool) }
         do {
             let saved = try await savePoolConfiguration(changes)
-            saveError = nil
-            poolDraft.reset(to: saved)
+            runnerDraft.errors[.pool] = nil
+            runnerDraft.pool.reset(to: saved)
             await refreshPoolStatus()
-            if changesLimits { await github.synchronize() }
+            if changes.changesLimits { await github.synchronize() }
         } catch {
-            saveError = "Could not save the execution pool settings: \(error.localizedDescription)"
+            runnerDraft.errors[.pool] = "Could not save the execution pool settings: \(error.localizedDescription)"
         }
     }
 
@@ -1017,8 +988,8 @@ final class HostSettingsModel: HostSettingsDisplay {
         guard canApplyPoolConfiguration else {
             throw HostSettingsError("\(HostPane.macName) cannot apply these settings now. Try again in a moment.")
         }
-        isSaving = true
-        defer { isSaving = false }
+        writes.insert(.pool)
+        defer { writes.remove(.pool) }
         do {
             _ = try await savePoolConfiguration(changes)
         } catch {

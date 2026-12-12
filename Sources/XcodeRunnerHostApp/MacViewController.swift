@@ -35,10 +35,10 @@ struct MacPaneView: View {
                         .task(id: model.report?.supportsActivityHistory) { await model.watchActivity() }
                 }
                 OverviewSection(model: model)
-                if let report = model.report {
-                    SimulatorsSection(model: model, report: report)
-                    XcodeSection(model: model, report: report)
-                    StorageSection(model: model, report: report)
+                if let report = model.report, let draft = model.draft {
+                    SimulatorsSection(model: model, report: report, draft: draft)
+                    XcodeSection(model: model, report: report, draft: draft)
+                    StorageSection(model: model, report: report, draft: draft)
                 }
                 if model.canRemove, let mac = model.listedMac { RemovalSection(model: model, mac: mac) }
             }
@@ -51,12 +51,13 @@ struct MacPaneView: View {
 /// services.
 @MainActor
 private struct OverviewSection: View {
-    @Bindable var model: MacPaneModel
+    let model: MacPaneModel
 
     var body: some View {
         Section("Overview") {
             if let connection = model.connection { MacConnectionRows(connection: connection) }
-            if let report = model.report {
+            if let report = model.report, let draft = model.draft {
+                @Bindable var draft = draft
                 HostStatusRows(settings: report)
                 Toggle("Take new jobs", isOn: Binding(get: { !report.isPaused }, set: { model.setPaused(!$0) }))
                     .disabled(model.isChangingPause)
@@ -66,27 +67,27 @@ private struct OverviewSection: View {
                         .font(.callout).foregroundStyle(.secondary)
                 }
                 if let error = model.pauseError { ErrorText(error) }
-                TextField(report.additionalPoolStatus == nil ? "Maximum concurrent jobs" : "Simulator jobs", text: $model.poolDraft.capacityInput)
-                    .disabled(model.isApplyingPoolConfiguration)
+                TextField(report.additionalPoolStatus == nil ? "Maximum concurrent jobs" : "Simulator jobs", text: $draft.pool.capacityInput)
+                    .disabled(model.isSaving(.pool))
                     .accessibilityIdentifier("execution-limit")
                 if report.additionalPoolStatus != nil {
-                    TextField("macOS builds and tests", text: $model.poolDraft.macOSInput)
-                        .disabled(model.isApplyingPoolConfiguration)
-                    TextField("Short checks", text: $model.poolDraft.checksInput)
-                        .disabled(model.isApplyingPoolConfiguration)
+                    TextField("macOS builds and tests", text: $draft.pool.macOSInput)
+                        .disabled(model.isSaving(.pool))
+                    TextField("Short checks", text: $draft.pool.checksInput)
+                        .disabled(model.isSaving(.pool))
                 }
-                if let error = model.poolConfigurationError { ErrorText(error) }
+                if let error = draft.errors[.pool] { ErrorText(error) }
                 if let error = report.configurationCleanupError { ErrorText(error) }
                 if let labels = report.environmentLabels, !labels.isEmpty {
                     LabeledContent("Environment labels") {
                         Text(labels.joined(separator: ", ")).textSelection(.enabled)
                     }
                 }
-                TextField("Additional labels", text: $model.runnerLabelsInput, prompt: Text("None"))
-                    .disabled(model.isSavingRunnerLabels)
+                TextField("Additional labels", text: $draft.runnerLabels, prompt: Text("None"))
+                    .disabled(model.isSaving(.runnerLabels))
                     .accessibilityIdentifier("runner-labels")
                     .help("Separate multiple labels with commas.")
-                if let error = model.runnerLabelsError { ErrorText(error) }
+                if let error = draft.errors[.runnerLabels] { ErrorText(error) }
                 runners(report)
             }
         }
@@ -136,20 +137,21 @@ private struct OverviewSection: View {
 /// How long the Mac keeps idle Simulators.
 @MainActor
 private struct SimulatorsSection: View {
-    @Bindable var model: MacPaneModel
+    let model: MacPaneModel
     let report: HostSettingsReport
+    @Bindable var draft: RunnerSettingsDraft
 
     var body: some View {
-        let isApplying = model.isApplyingPoolConfiguration
+        let isApplying = model.isSaving(.pool)
         Section {
-            Picker("Idle Simulators", selection: $model.poolDraft.keepsSimulatorsForever) {
+            Picker("Idle Simulators", selection: $draft.pool.keepsSimulatorsForever) {
                 Text("Remove after an idle period").tag(false)
                 Text("Keep indefinitely").tag(true)
             }
             .disabled(isApplying)
             .accessibilityIdentifier("simulator-retention-mode")
-            if !model.poolDraft.keepsSimulatorsForever {
-                TextField("Idle retention (minutes)", text: $model.poolDraft.simulatorIdleRetentionInput)
+            if !draft.pool.keepsSimulatorsForever {
+                TextField("Idle retention (minutes)", text: $draft.pool.simulatorIdleRetentionInput)
                     .disabled(isApplying)
                     .accessibilityIdentifier("simulator-idle-retention")
             }
@@ -166,16 +168,17 @@ private struct SimulatorsSection: View {
 @MainActor
 private struct XcodeSection: View {
     @State private var showsRuntimes = false
-    @Bindable var model: MacPaneModel
+    let model: MacPaneModel
     let report: HostSettingsReport
+    @Bindable var draft: RunnerSettingsDraft
 
     var body: some View {
         Section("Xcode") {
-            Picker("Xcode for jobs", selection: $model.selectedXcode) {
+            Picker("Xcode for jobs", selection: $draft.selectedXcode) {
                 Text("System selection").tag(MacPaneModel.XcodeChoice.ID?.none)
                 ForEach(model.xcodeChoices) { xcode in Text(xcode.title).tag(Optional(xcode.id)) }
             }
-            .disabled(model.isSavingXcode)
+            .disabled(model.isSaving(.xcode))
             .accessibilityIdentifier("xcode-for-jobs")
             if report.supportsSimulatorRuntimes == true {
                 Button("Simulator Runtimes…") { showsRuntimes = true }
@@ -183,23 +186,23 @@ private struct XcodeSection: View {
             }
             if let problem = model.savedXcodeProblem { ErrorText(problem) }
             if let error = report.xcodeError { ErrorText(error) }
-            if let error = model.xcodeSaveError { ErrorText(error) }
+            if let error = draft.errors[.xcode] { ErrorText(error) }
             // A Mac that runs a version without the setting reports none.
-            if model.showsBuildService {
-                TextField("Build service", text: $model.buildServiceInput, prompt: Text("None"))
-                    .disabled(model.isSavingBuildService)
+            if report.reportsBuildService {
+                TextField("Build service", text: $draft.buildService, prompt: Text("None"))
+                    .disabled(model.isSaving(.buildService))
                     .accessibilityIdentifier("build-service")
                 if model.canChooseFiles {
                     HStack {
                         Spacer()
                         Button("Choose…") { model.chooseBuildService() }
-                            .disabled(model.isSavingBuildService)
+                            .disabled(model.isSaving(.buildService))
                             .accessibilityIdentifier("choose-build-service")
                     }
                 }
                 if let problem = model.savedBuildServiceProblem { ErrorText(problem) }
                 if let error = report.buildServiceError { ErrorText(error) }
-                if let error = model.buildServiceSaveError { ErrorText(error) }
+                if let error = draft.errors[.buildService] { ErrorText(error) }
             }
         }
     }
@@ -208,8 +211,9 @@ private struct XcodeSection: View {
 /// The folder for runner checkouts, build results, and the compiler cache.
 @MainActor
 private struct StorageSection: View {
-    @Bindable var model: MacPaneModel
+    let model: MacPaneModel
     let report: HostSettingsReport
+    @Bindable var draft: RunnerSettingsDraft
     @State private var isConfirmingRestart = false
 
     var body: some View {
@@ -226,7 +230,7 @@ private struct StorageSection: View {
                     VolumeUsageRow(volume: volume)
                 }
             }
-            TextField("Storage folder", text: $model.storageDirectoryInput, prompt: Text("Not chosen"))
+            TextField("Storage folder", text: $draft.storageDirectory, prompt: Text("Not chosen"))
                 .accessibilityIdentifier("storage-folder")
                 .disabled(!canEdit)
             // A panel on this Mac cannot choose a folder of another Mac.
@@ -249,7 +253,7 @@ private struct StorageSection: View {
                 }
             }
             if let error = report.storageError { ErrorText(error) }
-            if let error = model.storageSaveError { ErrorText(error) }
+            if let error = draft.errors[.storage] { ErrorText(error) }
             if let error = model.restartError { ErrorText(error) }
         }
         .confirmationDialog("Restart XcodeHomeRunner on \(model.mac.object)?", isPresented: $isConfirmingRestart) {

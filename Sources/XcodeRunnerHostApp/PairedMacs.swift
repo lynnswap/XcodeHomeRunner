@@ -23,29 +23,12 @@ final class PairedMacSettings {
     private(set) var report: HostSettingsReport?
     /// When `report` was read.
     private(set) var readAt: Date?
-    var poolDraft = PoolSettingsDraft()
+    let runnerDraft = RunnerSettingsDraft()
     let hostDraft = HostSettingsDraft()
-    let runnerSave = SettingsSave<RunnerSetting>()
+    private(set) var writes: Set<RunnerSetting> = []
     var jobOptionsSyncError: String?
     var packageListenerError: String?
-    var storageDirectoryInput = ""
-    private(set) var isSaving = false
-    private(set) var isSavingStorage = false
-    private(set) var saveError: String?
-    private(set) var storageSaveError: String?
-    /// The selected Xcode's `Contents/Developer` directory, or an empty string for the system selection.
-    var xcodeSelectionInput = ""
-    private(set) var isSavingXcode = false
-    private(set) var xcodeSaveError: String?
-    /// The path of the build service's executable, or an empty string to save none.
-    var buildServiceInput = ""
-    private(set) var isSavingBuildService = false
     private(set) var isSavingJobOptions = false
-    private(set) var buildServiceSaveError: String?
-    /// The labels being edited for the Mac's runners, separated by commas.
-    var runnerLabelsInput = ""
-    private(set) var isSavingRunnerLabels = false
-    private(set) var runnerLabelsError: String?
     private(set) var isChangingPause = false
     /// Why the Mac refused to pause or resume, or why it did not confirm the change.
     private(set) var pauseError: String?
@@ -63,11 +46,8 @@ final class PairedMacSettings {
     /// settings from before it.
     private(set) var changeCount = 0
 
-    var canApplyPoolConfiguration: Bool { report?.canApplyPoolConfiguration == true && !isSaving }
-
     var isChanging: Bool {
-        isSaving || isSavingStorage || isSavingXcode || isSavingBuildService || isSavingJobOptions || isSavingRunnerLabels || isChangingPause || isRestarting
-            || isChangingGitHub
+        !writes.isEmpty || isSavingJobOptions || isChangingPause || isRestarting || isChangingGitHub
     }
 
     /// Shows newly read GitHub settings, with the saved selection in a selection that was not edited.
@@ -81,19 +61,11 @@ final class PairedMacSettings {
     /// - Parameter readAt: When the report was read, if another Mac read it.
     func show(_ report: HostSettingsReport, readAt: Date = .now) {
         if let sample = report.resourceSample { resourceHistory.append(sample) }
-        if report.hasLoadedPoolStatus, report.poolError == nil { poolDraft.update(from: report.poolStatus?.configuration) }
-        if storageDirectoryInput == self.report?.savedStorageDirectory?.path(percentEncoded: false) ?? "" {
-            storageDirectoryInput = report.savedStorageDirectory?.path(percentEncoded: false) ?? ""
-        }
-        if xcodeSelectionInput == self.report?.savedDeveloperDirectory?.path(percentEncoded: false) ?? "" {
-            xcodeSelectionInput = report.savedDeveloperDirectory?.path(percentEncoded: false) ?? ""
-        }
-        if buildServiceInput == self.report?.savedBuildService?.path(percentEncoded: false) ?? "" {
-            buildServiceInput = report.savedBuildService?.path(percentEncoded: false) ?? ""
-        }
-        if runnerLabelsInput == RunnerLabels.text(self.report?.runnerLabels ?? []) {
-            runnerLabelsInput = RunnerLabels.text(report.runnerLabels)
-        }
+        if report.hasLoadedPoolStatus, report.poolError == nil { runnerDraft.pool.update(from: report.poolStatus?.configuration) }
+        runnerDraft.updateStorage(from: self.report?.savedStorageDirectory, to: report.savedStorageDirectory)
+        runnerDraft.updateXcode(from: self.report?.savedDeveloperDirectory, to: report.savedDeveloperDirectory)
+        runnerDraft.updateBuildService(from: self.report?.savedBuildService, to: report.savedBuildService)
+        runnerDraft.updateLabels(from: self.report?.runnerLabels ?? [], to: report.runnerLabels)
         self.report = report
         self.readAt = readAt
     }
@@ -101,107 +73,63 @@ final class PairedMacSettings {
     fileprivate func beginChange() { changeCount += 1 }
     fileprivate func endChange() { changeCount += 1 }
 
-    /// Applies the edited job limit and Simulator retention, after the checks that the Mac's own window makes.
-    ///
-    /// - Parameter send: Sends the changes to the Mac named `macName` and returns the settings it answers with.
-    /// - Returns: Whether the Mac saved a different job limit, so that its runner registrations need updating.
+    private func save(
+        _ field: RunnerSetting, on macName: String, send: () async throws -> HostSettingsReport
+    ) async -> HostSettingsReport? {
+        guard report != nil, writes.insert(field).inserted else { return nil }
+        beginChange()
+        defer {
+            writes.remove(field)
+            endChange()
+        }
+        do {
+            let saved = try await send()
+            runnerDraft.errors[field] = nil
+            show(saved)
+            return saved
+        } catch {
+            runnerDraft.errors[field] = Self.changeFailure(error, on: macName)
+            return nil
+        }
+    }
+
+    /// Returns whether the Mac saved a different job limit, so that its runner registrations need updating.
     func applyPoolConfiguration(
         on macName: String, send: (HostExecutionPool.ConfigurationUpdate) async throws -> HostSettingsReport
     ) async -> Bool {
-        guard let report, canApplyPoolConfiguration else { return false }
+        guard let report, report.canApplyPoolConfiguration, !writes.contains(.pool) else { return false }
         let changes: HostExecutionPool.ConfigurationUpdate
         do {
-            changes = try poolDraft.changes(isNewPool: report.isNewPool)
+            changes = try runnerDraft.pool.changes(isNewPool: report.isNewPool)
         } catch {
-            saveError = error.localizedDescription
+            runnerDraft.errors[.pool] = error.localizedDescription
             return false
         }
         if (changes.macOSJobs != nil || changes.checkJobs != nil), report.additionalPoolStatus == nil {
-            saveError = "Update XcodeHomeRunner on \(macName) to configure macOS jobs."
+            runnerDraft.errors[.pool] = "Update XcodeHomeRunner on \(macName) to configure macOS jobs."
             return false
         }
-        isSaving = true
-        beginChange()
-        defer {
-            isSaving = false
-            endChange()
-        }
-        do {
-            let report = try await send(changes)
-            saveError = nil
-            show(report)
-            guard let saved = report.poolStatus?.configuration else { return false }
-            poolDraft.reset(to: saved)
-            return changes.changesLimits
-        } catch {
-            saveError = Self.changeFailure(error, on: macName)
-            return false
-        }
+        let saved = await save(.pool, on: macName) { try await send(changes) }
+        guard let configuration = saved?.poolStatus?.configuration else { return false }
+        runnerDraft.pool.reset(to: configuration)
+        return changes.changesLimits
     }
 
-    /// Saves the edited storage folder.
-    ///
-    /// - Parameter send: Sends the folder to the Mac named `macName` and returns the settings it answers with.
     func saveStorageDirectory(on macName: String, send: (String) async throws -> HostSettingsReport) async {
-        guard report?.canEditStorage == true, !isSavingStorage else { return }
-        isSavingStorage = true
-        beginChange()
-        defer {
-            isSavingStorage = false
-            endChange()
-        }
-        do {
-            let report = try await send(storageDirectoryInput)
-            storageSaveError = nil
-            show(report)
-            storageDirectoryInput = report.savedStorageDirectory?.path(percentEncoded: false) ?? ""
-        } catch {
-            storageSaveError = Self.changeFailure(error, on: macName)
-        }
+        guard report?.canEditStorage == true else { return }
+        let saved = await save(.storage, on: macName) { try await send(runnerDraft.storageDirectory) }
+        if let saved { runnerDraft.storageDirectory = saved.savedStorageDirectory?.path(percentEncoded: false) ?? "" }
     }
 
-    /// Saves the selected Xcode for the Mac's jobs.
-    ///
-    /// - Parameter send: Sends the selection to the Mac named `macName`, as a `Contents/Developer` directory or `nil`
-    ///   for the system selection, and returns the settings it answers with.
     func saveXcodeSelection(on macName: String, send: (String?) async throws -> HostSettingsReport) async {
-        guard report != nil, !isSavingXcode else { return }
-        isSavingXcode = true
-        beginChange()
-        defer {
-            isSavingXcode = false
-            endChange()
-        }
-        do {
-            let report = try await send(xcodeSelectionInput.isEmpty ? nil : xcodeSelectionInput)
-            xcodeSaveError = nil
-            show(report)
-            xcodeSelectionInput = report.savedDeveloperDirectory?.path(percentEncoded: false) ?? ""
-        } catch {
-            xcodeSaveError = Self.changeFailure(error, on: macName)
-        }
+        let saved = await save(.xcode, on: macName) { try await send(runnerDraft.selectedXcode) }
+        if let saved { runnerDraft.selectedXcode = saved.savedDeveloperDirectory?.path(percentEncoded: false) }
     }
 
-    /// Saves the entered build service for the Mac's jobs.
-    ///
-    /// - Parameter send: Sends the path of the service's executable to the Mac named `macName`, or `nil` to save
-    ///   none, and returns the settings it answers with.
     func saveBuildService(on macName: String, send: (String?) async throws -> HostSettingsReport) async {
-        guard report != nil, !isSavingBuildService else { return }
-        isSavingBuildService = true
-        beginChange()
-        defer {
-            isSavingBuildService = false
-            endChange()
-        }
-        do {
-            let report = try await send(buildServiceInput.isEmpty ? nil : buildServiceInput)
-            buildServiceSaveError = nil
-            show(report)
-            buildServiceInput = report.savedBuildService?.path(percentEncoded: false) ?? ""
-        } catch {
-            buildServiceSaveError = Self.changeFailure(error, on: macName)
-        }
+        let path = runnerDraft.buildService
+        let saved = await save(.buildService, on: macName) { try await send(path.isEmpty ? nil : path) }
+        if let saved { runnerDraft.buildService = saved.savedBuildService?.path(percentEncoded: false) ?? "" }
     }
 
     func saveJobOptions(send: () async throws -> HostSettingsReport) async throws {
@@ -219,23 +147,11 @@ final class PairedMacSettings {
     /// - Parameter send: Sends the labels to the Mac named `macName` and returns the settings it answers with.
     /// - Returns: Whether the Mac saved a different list, so that its runners need updating.
     func saveRunnerLabels(on macName: String, send: ([String]) async throws -> HostSettingsReport) async -> Bool {
-        guard let previous = report?.runnerLabels, !isSavingRunnerLabels else { return false }
-        isSavingRunnerLabels = true
-        beginChange()
-        defer {
-            isSavingRunnerLabels = false
-            endChange()
-        }
-        do {
-            let report = try await send(RunnerLabels.parse(runnerLabelsInput))
-            runnerLabelsError = nil
-            show(report)
-            runnerLabelsInput = RunnerLabels.text(report.runnerLabels)
-            return report.runnerLabels != previous
-        } catch {
-            runnerLabelsError = Self.changeFailure(error, on: macName)
-            return false
-        }
+        let previous = report?.runnerLabels
+        let saved = await save(.runnerLabels, on: macName) { try await send(RunnerLabels.parse(runnerDraft.runnerLabels)) }
+        guard let saved else { return false }
+        runnerDraft.runnerLabels = RunnerLabels.text(saved.runnerLabels)
+        return saved.runnerLabels != previous
     }
 
     /// Pauses or resumes the Mac.
@@ -261,7 +177,7 @@ final class PairedMacSettings {
     ///
     /// - Parameter send: Asks the Mac named `macName` to restart and returns the settings it answers with first.
     func restart(on macName: String, send: () async throws -> HostSettingsReport) async {
-        guard report?.canRestart == true, !isRestarting, !isSaving, !isSavingStorage else { return }
+        guard report?.canRestart == true, !isRestarting, writes.isDisjoint(with: [.pool, .storage]) else { return }
         isRestarting = true
         beginChange()
         defer {

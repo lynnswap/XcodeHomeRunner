@@ -334,74 +334,79 @@ struct HostPairingTests {
         let settings = try #require(macs.settings[mac.id])
         #expect(macs.status(of: mac.id) == .online)
         #expect(settings.report?.poolStatus?.configuration.maximumConcurrentJobs == HostInstallation.defaultMaximumConcurrentJobs)
-        #expect(settings.poolDraft.capacityInput == String(HostInstallation.defaultMaximumConcurrentJobs))
+        #expect(settings.runnerDraft.pool.capacityInput == String(HostInstallation.defaultMaximumConcurrentJobs))
 
-        settings.poolDraft.capacityInput = "-1"
+        settings.runnerDraft.pool.capacityInput = "-1"
         await macs.applyPoolConfiguration(of: mac.id)
-        #expect(settings.saveError == "Enter a whole number of zero or more for each job limit.")
-        settings.poolDraft.capacityInput = "3"
-        settings.poolDraft.keepsSimulatorsForever = true
+        #expect(settings.runnerDraft.errors[.pool] == "Enter a whole number of zero or more for each job limit.")
+        settings.runnerDraft.pool.capacityInput = "3"
+        settings.runnerDraft.pool.keepsSimulatorsForever = true
         await macs.applyPoolConfiguration(of: mac.id)
-        #expect(settings.saveError == nil)
+        #expect(settings.runnerDraft.errors[.pool] == nil)
         let savedPool = try #require(try managed.pool.configuration())
         #expect(savedPool.maximumConcurrentJobs == 3 && savedPool.simulatorRetention == .forever)
         #expect(settings.report?.poolStatus?.configuration.maximumConcurrentJobs == 3)
         // The Mac's own window shows the change, as it does for any change it did not make.
-        #expect(managed.poolDraft.capacityInput == "3")
+        #expect(managed.runnerDraft.pool.capacityInput == "3")
 
-        settings.storageDirectoryInput = "Storage"
+        settings.runnerDraft.storageDirectory = "Storage"
         await macs.saveStorageDirectory(of: mac.id)
-        #expect(settings.storageSaveError == "Enter an absolute folder path.")
+        #expect(settings.runnerDraft.errors[.storage] == "Enter an absolute folder path.")
         let storage = root.appending(path: "Storage")
         try FileManager.default.createDirectory(at: storage, withIntermediateDirectories: true)
-        settings.storageDirectoryInput = storage.path(percentEncoded: false)
+        settings.runnerDraft.storageDirectory = storage.path(percentEncoded: false)
         await macs.saveStorageDirectory(of: mac.id)
-        #expect(settings.storageSaveError == nil)
+        #expect(settings.runnerDraft.errors[.storage] == nil)
         #expect(managed.savedStorageDirectory == (try managed.installation.requestedStorageDirectory()))
         #expect(settings.report?.savedStorageDirectory == managed.savedStorageDirectory)
 
         // The Mac lists its own Xcodes, and saves the one that its jobs use when they name none.
         #expect(settings.report?.installedXcodes == [xcode])
-        #expect(settings.xcodeSelectionInput == "")
-        settings.xcodeSelectionInput = xcode.developerDirectory.path(percentEncoded: false)
+        #expect(settings.runnerDraft.selectedXcode == nil)
+        settings.runnerDraft.selectedXcode = xcode.developerDirectory.path(percentEncoded: false)
         await macs.saveXcodeSelection(of: mac.id)
-        #expect(settings.xcodeSaveError == nil)
+        #expect(settings.runnerDraft.errors[.xcode] == nil)
         #expect(try managed.installation.developerDirectory() == xcode.developerDirectory)
         #expect(settings.report?.savedXcodeIsMissing == false)
         // The Mac's own window shows the selection, and an Xcode that is no longer installed is reported.
-        #expect(managed.xcodeSelectionInput == settings.xcodeSelectionInput)
+        #expect(managed.runnerDraft.selectedXcode == settings.runnerDraft.selectedXcode)
+        let editor = MacPaneModel(macs: macs, id: mac.id, removed: {})
+        editor.draft?.selectedXcode = nil
         try managed.installation.saveDeveloperDirectory(URL(filePath: "/Applications/Removed.app/Contents/Developer"))
         await managed.refreshPoolStatus()
         await macs.checkStatus(of: mac.id, at: endpoint)
         #expect(settings.report?.savedXcodeIsMissing == true)
-        #expect(settings.xcodeSelectionInput == "/Applications/Removed.app/Contents/Developer")
+        let reopened = MacPaneModel(macs: macs, id: mac.id, removed: {})
+        #expect(reopened.hasEdits && settings.runnerDraft.selectedXcode == nil)
+        reopened.revert()
+        #expect(editor.draft?.selectedXcode == "/Applications/Removed.app/Contents/Developer")
 
         // The Mac saves the build service that its jobs use when they name none, and reports one that is not there.
-        settings.buildServiceInput = "BuildService"
+        settings.runnerDraft.buildService = "BuildService"
         await macs.saveBuildService(of: mac.id)
-        #expect(settings.buildServiceSaveError == "Enter an absolute path to a build service's executable.")
+        #expect(settings.runnerDraft.errors[.buildService] == "Enter an absolute path to a build service's executable.")
         let buildService = root.appending(path: "BuildService")
-        settings.buildServiceInput = buildService.path(percentEncoded: false)
+        settings.runnerDraft.buildService = buildService.path(percentEncoded: false)
         await macs.saveBuildService(of: mac.id)
-        #expect(settings.buildServiceSaveError == nil)
+        #expect(settings.runnerDraft.errors[.buildService] == nil)
         #expect(try managed.installation.buildServiceExecutableURL() == buildService)
         #expect(settings.report?.savedBuildServiceIsMissing == true)
-        #expect(managed.buildServiceInput == settings.buildServiceInput)
-        settings.buildServiceInput = ""
+        #expect(managed.runnerDraft.buildService == settings.runnerDraft.buildService)
+        settings.runnerDraft.buildService = ""
         await macs.saveBuildService(of: mac.id)
         #expect(try managed.installation.buildServiceExecutableURL() == nil)
         #expect(settings.report?.savedBuildServiceIsMissing == false)
 
         // The Mac keeps the labels of its runners, and its managing host reads them with its runner folders and
         // records those that it put on the runners.
-        settings.runnerLabelsInput = "Fast, metal"
+        settings.runnerDraft.runnerLabels = "Fast, metal"
         #expect(await macs.saveRunnerLabels(of: mac.id))
         #expect(try managed.installation.runnerLabels() == ["fast", "metal"])
-        #expect(settings.runnerLabelsInput == "fast, metal")
-        #expect(managed.runnerLabelsInput == "fast, metal")
-        settings.runnerLabelsInput = "fast, self-hosted"
+        #expect(settings.runnerDraft.runnerLabels == "fast, metal")
+        #expect(managed.runnerDraft.runnerLabels == "fast, metal")
+        settings.runnerDraft.runnerLabels = "fast, self-hosted"
         #expect(await !macs.saveRunnerLabels(of: mac.id))
-        #expect(settings.runnerLabelsError == "Every runner already has the label self-hosted.")
+        #expect(settings.runnerDraft.errors[.runnerLabels] == "Every runner already has the label self-hosted.")
         let runnerMac = PairedRunnerMac(id: mac.id, macs: macs)
         #expect(try await runnerMac.runners().labels == ["fast", "metal"])
         try await runnerMac.markLabelsApplied(["fast"])
@@ -952,10 +957,10 @@ struct HostPairingTests {
         await dashboard.checkStatus(of: shown.id, at: try local(host.management.ports[shown.id]))
         let settings = try #require(dashboard.settings[shown.id])
 
-        settings.poolDraft.capacityInput = "-1"
+        settings.runnerDraft.pool.capacityInput = "-1"
         await dashboard.applyPoolConfiguration(of: shown.id)
-        #expect(settings.saveError == "Enter a whole number of zero or more for each job limit.")
-        settings.poolDraft.capacityInput = "2"
+        #expect(settings.runnerDraft.errors[.pool] == "Enter a whole number of zero or more for each job limit.")
+        settings.runnerDraft.pool.capacityInput = "2"
         #expect(await dashboard.applyPoolConfiguration(of: shown.id))
         #expect(try host.pool.configuration()?.maximumConcurrentJobs == 2)
         // The host registers the runners for its new limit, as after its own Apply. The dashboard sends no token.
@@ -1156,18 +1161,18 @@ struct HostPairingTests {
         try await waitUntil { pane.resourceHistory.samples == runner.resourceHistory.samples }
         // It changes the Mac through the host, with the checks of the Mac's own window.
         let settings = try #require(macs.settings(of: managed.id))
-        #expect(settings.poolDraft.capacityInput == String(HostInstallation.defaultMaximumConcurrentJobs))
-        settings.poolDraft.capacityInput = "-1"
+        #expect(settings.runnerDraft.pool.capacityInput == String(HostInstallation.defaultMaximumConcurrentJobs))
+        settings.runnerDraft.pool.capacityInput = "-1"
         await macs.applyPoolConfiguration(of: managed.id)
-        #expect(settings.saveError == "Enter a whole number of zero or more for each job limit.")
-        settings.poolDraft.capacityInput = "2"
+        #expect(settings.runnerDraft.errors[.pool] == "Enter a whole number of zero or more for each job limit.")
+        settings.runnerDraft.pool.capacityInput = "2"
         #expect(await macs.applyPoolConfiguration(of: managed.id))
         #expect(try runner.pool.configuration()?.maximumConcurrentJobs == 2)
         // The host's own pane for the Mac shows the change as well.
         #expect(host.managedMacs.settings[managed.id]?.report?.poolStatus?.configuration.maximumConcurrentJobs == 2)
-        settings.storageDirectoryInput = "Storage"
+        settings.runnerDraft.storageDirectory = "Storage"
         await macs.saveStorageDirectory(of: managed.id)
-        #expect(settings.storageSaveError == "Enter an absolute folder path.")
+        #expect(settings.runnerDraft.errors[.storage] == "Enter an absolute folder path.")
         await macs.setPaused(true, of: managed.id)
         #expect(settings.pauseError == nil)
         #expect(runner.isPaused)
@@ -2524,7 +2529,7 @@ struct HostPairingTests {
         #expect(updated.status(of: mac.id) == .online)
         #expect(management.versionMismatches.isEmpty)
         let settings = try #require(updated.settings[mac.id])
-        settings.runnerLabelsInput = "fast"
+        settings.runnerDraft.runnerLabels = "fast"
         #expect(await updated.saveRunnerLabels(of: mac.id))
         #expect(managed.runnerLabels == ["fast"])
 

@@ -21,12 +21,12 @@ struct HostSettingsTests {
         await settings.refreshPoolStatus()
         #expect(settings.hasLoadedPoolStatus)
         #expect(settings.poolStatus == nil)
-        #expect(settings.savedSimulatorRetention == .idleTimeout(minutes: 20))
-        #expect(settings.poolDraft.simulatorIdleRetentionInput == "20")
+        #expect(settings.runnerDraft.pool.base.simulatorRetention == .idleTimeout(minutes: 20))
+        #expect(settings.runnerDraft.pool.simulatorIdleRetentionInput == "20")
         #expect(!FileManager.default.fileExists(atPath: settings.pool.directory.path()))
-        settings.poolDraft.capacityInput = "6"
+        settings.runnerDraft.pool.capacityInput = "6"
         await settings.applyPoolConfiguration()
-        #expect(settings.saveError == nil)
+        #expect(settings.runnerDraft.errors[.pool] == nil)
         #expect(settings.poolStatus?.configuration.maximumConcurrentJobs == 6)
         #expect(settings.poolStatus?.activeJobCount == 0)
         #expect(settings.poolStatus?.waitingJobCount == 0)
@@ -39,7 +39,7 @@ struct HostSettingsTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let settings = model(at: root)
         await settings.configureDefaultPool()
-        #expect(settings.saveError == nil)
+        #expect(settings.runnerDraft.errors[.pool] == nil)
         #expect(try await settings.pool.status()?.configuration.maximumConcurrentJobs == HostInstallation.defaultMaximumConcurrentJobs)
         try await settings.pool.configure(maximumConcurrentJobs: 6)
         await settings.configureDefaultPool()
@@ -93,29 +93,29 @@ struct HostSettingsTests {
         let settings = HostSettingsModel(installation: installation)
         await settings.refreshPoolStatus()
         settings.github.selectedRepositoryIDs = []
-        settings.poolDraft.capacityInput = "2"
-        settings.poolDraft.macOSInput = "1"
-        settings.poolDraft.checksInput = "3"
-        settings.poolDraft.keepsSimulatorsForever = true
-        settings.poolDraft.simulatorIdleRetentionInput = "not used for indefinite retention"
+        settings.runnerDraft.pool.capacityInput = "2"
+        settings.runnerDraft.pool.macOSInput = "1"
+        settings.runnerDraft.pool.checksInput = "3"
+        settings.runnerDraft.pool.keepsSimulatorsForever = true
+        settings.runnerDraft.pool.simulatorIdleRetentionInput = "not used for indefinite retention"
 
         MacPaneModel(settings: settings).save()
         let runnerPane = MacPaneModel(settings: settings)
-        #expect(runnerPane.isApplyingPoolConfiguration)
+        #expect(runnerPane.isSaving(.pool))
         try await waitUntil { !runnerPane.isSaving }
 
-        #expect(settings.savedSimulatorRetention == .forever)
-        #expect(settings.saveError == nil)
+        #expect(settings.poolStatus?.configuration.simulatorRetention == .forever)
+        #expect(settings.runnerDraft.errors[.pool] == nil)
         #expect(settings.simulatorPoolError == nil)
-        #expect(!settings.isSaving)
+        #expect(!settings.isApplyingPoolConfiguration)
         #expect(try settings.pool.configuration()?.maximumConcurrentJobs == 2)
         #expect(try GitHubHostConfiguration.load(from: record).repositories == [repository])
         let reopened = model(at: root)
         await reopened.refreshPoolStatus()
-        #expect(reopened.poolDraft.keepsSimulatorsForever)
-        #expect(reopened.poolDraft.capacityInput == "2")
-        #expect(reopened.poolDraft.macOSInput == "1")
-        #expect(reopened.poolDraft.checksInput == "3")
+        #expect(reopened.runnerDraft.pool.keepsSimulatorsForever)
+        #expect(reopened.runnerDraft.pool.capacityInput == "2")
+        #expect(reopened.runnerDraft.pool.macOSInput == "1")
+        #expect(reopened.runnerDraft.pool.checksInput == "3")
     }
 
     @Test func retentionRefreshPreservesEditsAndShowsExternalChanges() async throws {
@@ -123,20 +123,20 @@ struct HostSettingsTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let settings = model(at: root)
         try await settings.pool.configure(maximumConcurrentJobs: 2, simulatorRetention: .idleTimeout(minutes: 30))
-        settings.poolDraft.simulatorIdleRetentionInput = "5"
+        settings.runnerDraft.pool.simulatorIdleRetentionInput = "5"
         await settings.refreshPoolStatus()
-        #expect(settings.savedSimulatorRetention == .idleTimeout(minutes: 30))
-        #expect(settings.poolDraft.simulatorIdleRetentionInput == "5")
+        #expect(settings.poolStatus?.configuration.simulatorRetention == .idleTimeout(minutes: 30))
+        #expect(settings.runnerDraft.pool.simulatorIdleRetentionInput == "5")
         try await settings.pool.configure(simulatorRetention: .forever)
         await settings.refreshPoolStatus()
-        #expect(settings.savedSimulatorRetention == .forever)
-        #expect(!settings.poolDraft.keepsSimulatorsForever)
-        #expect(settings.poolDraft.simulatorIdleRetentionInput == "5")
+        #expect(settings.poolStatus?.configuration.simulatorRetention == .forever)
+        #expect(!settings.runnerDraft.pool.keepsSimulatorsForever)
+        #expect(settings.runnerDraft.pool.simulatorIdleRetentionInput == "5")
         await settings.applyPoolConfiguration()
-        #expect(settings.savedSimulatorRetention == .idleTimeout(minutes: 5))
+        #expect(settings.poolStatus?.configuration.simulatorRetention == .idleTimeout(minutes: 5))
         try await settings.pool.configure(simulatorRetention: .forever)
         await settings.refreshPoolStatus()
-        #expect(settings.poolDraft.keepsSimulatorsForever)
+        #expect(settings.runnerDraft.pool.keepsSimulatorsForever)
     }
 
     @Test func retentionApplyPreservesUneditedCapacityChangedBeforeTheNextRefresh() async throws {
@@ -145,15 +145,15 @@ struct HostSettingsTests {
         let settings = model(at: root)
         try await settings.pool.configure(maximumConcurrentJobs: 4)
         await settings.refreshPoolStatus()
-        settings.poolDraft.simulatorIdleRetentionInput = "30"
+        settings.runnerDraft.pool.simulatorIdleRetentionInput = "30"
         try await settings.pool.configure(maximumConcurrentJobs: 2)
 
         await settings.applyPoolConfiguration()
 
-        #expect(settings.saveError == nil)
+        #expect(settings.runnerDraft.errors[.pool] == nil)
         let saved = try #require(try settings.pool.configuration())
         #expect(saved.maximumConcurrentJobs == 2 && saved.simulatorRetention == .idleTimeout(minutes: 30))
-        #expect(settings.poolDraft.capacityInput == "2")
+        #expect(settings.runnerDraft.pool.capacityInput == "2")
     }
 
     @Test func invalidIdleRetentionInputDoesNotPartiallyApplyCapacity() async throws {
@@ -162,35 +162,35 @@ struct HostSettingsTests {
         let settings = model(at: root)
         try await settings.pool.configure(maximumConcurrentJobs: 2, simulatorRetention: .idleTimeout(minutes: 15))
         await settings.refreshPoolStatus()
-        settings.poolDraft.capacityInput = "3"
-        settings.poolDraft.simulatorIdleRetentionInput = "0"
+        settings.runnerDraft.pool.capacityInput = "3"
+        settings.runnerDraft.pool.simulatorIdleRetentionInput = "0"
         await settings.applyPoolConfiguration()
-        #expect(settings.saveError != nil)
+        #expect(settings.runnerDraft.errors[.pool] != nil)
         #expect(try settings.pool.configuration()?.maximumConcurrentJobs == 2)
         #expect(try settings.pool.configuration()?.simulatorRetention == .idleTimeout(minutes: 15))
-        #expect(!settings.isSaving)
-        settings.poolDraft.simulatorIdleRetentionInput = "10"
+        #expect(!settings.isApplyingPoolConfiguration)
+        settings.runnerDraft.pool.simulatorIdleRetentionInput = "10"
         await settings.applyPoolConfiguration()
-        #expect(settings.saveError == nil)
-        #expect(settings.savedSimulatorRetention == .idleTimeout(minutes: 10))
+        #expect(settings.runnerDraft.errors[.pool] == nil)
+        #expect(settings.poolStatus?.configuration.simulatorRetention == .idleTimeout(minutes: 10))
     }
 
     @Test func refreshPreservesEditsAndShowsExternalCapacityChanges() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         let settings = model(at: root)
         await settings.refreshPoolStatus()
-        settings.poolDraft.capacityInput = "6"
+        settings.runnerDraft.pool.capacityInput = "6"
         await settings.applyPoolConfiguration()
-        settings.poolDraft.capacityInput = "3"
+        settings.runnerDraft.pool.capacityInput = "3"
         try await settings.pool.configure(maximumConcurrentJobs: 4)
         await settings.refreshPoolStatus()
         #expect(settings.poolStatus?.configuration.maximumConcurrentJobs == 4)
-        #expect(settings.poolDraft.capacityInput == "3")
+        #expect(settings.runnerDraft.pool.capacityInput == "3")
         await settings.applyPoolConfiguration()
         #expect(settings.poolStatus?.configuration.maximumConcurrentJobs == 3)
         try await settings.pool.configure(maximumConcurrentJobs: 2)
         await settings.refreshPoolStatus()
-        #expect(settings.poolDraft.capacityInput == "2")
+        #expect(settings.runnerDraft.pool.capacityInput == "2")
         try FileManager.default.removeItem(at: root)
     }
 
@@ -198,12 +198,12 @@ struct HostSettingsTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         let settings = model(at: root)
         try await settings.pool.configure(maximumConcurrentJobs: 6)
-        settings.poolDraft.capacityInput = "3"
+        settings.runnerDraft.pool.capacityInput = "3"
         await settings.applyPoolConfiguration()
         #expect(!settings.hasLoadedPoolStatus)
         await settings.refreshPoolStatus()
         #expect(settings.poolStatus?.configuration.maximumConcurrentJobs == 6)
-        #expect(settings.poolDraft.capacityInput == "3")
+        #expect(settings.runnerDraft.pool.capacityInput == "3")
         await settings.applyPoolConfiguration()
         #expect(settings.poolStatus?.configuration.maximumConcurrentJobs == 3)
         try FileManager.default.removeItem(at: root)
@@ -215,15 +215,15 @@ struct HostSettingsTests {
         await settings.refreshPoolStatus()
         await settings.applyPoolConfiguration()
         for input in ["-1", "1.5", ""] {
-            settings.poolDraft.capacityInput = input
+            settings.runnerDraft.pool.capacityInput = input
             await settings.applyPoolConfiguration()
-            #expect(settings.saveError != nil)
+            #expect(settings.runnerDraft.errors[.pool] != nil)
             #expect(settings.poolStatus?.configuration.maximumConcurrentJobs == 4)
-            #expect(!settings.isSaving)
+            #expect(!settings.isApplyingPoolConfiguration)
         }
-        settings.poolDraft.capacityInput = "2"
+        settings.runnerDraft.pool.capacityInput = "2"
         await settings.applyPoolConfiguration()
-        #expect(settings.saveError == nil)
+        #expect(settings.runnerDraft.errors[.pool] == nil)
         #expect(settings.poolStatus?.configuration.maximumConcurrentJobs == 2)
         try FileManager.default.removeItem(at: root)
     }
@@ -242,15 +242,15 @@ struct HostSettingsTests {
         try FileManager.default.removeItem(at: lock)
         try FileManager.default.createDirectory(at: lock, withIntermediateDirectories: false)
         settings.github.selectedRepositoryIDs = []
-        settings.poolDraft.capacityInput = "6"
+        settings.runnerDraft.pool.capacityInput = "6"
 
         await settings.applyPoolConfiguration()
 
-        #expect(settings.saveError?.contains("Could not save the execution pool settings") == true)
+        #expect(settings.runnerDraft.errors[.pool]?.contains("Could not save the execution pool settings") == true)
         #expect(try GitHubHostConfiguration.load(from: record).repositories == [repository])
         let saved = try JSONDecoder().decode(HostExecutionPool.Configuration.self, from: Data(contentsOf: settings.pool.directory.appending(path: "configuration.json")))
         #expect(saved.maximumConcurrentJobs == 4)
-        #expect(!settings.isSaving)
+        #expect(!settings.isApplyingPoolConfiguration)
     }
 
     @Test func poolApplyDoesNotWriteRepositoryConfiguration() async throws {
@@ -267,7 +267,7 @@ struct HostSettingsTests {
         try await settings.pool.configure(maximumConcurrentJobs: 4)
         await settings.refreshPoolStatus()
         settings.github.selectedRepositoryIDs = []
-        settings.poolDraft.capacityInput = "6"
+        settings.runnerDraft.pool.capacityInput = "6"
         try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: installation.hostRoot.path(percentEncoded: false))
 
         await settings.applyPoolConfiguration()
@@ -275,16 +275,16 @@ struct HostSettingsTests {
         #expect(settings.poolStatus?.configuration.maximumConcurrentJobs == 6)
         #expect(try await settings.pool.status()?.configuration.maximumConcurrentJobs == 6)
         #expect(try GitHubHostConfiguration.load(from: record).repositories == [repository])
-        #expect(settings.saveError == nil)
+        #expect(settings.runnerDraft.errors[.pool] == nil)
         #expect(settings.github.selectedRepositoryIDs.isEmpty)
-        #expect(!settings.isSaving)
+        #expect(!settings.isApplyingPoolConfiguration)
     }
 
     @Test func shrinkingLimitShowsJobsStillRunning() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         let settings = model(at: root)
         await settings.refreshPoolStatus()
-        settings.poolDraft.capacityInput = "2"
+        settings.runnerDraft.pool.capacityInput = "2"
         await settings.applyPoolConfiguration()
         let started = AsyncStream<Void>.makeStream()
         let jobs = (0..<2).map { _ in
@@ -300,10 +300,10 @@ struct HostSettingsTests {
         var events = started.stream.makeAsyncIterator()
         await events.next()
         await events.next()
-        settings.poolDraft.capacityInput = "1"
+        settings.runnerDraft.pool.capacityInput = "1"
         await settings.applyPoolConfiguration()
         #expect(settings.poolStatus?.activeJobCount == 2)
-        #expect(settings.admissionMessage == "Existing jobs will finish. New jobs wait until the running count falls below the limit.")
+        #expect(HostSettingsReport(settings).admissionMessage == "Existing jobs will finish. New jobs wait until the running count falls below the limit.")
         for job in jobs { job.finish.finish() }
         for job in jobs { try await job.job.value }
         await settings.refreshPoolStatus()
@@ -315,7 +315,7 @@ struct HostSettingsTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         let settings = model(at: root)
         await settings.refreshPoolStatus()
-        settings.poolDraft.capacityInput = "1"
+        settings.runnerDraft.pool.capacityInput = "1"
         await settings.applyPoolConfiguration()
         let started = AsyncStream<Void>.makeStream()
         let finish = AsyncStream<Void>.makeStream()
@@ -340,7 +340,7 @@ struct HostSettingsTests {
         }
         #expect(settings.poolStatus?.activeJobCount == 1)
         #expect(settings.poolStatus?.waitingJobCount == 3)
-        #expect(settings.poolDraft.capacityInput == "1")
+        #expect(settings.runnerDraft.pool.capacityInput == "1")
 
         second.cancel()
         do {
@@ -385,7 +385,7 @@ struct HostSettingsTests {
         await settings.refreshPoolStatus()
         #expect(settings.poolStatus == nil)
         #expect(settings.poolError != nil)
-        #expect(settings.admissionMessage == "The execution pool is unavailable.")
+        #expect(HostSettingsReport(settings).admissionMessage == "The execution pool is unavailable.")
         try FileManager.default.removeItem(at: root)
     }
 
@@ -413,15 +413,15 @@ struct HostSettingsTests {
         let alias = root.appending(path: "Chosen folder")
         try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: next)
         let physicalNext = URL(filePath: try #require(next.resourceValues(forKeys: [.canonicalPathKey]).canonicalPath))
-        settings.storageDirectoryInput = alias.path(percentEncoded: false)
+        settings.runnerDraft.storageDirectory = alias.path(percentEncoded: false)
         await settings.saveStorageSelection()
-        #expect(settings.storageSaveError == nil)
+        #expect(settings.runnerDraft.errors[.storage] == nil)
         #expect(settings.activeStorageDirectory == active.directory)
         #expect(try installation.storage()?.directory == active.directory)
         #expect(settings.savedStorageDirectory == (try installation.requestedStorageDirectory()))
         #expect(settings.savedStorageDirectory == physicalNext)
-        #expect(settings.storageDirectoryInput == physicalNext.path(percentEncoded: false))
-        #expect(settings.storageMessage == "Saved for the next host launch. Finish work using runner storage before restarting to apply the saved folder.")
+        #expect(settings.runnerDraft.storageDirectory == physicalNext.path(percentEncoded: false))
+        #expect(HostSettingsReport(settings).storageMessage == "Saved for the next host launch. Finish work using runner storage before restarting to apply the saved folder.")
         #expect(settings.hostState == .running)
     }
 
@@ -438,9 +438,9 @@ struct HostSettingsTests {
         for folder in [previous, next] {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         }
-        settings.storageDirectoryInput = previous.path(percentEncoded: false)
+        settings.runnerDraft.storageDirectory = previous.path(percentEncoded: false)
         await settings.saveStorageSelection()
-        #expect(settings.storageSaveError == nil)
+        #expect(settings.runnerDraft.errors[.storage] == nil)
         let saved = try #require(settings.savedStorageDirectory)
         let activeRecord = installation.hostRoot.appending(path: "storage-directory")
         let pendingRecord = installation.hostRoot.appending(path: "requested-storage-directory")
@@ -449,11 +449,11 @@ struct HostSettingsTests {
         let malformed = Data("invalid current storage setting".utf8)
         try malformed.write(to: activeRecord, options: .atomic)
 
-        settings.storageDirectoryInput = next.path(percentEncoded: false)
+        settings.runnerDraft.storageDirectory = next.path(percentEncoded: false)
         await settings.saveStorageSelection()
-        #expect(settings.storageSaveError != nil)
+        #expect(settings.runnerDraft.errors[.storage] != nil)
         #expect(settings.savedStorageDirectory == saved)
-        #expect(settings.storageDirectoryInput == next.path(percentEncoded: false))
+        #expect(settings.runnerDraft.storageDirectory == next.path(percentEncoded: false))
         #expect(settings.activeStorageDirectory == active.directory)
         #expect(settings.hostState == .running)
         #expect(try Data(contentsOf: activeRecord) == malformed)
@@ -462,24 +462,26 @@ struct HostSettingsTests {
         try originalActive.write(to: activeRecord, options: .atomic)
         await settings.saveStorageSelection()
         let physicalNext = URL(filePath: try #require(next.resourceValues(forKeys: [.canonicalPathKey]).canonicalPath))
-        #expect(settings.storageSaveError == nil)
+        #expect(settings.runnerDraft.errors[.storage] == nil)
         #expect(settings.savedStorageDirectory == physicalNext)
         #expect(try installation.requestedStorageDirectory() == physicalNext)
-        #expect(settings.storageDirectoryInput == physicalNext.path(percentEncoded: false))
+        #expect(settings.runnerDraft.storageDirectory == physicalNext.path(percentEncoded: false))
         #expect(try Data(contentsOf: activeRecord) == originalActive)
         #expect(try installation.storage()?.directory == active.directory)
     }
 
-    @Test func delayedStoragePreparationDoesNotSaveTheStorageSelection() {
+    @Test func delayedStoragePreparationDoesNotSaveTheStorageSelection() async {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let settings = model(at: root)
+        await settings.configureDefaultPool()
+        await settings.refreshPoolStatus()
         let pane = MacPaneModel(settings: settings)
         settings.storageDidBecomeUnavailable(CocoaError(.fileReadNoSuchFile))
-        #expect(pane.canSaveStorageDirectory)
+        #expect(pane.canSave)
         settings.storagePreparationIsTakingLonger()
         #expect(pane.report?.hostState == .stillPreparingStorage)
-        #expect(!pane.canSaveStorageDirectory)
+        #expect(!pane.canSave)
     }
 
     @Test func storageSelectionRemainsUsableAfterStartupFailure() async throws {
@@ -489,17 +491,17 @@ struct HostSettingsTests {
         settings.storagePreparationFailed(CocoaError(.fileWriteNoPermission))
         #expect(settings.hostState == .needsAttention)
         #expect(settings.storageError != nil)
-        settings.storageDirectoryInput = "relative/folder"
+        settings.runnerDraft.storageDirectory = "relative/folder"
         await settings.saveStorageSelection()
-        #expect(settings.storageSaveError != nil)
+        #expect(settings.runnerDraft.errors[.storage] != nil)
         let next = root.appending(path: "Next")
         try FileManager.default.createDirectory(at: next, withIntermediateDirectories: true)
-        settings.storageDirectoryInput = next.path(percentEncoded: false)
+        settings.runnerDraft.storageDirectory = next.path(percentEncoded: false)
         await settings.saveStorageSelection()
-        #expect(settings.storageSaveError == nil)
+        #expect(settings.runnerDraft.errors[.storage] == nil)
         #expect(settings.storageError != nil)
         #expect(settings.activeStorageDirectory == nil)
-        #expect(settings.storageMessage.contains("Finish work using runner storage before restarting"))
+        #expect(HostSettingsReport(settings).storageMessage.contains("Finish work using runner storage before restarting"))
         #expect(settings.hostState == .needsAttention)
     }
 }
