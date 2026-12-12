@@ -75,17 +75,23 @@ final class VMStorage {
     func request(_ path: String) throws {
         guard pending == nil else { throw HostSettingsError("A VM storage change is already in progress.") }
         guard path.hasPrefix("/"), !path.utf8.contains(0) else { throw HostSettingsError("Enter an absolute folder path on the runner Mac.") }
-        let url = URL(filePath: path, directoryHint: .isDirectory).standardizedFileURL.resolvingSymlinksInPath()
-        guard url.path != directory.path else { return }
-        let current = directory.resolvingSymlinksInPath().pathComponents
-        guard !url.pathComponents.starts(with: current) else {
-            throw HostSettingsError("Choose a folder outside the active VM folder.")
-        }
+        let requested = URL(filePath: path, directoryHint: .isDirectory).standardizedFileURL
+        guard requested.path != directory.path else { return }
+        let parent = requested.deletingLastPathComponent().resolvingSymlinksInPath()
+        let url = parent.appending(component: requested.lastPathComponent, directoryHint: .isDirectory)
         let destination = try Location(url, new: true)
+        try checkDestination(destination)
         guard !FileManager.default.fileExists(atPath: url.path) else {
             throw HostSettingsError("Choose a new folder. The runner keeps existing files intact.")
         }
         try save(Selection(active: selection.active, pending: destination))
+    }
+
+    private func checkDestination(_ destination: Location) throws {
+        guard destination.volume == selection.active.volume else { return }
+        var relationship: FileManager.URLRelationship = .other
+        try FileManager.default.getRelationship(&relationship, ofDirectoryAt: directory, toItemAt: destination.directory.deletingLastPathComponent())
+        guard relationship == .other else { throw HostSettingsError("Choose a folder outside the active VM folder.") }
     }
 
     private func save(_ next: Selection) throws {
@@ -99,16 +105,46 @@ final class VMStorage {
         guard let target = selection.pending, !isCopying else { return }
         isCopying = true
         defer { isCopying = false }
+        var created: FileHandle?
+        let destination = target.directory
+        func checkCopy() throws {
+            try target.check()
+            var original = stat()
+            var current = stat()
+            guard let created, fstat(created.fileDescriptor, &original) == 0, lstat(destination.path, &current) == 0,
+                  original.st_dev == current.st_dev, original.st_ino == current.st_ino else {
+                throw HostSettingsError("The destination folder changed during the move.")
+            }
+        }
         do {
             try checkActive()
-            try await Self.copyTemplate(from: directory, to: target)
-            try target.check()
-            try await verify(target.directory)
+            try target.check(new: true)
+            try checkDestination(target)
+            guard mkdir(destination.path, 0o700) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+            let fd = open(destination.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            guard fd >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+            created = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            try await Self.copyTemplate(from: directory, to: fd)
+            try checkCopy()
+            try await verify(destination)
             try Task.checkCancellation()
-            try target.check()
+            try checkCopy()
             try save(Selection(active: target))
         } catch {
-            let message = "Could not move VM storage to \(target.directory.path). \(error.localizedDescription)"
+            var message = "Could not move VM storage to \(destination.path). \(error.localizedDescription)"
+            if let created {
+                do {
+                    try checkCopy()
+                    for name in Self.template + ["VM.lock"] {
+                        if unlinkat(created.fileDescriptor, name, 0) != 0, errno != ENOENT {
+                            throw POSIXError(.init(rawValue: errno) ?? .EIO)
+                        }
+                    }
+                    guard rmdir(destination.path) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+                } catch {
+                    message += " Removing the incomplete copy failed: \(error.localizedDescription)"
+                }
+            }
             let previous = Selection(active: selection.active, failure: message)
             do { try save(previous) }
             catch {
@@ -118,37 +154,25 @@ final class VMStorage {
         }
     }
 
-    @concurrent private static func copyTemplate(from source: URL, to target: Location) async throws {
-        try target.check(new: true)
-        let destination = target.directory
-        guard mkdir(destination.path, 0o700) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
-        do {
-            try target.check()
-            // Do not copy session state, locks or disks written by a workflow. Stream ASIFs across volumes.
-            for name in ["HardwareModel", "MachineID", "BootstrapMAC", "AuxiliaryStorage", "Cache.asif", "System.asif"] {
-                let url = source.appending(path: name)
-                let input: FileHandle
-                do { input = try FileHandle(forReadingFrom: url) }
-                catch CocoaError.fileNoSuchFile where name == "BootstrapMAC" { continue }
-                defer { try? input.close() }
-                let fd = open(destination.appending(path: name).path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0o400)
-                guard fd >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
-                let output = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-                while let chunk = try input.read(upToCount: 8 * 1024 * 1024) {
-                    try Task.checkCancellation()
-                    try output.write(contentsOf: chunk)
-                }
-                try output.synchronize()
-                try output.close()
+    private nonisolated static let template = ["HardwareModel", "MachineID", "BootstrapMAC", "AuxiliaryStorage", "Cache.asif", "System.asif"]
+
+    @concurrent private static func copyTemplate(from source: URL, to directory: Int32) async throws {
+        // Do not copy session state, locks or disks written by a workflow. Stream ASIFs across volumes.
+        for name in template {
+            let url = source.appending(path: name)
+            let input: FileHandle
+            do { input = try FileHandle(forReadingFrom: url) }
+            catch CocoaError.fileNoSuchFile where name == "BootstrapMAC" { continue }
+            defer { try? input.close() }
+            let fd = openat(directory, name, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0o400)
+            guard fd >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+            let output = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            while let chunk = try input.read(upToCount: 8 * 1024 * 1024) {
+                try Task.checkCancellation()
+                try output.write(contentsOf: chunk)
             }
-        } catch {
-            do {
-                try target.check()
-                try FileManager.default.removeItem(at: destination)
-            } catch let cleanup {
-                throw HostSettingsError("\(error.localizedDescription) Removing the partial copy failed: \(cleanup.localizedDescription)")
-            }
-            throw error
+            try output.synchronize()
+            try output.close()
         }
     }
 }

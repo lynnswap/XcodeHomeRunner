@@ -1164,6 +1164,9 @@ struct HostPairingTests {
         }
         let storage = try VMStorage(initial: source, record: record)
         #expect(throws: (any Error).self) { try storage.request(root.path) }
+        let alias = root.appending(path: "Template alias")
+        try files.createSymbolicLink(at: alias, withDestinationURL: source)
+        #expect(throws: HostSettingsError.self) { try storage.request(alias.appending(path: "New").path) }
         try storage.request(destination.path)
         let resumed = try VMStorage(initial: source, record: record)
         #expect(resumed.directory.path == source.path)
@@ -1182,6 +1185,7 @@ struct HostPairingTests {
         let restarted = try VMStorage(initial: source, record: record)
         #expect(restarted.directory.path == destination.path)
         #expect(restarted.pending == nil)
+        #expect(!files.fileExists(atPath: root.appending(path: "Failed").path))
         #expect(restarted.status(volumes: nil).error?.contains("Verification failed.") == true)
     }
 
