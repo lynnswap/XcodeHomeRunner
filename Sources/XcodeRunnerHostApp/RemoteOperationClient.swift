@@ -854,13 +854,12 @@ enum RemoteOperationClient {
     /// Cancelling the task ends the connection, and the host then stops the command.
     ///
     /// - Parameters:
-    ///   - action: The `xcode-runner` command: `build`, `build-for-testing`, or `test`.
-    ///   - arguments: The command's options, without those that name the host's own folders.
+    ///   - command: The build or workflow to run in the checkout.
     ///   - version: The version of this Mac's messages.
     ///   - output: Takes the command's output as it arrives, with the host's folders shown as this Mac's.
     /// - Returns: The command's exit status.
     static func run(
-        _ action: String, arguments: [String], workflow: WorkflowInvocation? = nil, in checkout: Checkout, on host: PairedMac, at endpoint: NWEndpoint,
+        _ command: RemoteOperation.Command, in checkout: Checkout, on host: PairedMac, at endpoint: NWEndpoint,
         outputDirectory: URL, automatic: Bool = false, submission: RemoteOperation.Submission? = nil, allowRuntimeDownload: Bool = false, version: Int = HostLink.version,
         hold: SubmissionHold? = nil, progress: RemoteOperationProgress? = nil, includePaths: [String] = [],
         warning: @escaping @Sendable (String) -> Void = { _ in },
@@ -868,14 +867,15 @@ enum RemoteOperationClient {
     ) async throws -> Int32 {
         try await hold?.check()
         let operation = RemoteOperation(
-            repository: checkout.repository, name: checkout.name, directory: checkout.directory, action: action,
-            arguments: arguments, workflow: workflow, submission: submission,
+            repository: checkout.repository, name: checkout.name, directory: checkout.directory, command: command,
+            submission: submission,
             supportsKeepalive: version >= RemoteOperation.keepaliveVersion ? true : nil,
             submissionHold: await hold?.token,
             githubRepository: checkout.githubRepository
         )
+        let workflow = operation.workflow
         let request: RemoteOperationRequest
-        if action == "workflow" { request = .workflow(operation, dispatch: true) }
+        if workflow != nil { request = .workflow(operation, dispatch: true) }
         else if automatic { request = .dispatch(operation, allowRuntimeDownload: allowRuntimeDownload) }
         else { request = .start(operation) }
         let completedTransfer = Mutex<ReceivedResults?>(nil)
@@ -1085,18 +1085,23 @@ enum RemoteOperationClient {
                 continue
             }
             _ = try await hold.connect(submission.id, to: host, at: address)
-            let workflow: WorkflowInvocation?
+            let invocation: RemoteOperation.Command
             if command.first == "workflow" {
-                guard command.count == 5, let mode = WorkflowOutput(rawValue: command[4]) else { throw RemoteOperationFailure("Expected the workflow file, event and base branch.") }
-                var invocation = try await checkout.workflow(file: command[1], event: command[2], base: command[3])
-                invocation.output = mode
-                workflow = invocation
+                guard command.count == 5, let mode = WorkflowOutput(rawValue: command[4]) else {
+                    throw RemoteOperationFailure("Expected the workflow file, event and base branch.")
+                }
+                var workflow = try await checkout.workflow(file: command[1], event: command[2], base: command[3])
+                workflow.output = mode
+                invocation = .workflow(workflow)
             } else {
-                workflow = nil
+                guard let name = command.first, let action = XcodeBuildAction(rawValue: name) else {
+                    throw RemoteOperationFailure("Expected an Xcode action or a workflow.")
+                }
+                invocation = .xcode(XcodeInvocation(action, arguments: Array(command.dropFirst())))
             }
             do {
-                return try await run(command[0], arguments: workflow == nil ? Array(command.dropFirst()) : [], workflow: workflow,
-                                     in: checkout, on: host, at: address, outputDirectory: outputDirectory, automatic: true, submission: submission,
+                return try await run(invocation, in: checkout, on: host, at: address, outputDirectory: outputDirectory,
+                                     automatic: true, submission: submission,
                                      allowRuntimeDownload: allowRuntimeDownload, hold: hold, progress: reporter, includePaths: includePaths,
                                      warning: { reporter.finish("Warning: \($0)") }, output: output)
             } catch HostAvailability.needsRuntimeDownload where !allowRuntimeDownload {

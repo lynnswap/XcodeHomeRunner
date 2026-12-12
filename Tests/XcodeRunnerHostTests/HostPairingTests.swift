@@ -1758,7 +1758,7 @@ struct HostPairingTests {
 
         let received = Output()
         let status = try await RemoteOperationClient.run(
-            "build", arguments: ["--scheme=App", "--", "-quiet"], in: checkout, on: shown, at: endpoint,
+            .xcode(.init(.build, arguments: ["--scheme=App", "--", "-quiet"])), in: checkout, on: shown, at: endpoint,
             outputDirectory: outputDirectory
         ) { received.append($0) }
         let lines = received.text.split(separator: "\n").map(String.init)
@@ -1817,7 +1817,7 @@ struct HostPairingTests {
         let warnings = Output()
 
         let status = try await RemoteOperationClient.run(
-            "build", arguments: [], in: checkout, on: shown, at: endpoint, outputDirectory: output,
+            .xcode(.init(.build)), in: checkout, on: shown, at: endpoint, outputDirectory: output,
             warning: { warnings.append(Data($0.utf8)) }
         ) { _ in }
         #expect(status == 3)
@@ -1860,7 +1860,7 @@ struct HostPairingTests {
         let host = managedMac(at: root)
         host.storageDidBecomeAvailable(try host.installation.initializeStorage())
         try await host.pool.configure(maximumConcurrentJobs: 1)
-        let job = RemoteOperation(repository: "Project", name: "Project", directory: "", action: "build", arguments: [],
+        let job = RemoteOperation(repository: "Project", name: "Project", directory: "", command: .xcode(.init(.build)),
                                   submission: .init(id: UUID(), requestedAt: Date()))
         try await host.pool.withSlot {
             try await host.dispatch(job, from: UUID(), includingManagedMacs: false, allowRuntimeDownload: false,
@@ -1883,7 +1883,7 @@ struct HostPairingTests {
         try await waitUntil { worker.management.managementPort != nil }
         let endpoint = try local(worker.management.managementPort)
         let submission = RemoteOperation.Submission(id: UUID(), requestedAt: Date())
-        let job = RemoteOperation(repository: "Project", name: "Project", directory: "", action: "build", arguments: [],
+        let job = RemoteOperation(repository: "Project", name: "Project", directory: "", command: .xcode(.init(.build)),
                                   submission: submission)
         try await worker.pool.withSlot {
             try await HostLink.exchange(with: endpoint, key: mac.pairing.symmetricKey, identity: mac.id.uuidString) { link in
@@ -1920,7 +1920,7 @@ struct HostPairingTests {
 
         let submission = RemoteOperation.Submission(id: UUID(), requestedAt: Date())
         let token = UUID()
-        let job = RemoteOperation(repository: "Project", name: "Project", directory: "", action: "build", arguments: [],
+        let job = RemoteOperation(repository: "Project", name: "Project", directory: "", command: .xcode(.init(.build)),
                                   submission: submission, submissionHold: token)
         let identity = shown.id.uuidString
         let key = shown.pairing.symmetricKey
@@ -2012,7 +2012,7 @@ struct HostPairingTests {
         try await waitUntil { try await worker.pool.status()?.activeJobCount == 1 }
         let submission = RemoteOperation.Submission(id: UUID(), requestedAt: Date())
         let token = UUID()
-        let operation = RemoteOperation(repository: "Project", name: "Project", directory: "", action: "build", arguments: [],
+        let operation = RemoteOperation(repository: "Project", name: "Project", directory: "", command: .xcode(.init(.build)),
                                         submission: submission, submissionHold: token)
         let failedSend = HostLinkError.unreachable("Could not send acceptance.")
         try await HostLink.exchange(with: endpoint, key: shown.pairing.symmetricKey, identity: shown.id.uuidString) { link in
@@ -2126,7 +2126,7 @@ struct HostPairingTests {
         let hold = RemoteOperationClient.SubmissionHold()
         defer { hold.close() }
         let token = try #require(try await hold.connect(submission.id, to: mac, at: endpoint))
-        let job = RemoteOperation(repository: "Project", name: "Project", directory: "", action: "build", arguments: [],
+        let job = RemoteOperation(repository: "Project", name: "Project", directory: "", command: .xcode(.init(.build)),
                                   submission: submission, submissionHold: token)
         try #require(hold.canRetryDispatch(for: .seconds(2)))
         let result = await #expect(throws: HostAvailability.self) {
@@ -2232,7 +2232,7 @@ struct HostPairingTests {
         try FileManager.default.removeItem(at: storage.directory)
         let rerouted = Output()
         let nextStatus = try await RemoteOperationClient.run(
-            "build", arguments: [], in: checkout, on: shown, at: endpoint, outputDirectory: root.appending(path: "Rerouted"),
+            .xcode(.init(.build)), in: checkout, on: shown, at: endpoint, outputDirectory: root.appending(path: "Rerouted"),
             automatic: true
         ) { rerouted.append($0) }
         #expect(nextStatus == 3)
@@ -2266,7 +2266,7 @@ struct HostPairingTests {
         let checkout = try await Checkout.containing(directory)
         let failure = await #expect(throws: RemoteOperationFailure.self) {
             try await RemoteOperationClient.run(
-                "build", arguments: [], in: checkout, on: shown, at: endpoint, outputDirectory: root.appending(path: "Output")
+                .xcode(.init(.build)), in: checkout, on: shown, at: endpoint, outputDirectory: root.appending(path: "Output")
             ) { _ in }
         }
         let output = root.appending(path: "Output")
@@ -2279,9 +2279,8 @@ struct HostPairingTests {
     }
 
     @Test func aCheckoutRelativeXcodeDefersTheDestinationCheckUntilTransfer() async throws {
-        func operation(_ selection: String...) -> RemoteOperation {
-            RemoteOperation(repository: "Project", name: "Project", directory: "", action: "test",
-                            arguments: selection + ["--destination=id=\(UUID().uuidString)"])
+        func operation(_ selection: String...) -> XcodeInvocation {
+            XcodeInvocation(.test, arguments: selection + ["--destination=id=\(UUID().uuidString)"])
         }
         try await operation("--developer-directory", "").checkDestination(savedXcode: nil, allowRuntimeDownload: false)
         await #expect(throws: RemoteOperationFailure.self) {
@@ -2297,7 +2296,7 @@ struct HostPairingTests {
         host.setPaused(true)
         await #expect(throws: HostLinkError.refused("Managed is paused and takes no new jobs.")) {
             try await RemoteOperationClient.run(
-                "build", arguments: [], in: checkout, on: shown, at: endpoint, outputDirectory: root.appending(path: "Output")
+                .xcode(.init(.build)), in: checkout, on: shown, at: endpoint, outputDirectory: root.appending(path: "Output")
             ) { _ in }
         }
         host.setPaused(false)
@@ -2306,7 +2305,7 @@ struct HostPairingTests {
 
         await #expect(throws: HostLinkError.refused("\(HostPane.macName)'s storage is not available at \(storage.directory.path(percentEncoded: false)).")) {
             try await RemoteOperationClient.run(
-                "build", arguments: [], in: checkout, on: shown, at: endpoint, outputDirectory: root.appending(path: "Output")
+                .xcode(.init(.build)), in: checkout, on: shown, at: endpoint, outputDirectory: root.appending(path: "Output")
             ) { _ in }
         }
         host.hostState = .running
@@ -2317,7 +2316,7 @@ struct HostPairingTests {
         try await host.pool.configure(maximumConcurrentJobs: 1)
         try await host.pool.withSlot {
             let failure = await #expect(throws: HostAvailability.self) {
-                try await RemoteOperationClient.run("test", arguments: [], in: checkout, on: shown, at: endpoint,
+                try await RemoteOperationClient.run(.xcode(.init(.test)), in: checkout, on: shown, at: endpoint,
                                                     outputDirectory: root.appending(path: "Output"), automatic: true) { _ in }
             }
             guard case .unavailable(let message) = failure else { Issue.record("Missing storage reported as busy"); return }
@@ -2361,7 +2360,7 @@ struct HostPairingTests {
         let received = Output()
         let test = Task {
             try await RemoteOperationClient.run(
-                "test", arguments: [], in: checkout, on: shown, at: endpoint, outputDirectory: outputDirectory
+                .xcode(.init(.test)), in: checkout, on: shown, at: endpoint, outputDirectory: outputDirectory
             ) { received.append($0) }
         }
         try await waitUntil { received.text.contains("started\n") }
@@ -2375,7 +2374,7 @@ struct HostPairingTests {
         // A second operation on the repository gets a folder of its own while the first one runs.
         let overlapping = Output()
         _ = try await RemoteOperationClient.run(
-            "build", arguments: [], in: checkout, on: shown, at: endpoint, outputDirectory: outputDirectory
+            .xcode(.init(.build)), in: checkout, on: shown, at: endpoint, outputDirectory: outputDirectory
         ) { overlapping.append($0) }
         #expect(overlapping.text.contains("folder: 1\n"))
 
@@ -2405,7 +2404,7 @@ struct HostPairingTests {
         let logs = worker.installation.logsDirectory.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
 
-        let operation = RemoteOperation(repository: "test", name: "Project", directory: "", action: "test", arguments: [],
+        let operation = RemoteOperation(repository: "test", name: "Project", directory: "", command: .xcode(.init(.test)),
                                         supportsKeepalive: true)
         let started = Output()
         let detachedPID = worker.installation.hostRoot.appending(path: "detached-pid")
@@ -2458,7 +2457,7 @@ struct HostPairingTests {
         if invalidResults {
             try Data().write(to: host.installation.hostRoot.appending(path: "invalid-detached-result"))
         }
-        let operation = RemoteOperation(repository: "test", name: "Project", directory: "", action: "test", arguments: [],
+        let operation = RemoteOperation(repository: "test", name: "Project", directory: "", command: .xcode(.init(.test)),
                                         supportsKeepalive: true)
         let detachedPID = host.installation.hostRoot.appending(path: "detached-pid")
         let pid = try await RemoteOperationClient.exchange(.dispatch(operation, allowRuntimeDownload: false), with: shown, at: endpoint) { _, link in
@@ -2494,7 +2493,7 @@ struct HostPairingTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let (host, _, shown, endpoint, _) = try await hostAndCheckout(at: root)
         try await host.pool.configure(maximumConcurrentJobs: 1)
-        let operation = RemoteOperation(repository: "test", name: "Project", directory: "", action: "build", arguments: [])
+        let operation = RemoteOperation(repository: "test", name: "Project", directory: "", command: .xcode(.init(.build)))
         try await RemoteOperationClient.exchange(.dispatch(operation, allowRuntimeDownload: false), with: shown, at: endpoint,
                                                  version: RemoteOperation.keepaliveVersion - 1) { accepted, link in
             guard case .operation(.accepted(_, _, _, nil)) = accepted else { throw HostLinkError.unexpectedReply }
@@ -2508,6 +2507,22 @@ struct HostPairingTests {
             }
         }
         await host.management.shutDown()
+    }
+
+    @Test func remoteCommandsKeepTheFlatMessageFormatOfPairedMacs() throws {
+        let build = #"{"repository":"repo","name":"App","directory":"","action":"build-for-testing","arguments":["--scheme=App"]}"#
+        let workflow = #"""
+        {"repository":"repo","name":"App","directory":"","action":"workflow","arguments":[],
+         "workflow":{"file":"ci.yml","event":"push","repository":"owner/App","sha":"abc","ref":"main",
+                     "base":"main","definition":"jobs: {}","localWorkflows":{},"output":"json"}}
+        """#
+        for message in [build, workflow] {
+            let data = Data(message.utf8)
+            let operation = try JSONDecoder().decode(RemoteOperation.self, from: data)
+            let encoded = try JSONEncoder().encode(operation)
+            let original = try #require(JSONSerialization.jsonObject(with: data) as? NSDictionary)
+            #expect(try original.isEqual(JSONSerialization.jsonObject(with: encoded)))
+        }
     }
 
     @Test func macsThatRunDifferentVersionsWorkTogether() async throws {

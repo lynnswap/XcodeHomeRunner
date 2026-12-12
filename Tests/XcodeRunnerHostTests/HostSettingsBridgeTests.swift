@@ -313,11 +313,9 @@ struct HostSettingsBridgeTests {
         #expect(inventory.installed.map(\.buildVersion) == ["23F10", "23F77"])
         let matches = developer.appending(path: "matches.json")
         try Data(#"{"iphoneos26.5":{"chosenRuntimeBuild":"23F77"}}"#.utf8).write(to: matches)
-        let test = RemoteOperation(repository: "Project", name: "Project", directory: "", action: "test",
-                                   arguments: ["--simulator-runtime=\(identifier)", "--simulator-device-type=phone"])
+        let test = XcodeInvocation(.test, arguments: ["--simulator-runtime=\(identifier)", "--simulator-device-type=phone"])
         try await test.checkDestination(savedXcode: developer, jobXcode: developer.path, allowRuntimeDownload: false)
-        let otherDevice = RemoteOperation(repository: "Project", name: "Project", directory: "", action: "test",
-                                         arguments: ["--simulator-runtime=\(identifier)", "--simulator-device-type=other"])
+        let otherDevice = XcodeInvocation(.test, arguments: ["--simulator-runtime=\(identifier)", "--simulator-device-type=other"])
         await #expect(throws: RemoteOperationFailure.self) {
             try await otherDevice.checkDestination(savedXcode: developer, jobXcode: developer.path, allowRuntimeDownload: false)
         }

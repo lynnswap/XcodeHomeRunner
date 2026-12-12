@@ -247,7 +247,7 @@ final class HostManagement {
                         if case .operation(.monitorSubmission(_, let hold)) = request { token = hold } else { token = nil }
                         try await settings.operations.holdSubmission(id, from: pairing.id, token: token, next: next, reply: reply)
                     case .operation(.start(let operation)):
-                        guard role == .dashboard, let settings = await self.settings else {
+                        guard case .xcode(let build) = operation.command, role == .dashboard, let settings = await self.settings else {
                             try await reply(.refused("\(self.name) runs builds only for a dashboard."))
                             return
                         }
@@ -257,12 +257,12 @@ final class HostManagement {
                         }
                         do {
                             let cacheRepositoryID = await settings.github.compilationCacheRepositoryID(for: operation.githubRepository)
-                            try await settings.operations.run(operation, for: pairing.id, workload: operation.workload,
+                            try await settings.operations.run(operation, for: pairing.id, workload: build.workload,
                                                               cacheRepositoryID: cacheRepositoryID, next: next, reply: reply)
                         }
                         catch HostAvailability.unavailable(let reason) { try await reply(.refused(reason)) }
                     case .operation(.workflow(let operation, let dispatch)):
-                        guard operation.workflow != nil, operation.action == "workflow", role == (dispatch ? .dashboard : .manager),
+                        guard case .workflow = operation.command, role == (dispatch ? .dashboard : .manager),
                               let settings = await self.settings else {
                             try await reply(.refused("This pairing cannot start that workflow."))
                             return
@@ -273,7 +273,8 @@ final class HostManagement {
                     case .operation(.dispatch(let operation, let allowDownload)), .operation(.startIfAvailable(let operation, let allowDownload)):
                         let dispatch: Bool
                         if case .operation(.dispatch) = request { dispatch = true } else { dispatch = false }
-                        guard role == (dispatch ? .dashboard : .manager), let settings = await self.settings else {
+                        guard case .xcode = operation.command, role == (dispatch ? .dashboard : .manager),
+                              let settings = await self.settings else {
                             try await reply(.refused("\(self.name) cannot accept this operation from this pairing."))
                             return
                         }
