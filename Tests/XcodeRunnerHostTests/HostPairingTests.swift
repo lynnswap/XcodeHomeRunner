@@ -1158,6 +1158,11 @@ struct HostPairingTests {
         try GitHubHostConfiguration(repositories: [repository]).save(to: installation.hostRoot.appending(path: "github-host.json"))
         let host = managedMac(named: "Host", at: root)
         let runner = managedMac(named: "Runner", at: root.appending(path: "Runner"))
+        defer {
+            await runner.management.shutDown()
+            await host.management.shutDown()
+            await host.managedMacs.shutDown()
+        }
         let mac = try await pair(host.managedMacs, with: runner.management)
         let dashboard = PairedMacs(store: MemorySecretStore(), name: "Dashboard", role: .dashboard, browses: false)
         let shown = try await pair(dashboard, with: host.management)
