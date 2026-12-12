@@ -151,11 +151,13 @@ extension VMImage {
                                         let check: GitHubRunnerAccess = access == .acceptJob ? .acceptPublicVMJob : .checkConnection
                                         guard case .completed = try await request(check) else { throw HostLinkError.unexpectedReply }
                                     },
-                                    begin: { try controls.checkAdmission() }, finish: {},
+                                    begin: {
+                                        try controls.checkAdmission()
+                                        state = .startingJob
+                                    },
+                                    finish: { state = dispatched ? .preparingVM : .waitingForJob },
                                     run: { _, registered, launched in
                                         dispatched = true
-                                        state = .startingJob
-                                        defer { state = .preparingVM }
                                         try await Self.dispatchJob(on: wire, set: set, name: name, registered: registered, launched: launched,
                                                                    retire: { try await listener.retire() }) {
                                             guard case .completed = try await request(.acceptPublicVMJob) else { throw HostLinkError.unexpectedReply }

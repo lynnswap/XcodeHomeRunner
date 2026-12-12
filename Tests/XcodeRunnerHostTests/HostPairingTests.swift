@@ -1250,6 +1250,7 @@ struct HostPairingTests {
             controls.apply(change)
             #expect(PublicRunnerControls(installation: runner.installation).isPaused == paused)
             #expect(controls.reportedState(.waitingForJob) == (paused ? .paused : .waitingForJob))
+            #expect(controls.reportedState(.startingJob) == (paused ? .finishing : .startingJob))
             if paused { #expect(throws: PublicRunnerControls.Paused.self) { try controls.checkAdmission() } }
             else { try controls.checkAdmission() }
             details.isPaused = controls.isPaused
