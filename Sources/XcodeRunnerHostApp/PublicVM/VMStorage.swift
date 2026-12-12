@@ -136,7 +136,9 @@ final class VMStorage {
 
     /// Called once every listener has closed its session and discarded its overlays.
     @discardableResult
-    func moveIfNeeded<Result>(verify: (URL, FileHandle) async throws -> Result) async -> Result? {
+    func moveIfNeeded<Result>(
+        prepare: () throws -> Void = {}, verify: (URL, FileHandle) async throws -> Result
+    ) async -> Result? {
         guard let target = selection.pending, !isCopying else { return nil }
         isCopying = true
         defer { isCopying = false }
@@ -156,6 +158,7 @@ final class VMStorage {
         }
         do {
             try checkActive()
+            try prepare()
             try target.check(new: true)
             try checkDestination(target)
             if selection.copyInode == nil, mkdir(destination.path, 0o700) != 0 {

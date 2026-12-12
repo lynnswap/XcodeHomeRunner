@@ -72,6 +72,29 @@ final class PublicRunnerControls {
     static func directoryName(_ slot: Int) -> String { slot == 1 ? ".xhr-transient-vm" : ".xhr-transient-vm-\(slot)" }
     var draining: Bool { controls.shouldDrain || number > controls.vmCount }
 
+    // A GitHub session is short-lived. The scale set survives between sessions and across crashes.
+    func registration(at file: URL) -> URL { file.appendingPathExtension("registered") }
+
+    func markRegistration(at file: URL) throws {
+        guard number > 1 else { return }
+        try Data().write(to: registration(at: file), options: .atomic)
+    }
+
+    func retire(file: URL, removeByName: () async throws -> Void) async throws {
+        if let activeSet {
+            try await activeSet.removeScaleSet()
+            self.activeSet = nil
+        } else if number == 1 || FileManager.default.fileExists(atPath: registration(at: file).path) {
+            try await removeByName()
+        } else {
+            return
+        }
+        for record in [file, registration(at: file)] {
+            do { try FileManager.default.removeItem(at: record) }
+            catch CocoaError.fileNoSuchFile {}
+        }
+    }
+
     var report: PublicRunnerStatus.Slot? {
         let current = state == .startingJob && worker?.workerStarted == true ? .running : state
         let busy = current == .running || current == .startingJob
@@ -183,16 +206,23 @@ extension VMImage {
             sampling.cancel()
         }
 
+        @MainActor @Sendable func retire(_ slot: PublicVMSlot) async throws {
+            let name = baseName + slot.suffix
+            let file = installation.hostRoot.appending(path: "\(name)-\(repositoryID).json")
+            try await slot.retire(file: file) {
+                let grant = try await renew()
+                try await GitHubRunnerScaleSet.remove(name: name, repository: grant.repository,
+                    registrationToken: grant.registrationToken, transport: { try await URLSession.shared.data(for: $0) })
+            }
+        }
+
         @MainActor @Sendable func run(_ slot: PublicVMSlot, on image: VMImage) async {
             let name = baseName + slot.suffix
             let file = installation.hostRoot.appending(path: "\(name)-\(repositoryID).json")
             while !Task.isCancelled && storage.pending == nil {
                 do {
                     if slot.draining {
-                        if let set = slot.activeSet, slot.number > controls.vmCount {
-                            try await set.removeScaleSet()
-                            slot.activeSet = nil
-                        }
+                        if slot.number > controls.vmCount { try await retire(slot) }
                         slot.failure = nil
                         try await Task.sleep(for: .seconds(1))
                         continue
@@ -212,6 +242,7 @@ extension VMImage {
                         // GitHub may withdraw an offer before acquisition. Nothing has entered the guest in that case.
                         while !dispatched && !Task.isCancelled && !slot.draining && wire.isWaiting {
                             let grant = try await renew()
+                            try slot.markRegistration(at: file)
                             let set = try await GitHubRunnerScaleSet.connect(
                                 grant: grant, name: name, labels: ["self-hosted", "macOS", "ARM64", PublicRunnerStatus.label],
                                 owner: name, sessionFile: file, renewGrant: renew, serviceOwned: true
@@ -263,7 +294,9 @@ extension VMImage {
         try await Self.withCleanup {
             while !Task.isCancelled {
                 if storage.pending != nil {
-                    let verified = await storage.moveIfNeeded { url, lock in
+                    let verified = await storage.moveIfNeeded(prepare: {
+                        for slot in slots { try image.discardInterruptedGuest(slot: slot.number) }
+                    }) { url, lock in
                         let copy = try VMImage(root: url, holding: lock)
                         try await copy.verify()
                         return copy
@@ -283,14 +316,7 @@ extension VMImage {
             var failures = [String]()
             for slot in slots {
                 do {
-                    if let activeSet = slot.activeSet {
-                        try await activeSet.removeScaleSet()
-                    } else {
-                        // A previous process may have exited before deleting the set. Never open a session to remove it.
-                        let grant = try await renew()
-                        try await GitHubRunnerScaleSet.remove(name: baseName + slot.suffix, repository: grant.repository,
-                            registrationToken: grant.registrationToken, transport: { try await URLSession.shared.data(for: $0) })
-                    }
+                    try await retire(slot)
                 } catch {
                     failures.append("VM \(slot.number): \(error.localizedDescription)")
                 }

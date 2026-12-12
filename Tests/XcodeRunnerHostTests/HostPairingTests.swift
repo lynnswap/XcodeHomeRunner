@@ -1151,7 +1151,7 @@ struct HostPairingTests {
     }
 
     #if arch(arm64)
-    @Test func concurrentPublicVMsDrainOnlyTheRetiringSlot() throws {
+    @Test func concurrentPublicVMsDrainOnlyTheRetiringSlot() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let installation = HostInstallation(homeDirectory: root)
@@ -1187,6 +1187,19 @@ struct HostPairingTests {
         #expect(!first.draining && !second.draining)
         try settings.request(root.deletingLastPathComponent().appending(path: UUID().uuidString).path)
         #expect(first.draining && second.draining)
+        await settings.moveIfNeeded(prepare: { throw HostSettingsError("Guest cleanup failed.") }) { _, _ in
+            Issue.record("A failed cleanup must not move VM storage.")
+        }
+        #expect(settings.status(volumes: nil).error?.contains("Guest cleanup failed.") == true)
+        #expect(!first.draining && !second.draining)
+        let session = root.appending(path: "second.json")
+        try await second.retire(file: session) { Issue.record("An unused slot has no registration.") }
+        try second.markRegistration(at: session)
+        let restored = PublicVMSlot(2, controls: controls)
+        var removals = 0
+        try await restored.retire(file: session) { removals += 1 }
+        try await restored.retire(file: session) { removals += 1 }
+        #expect(removals == 1)
     }
     #endif
 
