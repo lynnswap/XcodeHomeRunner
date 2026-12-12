@@ -222,6 +222,10 @@ extension VMImage {
             while !Task.isCancelled && storage.pending == nil {
                 do {
                     if slot.draining {
+                        if slot.failure != nil {
+                            try storage.checkActive()
+                            try image.discardInterruptedGuest(slot: slot.number)
+                        }
                         if slot.number > controls.vmCount { try await retire(slot) }
                         slot.failure = nil
                         try await Task.sleep(for: .seconds(1))
@@ -243,6 +247,7 @@ extension VMImage {
                         while !dispatched && !Task.isCancelled && !slot.draining && wire.isWaiting {
                             let grant = try await renew()
                             try slot.markRegistration(at: file)
+                            slot.activeSet = nil
                             let set = try await GitHubRunnerScaleSet.connect(
                                 grant: grant, name: name, labels: ["self-hosted", "macOS", "ARM64", PublicRunnerStatus.label],
                                 owner: name, sessionFile: file, renewGrant: renew, serviceOwned: true
