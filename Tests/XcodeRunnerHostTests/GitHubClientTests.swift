@@ -279,7 +279,7 @@ struct GitHubClientTests {
         #expect(await transport.requests.last?.httpMethod == "DELETE")
     }
 
-    enum GuestCompletion: CaseIterable { case recovered, differentPickup, requestOnly, mixed }
+    enum GuestCompletion: CaseIterable { case recovered, differentPickup, assignedBeforeHook, delayedAssignment, requestOnly, mixed }
 
     @MainActor @Test(arguments: GuestCompletion.allCases) func gitHubCompletionRetiresAnUnresponsiveGuest(_ scenario: GuestCompletion) async throws {
         let cleanupFails = scenario == .differentPickup
@@ -295,6 +295,12 @@ struct GitHubClientTests {
         case .differentPickup:
             assignment = #"[{"messageType":"JobCompleted","runnerRequestId":7,"jobId":"\#(previous)"}]"#
             event = #"[{"messageType":"JobCompleted","runnerId":9}]"#
+        case .assignedBeforeHook:
+            assignment = #"[{"messageType":"JobAssigned","runnerId":9,"runnerRequestId":77},{"messageType":"JobCompleted","runnerRequestId":7}]"#
+            event = #"[{"messageType":"JobCompleted","runnerRequestId":77}]"#
+        case .delayedAssignment:
+            assignment = #"[{"messageType":"JobStarted","runnerId":9,"runnerRequestId":77}]"#
+            event = #"[{"messageType":"JobAssigned","runnerId":9,"runnerRequestId":0,"jobId":"\#(job)"},{"messageType":"JobCompleted","runnerRequestId":0,"jobId":"\#(job)"}]"#
         case .requestOnly, .mixed:
             assignment = #"[{"messageType":"JobStarted","runnerRequestId":7}]"#
             event = scenario == .requestOnly ? #"[{"messageType":"JobCompleted","runnerRequestId":7}]"#
@@ -340,7 +346,7 @@ struct GitHubClientTests {
         do {
             try await set.listen(pool: pool,
                 trace: .init(timeline: GitHubJobTimeline(logsDirectory: directory), repositoryID: 1, workload: .macOS, listener: .init(name: "runner")),
-                hasCapacity: { true }, isolatedGuest: true, workerIsRunning: { true },
+                hasCapacity: { true }, isolatedGuest: true, workerIsRunning: { scenario != .assignedBeforeHook },
                 whileAuthorized: { _ in }, begin: {}, finish: { retired = true }, run: { _, registered, launched in
                     registered(9)
                     launched()

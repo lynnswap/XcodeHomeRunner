@@ -598,11 +598,8 @@ package struct GitHubRunnerScaleSet: Sendable {
                     if let id = event.runnerId, let runnerID, id != runnerID { continue }
                     let identity = JobIdentity(event)
                     pending = pending.supplemented(by: identity)
-                    if workerJob.isEmpty, runnerID != nil, event.runnerId == runnerID {
-                        workerJob = identity.supplemented(by: pending)
-                    } else {
-                        workerJob = workerJob.supplemented(by: identity)
-                    }
+                    let sameRunner = runnerID != nil && event.runnerId == runnerID
+                    workerJob = workerJob.supplemented(by: identity.supplemented(by: pending), sameRunner: sameRunner)
                 }
                 for event in events where event.messageType == "JobStarted" {
                     let identity = JobIdentity(event)
@@ -628,7 +625,7 @@ package struct GitHubRunnerScaleSet: Sendable {
                     if isolatedGuest { current?.cancel() }
                 }
                 let withdrawn = events.contains { $0.messageType == "JobCompleted" && pending.matches(JobIdentity($0)) }
-                if !started, withdrawn { current?.cancel() }
+                if !started, workerJob.isEmpty, withdrawn { current?.cancel() }
                 else if !started, !holdsSlot, statistics?.totalAssignedJobs == 0,
                         wasAssigned || statistics?.totalAvailableJobs == 0 { current?.cancel() }
                 return
