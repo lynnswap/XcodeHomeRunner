@@ -59,7 +59,11 @@ final class GitHubHostSettings {
     /// This Mac's pairing with a managing host, which then registers this Mac's runners instead.
     @ObservationIgnored weak var management: HostManagement?
     private var pairedProvisioners: [HostPairing.ID: RunnerProvisioner] = [:]
-    private var configuration = GitHubHostConfiguration()
+    private var configuration = GitHubHostConfiguration() {
+        didSet {
+            if oldValue.repositories != configuration.repositories { updateRepositoryChoices() }
+        }
+    }
     private var connectionTask: Task<Void, Never>?
     private var synchronizationTask: Task<Void, Never>?
     var selectedRepositoryIDs: Set<Int> = []
@@ -67,10 +71,16 @@ final class GitHubHostSettings {
     private(set) var account: GitHubAccount? {
         didSet {
             accountGeneration += 1
-            if oldValue?.id != account?.id { clearQueueReads() }
+            if oldValue?.id != account?.id {
+                clearQueueReads()
+                selectedRepositoryIDs = savedRepositoryIDs
+            }
         }
     }
-    private(set) var repositories: [GitHubRepository] = []
+    private(set) var repositories: [GitHubRepository] = [] {
+        didSet { if oldValue != repositories { updateRepositoryChoices() } }
+    }
+    private(set) var selectableRepositories: [GitHubRepository] = []
     /// The installations of the app that GitHub listed with the repositories.
     private var installations: [GitHubInstallation] = []
     private(set) var runnerStatuses: [RepositoryRunnerStatus] = []
@@ -114,16 +124,17 @@ final class GitHubHostSettings {
         )
         do {
             configuration = try GitHubHostConfiguration.load(from: record)
+            updateRepositoryChoices()
             selectedRepositoryIDs = Set(configuration.repositories.map(\.id))
         } catch {
             errorMessage = "Could not read GitHub settings: \(error.localizedDescription)"
         }
     }
 
-    var selectableRepositories: [GitHubRepository] {
+    private func updateRepositoryChoices() {
         var combined: [Int: GitHubRepository] = [:]
         for repository in configuration.repositories + repositories { combined[repository.id] = repository }
-        return combined.values.sorted { $0.fullName.localizedStandardCompare($1.fullName) == .orderedAscending }
+        selectableRepositories = combined.values.sorted { $0.fullName.localizedStandardCompare($1.fullName) == .orderedAscending }
     }
 
     func compilationCacheRepositoryID(for name: String?) async -> Int? {
@@ -279,7 +290,7 @@ final class GitHubHostSettings {
             runnerStatuses: runnerStatuses.map(RepositoryRunnerReport.init),
             errorMessage: errorMessage, queueAccessWarning: queueWarning,
             installationURL: installationURL, addOrganizationURL: app.installationURL,
-            managerName: management?.manager?.name, managesMacs: pairedMacs?.macs.isEmpty == false
+            managerName: management?.manager?.name, managesMacs: pairedMacs?.macs.isEmpty == false, supportsRepositoryEdits: true
         )
     }
 
@@ -320,8 +331,10 @@ final class GitHubHostSettings {
 
     /// Shows what GitHub listed for the app's installations.
     private func show(_ access: GitHubAppAccess) {
+        let previous = report
         installations = access.installations
         repositories = access.repositories
+        selectedRepositoryIDs = report.updating(selectedRepositoryIDs, from: previous)
     }
 
     var savedRepositoryIDs: Set<Int> { Set(configuration.repositories.map(\.id)) }
@@ -334,7 +347,7 @@ final class GitHubHostSettings {
     }
 
     func saveSelection(_ selectedIDs: Set<Int>) throws {
-        let draftWasUnedited = selectedRepositoryIDs == savedRepositoryIDs
+        let previous = report
         var available: [Int: GitHubRepository] = [:]
         for repository in configuration.repositories + repositories { available[repository.id] = repository }
         var next = configuration
@@ -357,7 +370,7 @@ final class GitHubHostSettings {
         }
         queueSnapshots = queueSnapshots.filter { selectedIDs.contains($0.key) }
         queueAccessDenied.formIntersection(selectedIDs)
-        if draftWasUnedited { selectedRepositoryIDs = selectedIDs }
+        selectedRepositoryIDs = report.updating(selectedRepositoryIDs, from: previous)
     }
 
     /// Saves through the same owner for GUI and local automation, then reconciles registrations.
@@ -404,6 +417,8 @@ final class GitHubHostSettings {
             case .reloadRepositories:
                 guard canReloadRepositories else { throw Self.busy }
                 await loadRepositories()
+            case .editRepositories(let edits):
+                try beginSelectionUpdate(edits.applying(to: report))
             case .selectRepositoriesWithPrivateRunners(let selectedIDs):
                 do { try beginSelectionUpdate(selectedIDs) }
                 catch { throw HostSettingsError("Could not save the repository selection: \(error.localizedDescription)") }
@@ -443,9 +458,9 @@ final class GitHubHostSettings {
         return messages.isEmpty ? nil : messages.joined(separator: "\n")
     }
 
-    func applyRepositorySelection(_ selection: Set<Int>?) {
+    func applyRepositorySelection(_ edits: RepositoryEdits?) {
         do {
-            try beginSelectionUpdate(selection)
+            try beginSelectionUpdate(edits?.applying(to: report))
             Task { await synchronizeSavedSelection() }
         } catch { errorMessage = "Could not save the repository selection: \(error.localizedDescription)" }
     }

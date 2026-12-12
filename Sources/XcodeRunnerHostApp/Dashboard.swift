@@ -416,7 +416,8 @@ final class DashboardWindowModel: PaneWindowModel {
             host: SidebarRow(pane: DashboardPane(host: host.id, pane: .settings(.mac)), title: host.name,
                              subtitle: live?.first?.slots.activity ?? answer?.report.runnerActivityTitle ?? connection.title,
                              icon: HostPane.mac.icon),
-            managed: managed
+            managed: managed,
+            repositories: { DashboardPane(host: host.id, pane: .settings(.repositories($0))) }
         ) { mac in
             let status = answer == nil ? nil : managed.status(of: mac.id)
             let activity = live?.first(where: { $0.id == mac.id })?.slots.activity ?? managed.runnerActivityTitle(of: mac)
@@ -441,6 +442,7 @@ final class DashboardWindowModel: PaneWindowModel {
         case .actions: "GitHub Actions"
         case .runners: "Runners"
         case .settings(.overview): "Settings"
+        case .settings(.repositories(let scope)): scope.title
         case .settings(.mac): host.name
         case .settings(.managedMac(let id)): pairing.macsManaged(by: host.id).listedMacs.first { $0.id == id }?.name ?? "Mac"
         }
@@ -488,6 +490,8 @@ final class DashboardSplitViewController: PaneSplitViewController, NavigationSta
             return stack(root: runsPage(host: host, browser: browser, selection: nil))
         case .settings(.overview):
             return OverviewViewController(model: OverviewModel(hosts: pairing, host: host) { [weak self] in self?.addRunner() })
+        case .settings(.repositories(let scope)):
+            return OverviewViewController(model: OverviewModel(hosts: pairing, host: host, scope: scope, addMac: {}))
         case .settings(.mac):
             return MacViewController(model: MacPaneModel(macs: pairing, id: host.id, removed: { [model] in model.pane = .runs }))
         case .settings(.managedMac(let id)):

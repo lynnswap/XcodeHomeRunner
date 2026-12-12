@@ -28,14 +28,20 @@ struct SidebarRow: Equatable {
 struct SidebarGroup: Equatable {
     let title: String?
     let rows: [SidebarRow]
+    var pane: AnyHashable?
 
     @MainActor static func runners(
-        host: SidebarRow, managed: any MacList, row: (ListedMac) -> SidebarRow
+        host: SidebarRow, managed: any MacList, repositories: (RepositoryScope) -> AnyHashable, row: (ListedMac) -> SidebarRow
     ) -> [SidebarGroup] {
         let groups = Dictionary(grouping: managed.listedMacs) { managed.runnerGroup(for: $0.id) }
         return RunnerGroup.allCases.compactMap { group in
             let rows = (group == .privateRunners ? [host] : []) + (groups[group] ?? []).map(row)
-            return rows.isEmpty ? nil : SidebarGroup(title: group.rawValue, rows: rows)
+            let pane: AnyHashable? = switch group {
+            case .privateRunners: repositories(.privateRunners)
+            case .publicRunners: repositories(.publicRunners)
+            case .unknown: nil
+            }
+            return rows.isEmpty && pane == nil ? nil : SidebarGroup(title: group.rawValue, rows: rows, pane: pane)
         }
     }
 }
@@ -46,11 +52,14 @@ struct SidebarGroup: Equatable {
 final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NSOutlineViewDelegate {
     private final class Node: NSObject {
         let heading: String?
+        let headingPane: AnyHashable?
+        var pane: AnyHashable? { headingPane ?? row?.pane }
         var row: SidebarRow?
         let children: [Node]
 
-        init(heading: String? = nil, row: SidebarRow? = nil, children: [Node] = []) {
+        init(heading: String? = nil, headingPane: AnyHashable? = nil, row: SidebarRow? = nil, children: [Node] = []) {
             self.heading = heading
+            self.headingPane = headingPane
             self.row = row
             self.children = children
         }
@@ -100,7 +109,7 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
                 show(groups)
                 shownGroups = groups
             }
-            let row = (nodes + nodes.flatMap(\.children)).first { $0.row?.pane == selection }.map(outline.row(forItem:)) ?? -1
+            let row = (nodes + nodes.flatMap(\.children)).first { $0.pane == selection }.map(outline.row(forItem:)) ?? -1
             if row != outline.selectedRow {
                 outline.selectRowIndexes(row < 0 ? [] : [row], byExtendingSelection: false)
             }
@@ -114,11 +123,12 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
     private func show(_ groups: [SidebarGroup]) {
         let rows = groups.flatMap(\.rows)
         let shownRows = shownGroups?.flatMap(\.rows) ?? []
-        guard groups.map(\.title) == shownGroups?.map(\.title), groups.map(\.rows.count) == shownGroups?.map(\.rows.count),
+        guard groups.map(\.pane) == shownGroups?.map(\.pane),
+              groups.map(\.title) == shownGroups?.map(\.title), groups.map(\.rows.count) == shownGroups?.map(\.rows.count),
               rows.map(\.pane) == shownRows.map(\.pane) else {
             nodes = groups.flatMap { group in
                 let rows = group.rows.map { Node(row: $0) }
-                return group.title.map { [Node(heading: $0, children: rows)] } ?? rows
+                return group.title.map { [Node(heading: $0, headingPane: group.pane, children: rows)] } ?? rows
             }
             outline.reloadData()
             outline.expandItem(nil, expandChildren: true)
@@ -141,15 +151,16 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
     }
 
     func outlineView(_ outlineView: NSOutlineView, isItemExpandable item: Any) -> Bool {
-        (item as? Node)?.heading != nil
+        (item as? Node)?.children.isEmpty == false
     }
 
     func outlineView(_ outlineView: NSOutlineView, isGroupItem item: Any) -> Bool {
-        (item as? Node)?.heading != nil
+        guard let node = item as? Node else { return false }
+        return node.heading != nil && node.pane == nil
     }
 
     func outlineView(_ outlineView: NSOutlineView, shouldSelectItem item: Any) -> Bool {
-        (item as? Node)?.row != nil
+        (item as? Node)?.pane != nil
     }
 
     func outlineView(_ outlineView: NSOutlineView, heightOfRowByItem item: Any) -> CGFloat {
@@ -168,6 +179,9 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
             let cell = outlineView.makeView(withIdentifier: identifier, owner: self) as? NSTableCellView ?? Self.makeHeadingCell()
             cell.identifier = identifier
             cell.textField?.stringValue = heading
+            cell.textField?.textColor = node.pane == nil ? .secondaryLabelColor : .labelColor
+            cell.toolTip = node.pane == nil ? nil : "Choose repositories for " + heading
+            cell.setAccessibilityLabel(heading)
             return cell
         }
         guard let row = node.row else { return nil }
@@ -179,7 +193,7 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
     }
 
     func outlineViewSelectionDidChange(_ notification: Notification) {
-        guard !isUpdating, let pane = (outline.item(atRow: outline.selectedRow) as? Node)?.row?.pane else { return }
+        guard !isUpdating, let pane = (outline.item(atRow: outline.selectedRow) as? Node)?.pane else { return }
         model.select(pane)
     }
 

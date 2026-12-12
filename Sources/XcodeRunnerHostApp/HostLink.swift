@@ -91,12 +91,13 @@ enum GitHubRequest: Codable, Sendable {
     case reloadRepositories
     /// Use a distinct request so earlier hosts cannot register native runners for public selections.
     case selectRepositoriesWithPrivateRunners(Set<Int>)
+    case editRepositories(RepositoryEdits)
     /// Reconciles the host's current saved selection without writing repositories from a dashboard's last read.
     case retryPrivateRunnerRegistration
 
     var updatesRunnerRegistrations: Bool {
         switch self {
-        case .selectRepositoriesWithPrivateRunners, .retryPrivateRunnerRegistration: true
+        case .selectRepositoriesWithPrivateRunners, .editRepositories, .retryPrivateRunnerRegistration: true
         default: false
         }
     }
@@ -489,7 +490,7 @@ enum HostLink {
     /// - A new value in a reply or a report is optional.
     /// - A state that a report names is a type that keeps a raw value it does not know, as `HostState` does. Enums
     ///   that reports carry gain no cases.
-    static let version = 38
+    static let version = 39
     /// The oldest version whose messages this version reads. A Mac that runs an earlier one is shown as running
     /// another version, and the Macs do not pair. Versions before 7 answered only their own version.
     ///

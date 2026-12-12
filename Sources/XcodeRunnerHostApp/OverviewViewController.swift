@@ -21,26 +21,30 @@ final class OverviewViewController: NSHostingController<OverviewView>, SavingPan
 struct OverviewView: View {
     let model: OverviewModel
     @State private var loginToDisconnect: String?
+    @State private var query = ""
+    @State private var selectedOnly = false
 
     var body: some View {
         Form {
             if let connection = model.connection {
                 Section { MacConnectionRows(connection: connection) }
             }
-            if let management = model.management {
+            if model.scope == .other, let management = model.management {
                 MacRolesSection(model: model, management: management)
             }
             if let github = model.github {
-                // The host of a managed Mac selects the repositories and manages the other Macs.
-                Group {
-                    account(github)
-                    // Runners that the Mac registered stay listed after its sign-in ends.
-                    if github.managerName == nil, github.accountLogin != nil || !github.runnerStatuses.isEmpty {
-                        repositories(github)
+                if model.scope == .other || github.managerName != nil || github.accountLogin == nil {
+                    account(github).disabled(model.isWaitingForGitHub)
+                }
+                if github.managerName == nil {
+                    if github.accountLogin != nil || !github.runnerStatuses.isEmpty,
+                       model.scope != .other || !model.repositories.isEmpty || !unlisted(github).isEmpty {
+                        repositories(github).disabled(model.isWaitingForGitHub)
+                    } else if let error = github.errorMessage, github.accountLogin != nil {
+                        ErrorText(error)
                     }
                 }
-                .disabled(model.isWaitingForGitHub)
-                if github.managerName == nil {
+                if model.scope == .other, github.managerName == nil {
                     if model.jobOptions != nil {
                         JobOptionsSection(model: model, kind: .buildSettings)
                         JobOptionsSection(model: model, kind: .environment)
@@ -52,7 +56,7 @@ struct OverviewView: View {
                             .accessibilityIdentifier("add-mac")
                     }
                 }
-                if let management = model.management {
+                if model.scope == .other, let management = model.management {
                     HostDashboardsSection(management: management)
                 }
             }
@@ -61,6 +65,10 @@ struct OverviewView: View {
             }
         }
         .formStyle(.grouped)
+        .onChange(of: model.github?.accountLogin) {
+            query = ""
+            selectedOnly = false
+        }
         .task { await model.watch() }
     }
 
@@ -124,16 +132,53 @@ struct OverviewView: View {
         }
     }
 
-    /// The repositories that the app is installed on, each with its runners once it is selected, and the ones whose
-    /// runners are still to be removed. Without a sign-in it lists only the runners that the Mac registered.
+    private func unlisted(_ github: GitHubReport) -> [RepositoryRunnerReport] {
+        guard model.scope == .other else { return [] }
+        let listed = Set(github.selectableRepositories.map(\.id))
+        return github.runnerStatuses.filter { !listed.contains($0.id) }
+    }
+
     private func repositories(_ github: GitHubReport) -> some View {
         let isSignedIn = github.accountLogin != nil
         let statuses = Dictionary(github.runnerStatuses.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        let listed = Set(github.selectableRepositories.map(\.id))
+        let choices = github.repositories(in: model.scope)
+        let selection = model.selection
+        let filtered = !isSignedIn ? choices.filter { statuses[$0.id] != nil } : choices.filter {
+            (!selectedOnly || selection.contains($0.id)) && (query.isEmpty || $0.fullName.localizedStandardContains(query))
+        }
         return Section {
-            ForEach(github.selectableRepositories) { repository in
+            if isSignedIn {
+                HStack {
+                    Button("Add Repositories on GitHub…") { model.addRepositories() }
+                        .disabled(github.isBusy)
+                    Spacer()
+                    if github.isSavingSelection || github.isSynchronizing {
+                        ProgressView().controlSize(.small).accessibilityLabel("Synchronizing runner registrations")
+                    }
+                    Text("\(selection.count) of \(choices.count) selected").foregroundStyle(.secondary)
+                }
+                if !choices.isEmpty {
+                    TextField("Search repositories", text: $query, prompt: Text("Owner or repository name"))
+                        .accessibilityIdentifier("repository-search")
+                    Toggle("Selected only", isOn: $selectedOnly)
+                }
+                if github.supportsRepositoryEdits != true {
+                    ErrorText("Update XcodeHomeRunner on the managing host to edit each group separately.")
+                }
+                if let error = github.errorMessage { ErrorText(error) }
+                if github.supportsRegistrationRetry != true && github.hasRegistrationError {
+                    Text("This host retries registration periodically. Update the host to retry immediately.")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+                if let warning = github.queueAccessWarning, model.scope != .publicRunners { ErrorText(warning) }
+                if filtered.isEmpty && !github.isLoadingRepositories {
+                    Text(choices.isEmpty ? "Add repositories on GitHub, then reload this list." : "No matching repositories.")
+                        .foregroundStyle(.secondary)
+                }
+            }
+            ForEach(filtered) { repository in
                 Toggle(isOn: Binding(
-                    get: { model.selection.contains(repository.id) },
+                    get: { selection.contains(repository.id) },
                     set: { selected in
                         if selected { model.selection.insert(repository.id) } else { model.selection.remove(repository.id) }
                     }
@@ -143,46 +188,23 @@ struct OverviewView: View {
                         Text("Internal · Native execution disabled")
                     } else if repository.isPrivate == false && repository.visibility == nil {
                         Text("Public · Older hosts can run jobs directly. Update the host before using runners.")
-                    } else if repository.requiresNativeRemoval {
-                        Text("Public · Isolated VM required")
+                    } else if model.scope == .other {
+                        Text("Visibility unverified · Runner registration unavailable")
                     }
                     if let status = statuses[repository.id] { registrationStatus(status) }
                 }
-                .disabled(model.isSavingRepositories || github.isBusy || !isSignedIn)
+                .disabled(model.isSavingRepositories || github.isBusy || !isSignedIn || github.supportsRepositoryEdits != true)
             }
             // A repository that the app can no longer reach has no switch, and its runners are listed all the same.
-            ForEach(github.runnerStatuses.filter { !listed.contains($0.id) }) { status in
+            ForEach(unlisted(github)) { status in
                 VStack(alignment: .leading, spacing: 4) {
                     Text(status.fullName)
                     registrationStatus(status)
                 }
             }
-            if isSignedIn, !github.isLoadingRepositories, !github.hasListedRepositories {
-                Text("To list a repository here, choose Add Repositories on GitHub…, install the app on it, then reload the list.")
-                    .foregroundStyle(.secondary)
-            }
-            if isSignedIn, let error = github.errorMessage { ErrorText(error) }
-            if let warning = github.queueAccessWarning { ErrorText(warning) }
-            if isSignedIn, github.supportsRegistrationRetry != true, github.hasRegistrationError {
-                Text("This host checks runner registrations periodically. Update XcodeHomeRunner on the host to retry immediately.")
-                    .font(.callout).foregroundStyle(.secondary)
-            }
-            if isSignedIn {
-                HStack {
-                    if github.isSavingSelection || github.isSynchronizing {
-                        ProgressView().controlSize(.small)
-                        Text("Synchronizing runner registrations…").foregroundStyle(.secondary)
-                    } else if model.selection != github.savedRepositoryIDs {
-                        Text("Unsaved changes").foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Button("Add Repositories on GitHub…") { model.addRepositories() }
-                        .disabled(github.isBusy)
-                }
-            }
         } header: {
             HStack {
-                Text("Actions Repositories")
+                Text(model.scope == .other ? model.scope.title : "GitHub Actions")
                 Spacer()
                 // The list reloads in place, so its progress takes the button's place.
                 if github.isLoadingRepositories {
@@ -202,7 +224,11 @@ struct OverviewView: View {
             }
             .animation(.default, value: github.isLoadingRepositories)
         } footer: {
-            Text("Register runners to accept GitHub Actions jobs from these repositories.")
+            switch model.scope {
+            case .privateRunners: Text("Selected private repositories use native runners on your Macs.")
+            case .publicRunners: Text("Public jobs require a single-use VM and approval for all external contributors on GitHub.")
+            case .other: Text("Internal repositories and repositories with unknown visibility cannot register native runners.")
+            }
         }
     }
 

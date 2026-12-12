@@ -5,6 +5,7 @@ import Observation
 enum HostPane: Hashable {
     /// The Mac's role, status, GitHub sign-in, repositories, and pairings.
     case overview
+    case repositories(RepositoryScope)
     /// This Mac's runner services and execution settings, listed under Runners.
     case mac
     /// A Mac that this host manages, listed under Runners.
@@ -13,6 +14,7 @@ enum HostPane: Hashable {
     @MainActor func title(in settings: HostSettingsModel) -> String {
         switch self {
         case .overview: "Settings"
+        case .repositories(let scope): scope.title
         case .mac: Self.macName
         case .managedMac(let id): settings.managedMacs.mac(id)?.name ?? "Mac"
         }
@@ -21,6 +23,7 @@ enum HostPane: Hashable {
     var icon: SidebarRow.Icon {
         switch self {
         case .overview: .symbol("gear")
+        case .repositories: .symbol("folder")
         case .mac, .managedMac: .symbol("desktopcomputer")
         }
     }
@@ -49,7 +52,8 @@ final class HostWindowModel: PaneWindowModel {
             SidebarGroup(title: nil, rows: [
                 row(.overview, subtitle: report.stateTitle, status: .init(symbol: report.stateSymbol, color: report.stateTint)),
             ]),
-        ] + SidebarGroup.runners(host: row(.mac, subtitle: report.runnerActivityTitle), managed: settings.managedMacs) { mac in
+        ] + SidebarGroup.runners(host: row(.mac, subtitle: report.runnerActivityTitle), managed: settings.managedMacs,
+                                 repositories: { HostPane.repositories($0) }) { mac in
             let status = settings.managedMacs.status(of: mac.id)
             return row(.managedMac(mac.id), subtitle: settings.managedMacs.runnerActivityTitle(of: mac),
                        status: .init(symbol: status.systemImage, color: status.tint))
@@ -80,6 +84,8 @@ final class HostSplitViewController: PaneSplitViewController {
         switch model.pane {
         case .overview:
             return OverviewViewController(model: OverviewModel(settings: settings) { [weak self] in self?.addMac() })
+        case .repositories(let scope):
+            return OverviewViewController(model: OverviewModel(settings: settings, scope: scope, addMac: {}))
         case .mac: return MacViewController(model: MacPaneModel(settings: settings))
         case .managedMac(let id):
             return MacViewController(model: MacPaneModel(

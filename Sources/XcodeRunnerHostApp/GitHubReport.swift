@@ -1,6 +1,43 @@
 import Foundation
 import XcodeRunnerHostSupport
 
+enum RepositoryScope: String, Codable, Sendable {
+    case privateRunners, publicRunners, other
+
+    init(_ repository: GitHubRepository) {
+        if repository.allowsNativeRunner { self = .privateRunners }
+        else if repository.isPrivate == false && repository.visibility == "public" { self = .publicRunners }
+        else { self = .other }
+    }
+
+    var title: String {
+        switch self {
+        case .privateRunners: "Private Repositories"
+        case .publicRunners: "Public Repositories"
+        case .other: "Other Repositories"
+        }
+    }
+}
+
+/// Apply only the switches changed in this pane, against the host's latest installation.
+struct RepositoryEdits: Codable, Sendable {
+    let scope: RepositoryScope
+    let login: String
+    let added: Set<Int>
+    let removed: Set<Int>
+
+    func applying(to report: GitHubReport) throws -> Set<Int> {
+        guard report.accountLogin == login, report.managerName == nil else {
+            throw HostSettingsError("The GitHub account changed. Review the repositories before saving.")
+        }
+        let eligible = Set(report.repositories(in: scope).map(\.id))
+        guard added.union(removed).isSubset(of: eligible), added.isDisjoint(with: removed) else {
+            throw HostSettingsError("The available repositories changed. Reload and review the selection.")
+        }
+        return report.savedRepositoryIDs.union(added).subtracting(removed)
+    }
+}
+
 /// One repository's runners on a host and the Macs it manages, as Settings shows them.
 struct RepositoryRunnerReport: Codable, Equatable, Identifiable, Sendable {
     let id: Int
@@ -64,6 +101,22 @@ struct GitHubReport: Codable, Equatable, Sendable {
     /// The Mac that manages the host and registers its runners in its place.
     let managerName: String?
     let managesMacs: Bool
+
+    var supportsRepositoryEdits: Bool?
+
+    func repositories(in scope: RepositoryScope) -> [GitHubRepository] {
+        selectableRepositories.filter { RepositoryScope($0) == scope }
+    }
+
+    // Drop confirmed edits and never carry an unsaved choice across an account or visibility change.
+    func updating(_ draft: Set<Int>, from previous: GitHubReport?) -> Set<Int> {
+        guard let previous, accountLogin == previous.accountLogin else { return savedRepositoryIDs }
+        let changed = previous.savedRepositoryIDs.symmetricDifference(draft)
+        guard !changed.isEmpty else { return savedRepositoryIDs }
+        let before = Dictionary(previous.selectableRepositories.map { ($0.id, RepositoryScope($0)) }, uniquingKeysWith: { first, _ in first })
+        let retained = Set(selectableRepositories.filter { changed.contains($0.id) && before[$0.id] == RepositoryScope($0) }.map(\.id))
+        return savedRepositoryIDs.subtracting(retained).union(draft.intersection(retained))
+    }
 
     var hasRegistrationError: Bool { errorMessage != nil || runnerStatuses.contains { $0.errorMessage != nil } }
 }

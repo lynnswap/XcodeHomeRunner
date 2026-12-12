@@ -92,8 +92,8 @@ Only private repositories can run Actions jobs directly on a Mac. Disable fork P
 Upgrade the manager and its managed runners together. Native listeners cannot accept work through a peer that predates the private-repository check. Stop any separately installed runner services before making a repository public.
 
 1. In the host or paired dashboard’s **Settings → GitHub**, choose **Connect GitHub…**. Enter the code from the app on GitHub’s device page.
-2. Choose **Add Repositories on GitHub…** for a personal account or **Add Organization…** for an organization. Install the [XcodeHomeRunner GitHub App](https://github.com/apps/xcodehomerunner) and select the repositories. An organization owner may need to approve the installation.
-3. Reload **Actions Repositories**, enable the repositories whose jobs the runners should accept, and choose **Save**. Managing runners requires repository administration access.
+2. Choose **Add Organization…** in Settings for an organization. For a personal account, open **Private Runners** or **Public Runners** in the sidebar and choose **Add Repositories on GitHub…**. Install the [XcodeHomeRunner GitHub App](https://github.com/apps/xcodehomerunner) and select the repositories. An organization owner may need to approve the installation.
+3. Click the **Private Runners** or **Public Runners** heading, reload the list, select repositories and choose **Save**. Each heading saves its own changes. Select a Mac beneath it to change that Mac’s settings. Managing runners requires repository administration access.
 
 ### Configure a workflow
 

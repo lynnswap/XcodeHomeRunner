@@ -151,8 +151,18 @@ struct ActionsView: View {
                 ContentUnavailableView {
                     Label("Connect a repository", systemImage: "arrow.triangle.branch")
                 } description: {
-                    Text("Connect GitHub in Settings and save the repositories you want to follow.")
-                } actions: { Button("Open Settings") { model.pane = .settings(.overview) } }
+                    Text(report?.accountLogin == nil ? "Connect GitHub in Settings." : "Choose the repositories you want to follow, then save your selection.")
+                } actions: {
+                    if report?.accountLogin == nil {
+                        Button("Open Settings") { model.pane = .settings(.overview) }
+                    } else {
+                        Button("Private Repositories") { model.pane = .settings(.repositories(.privateRunners)) }
+                        Button("Public Repositories") { model.pane = .settings(.repositories(.publicRunners)) }
+                        if report?.repositories(in: .other).isEmpty == false {
+                            Button("Other Repositories") { model.pane = .settings(.overview) }
+                        }
+                    }
+                }
             } else if source == nil {
                 ContentUnavailableView("Repository unavailable", systemImage: "arrow.triangle.branch")
             } else if let response, response.query == query {
