@@ -20,14 +20,13 @@ defaults:
   run:
     shell: bash
 
-# The jobs share nothing and run side by side. Each builds only what its checks
-# use: the two that run the CLI build it, and the host app's job uses the CLI
-# that the app embeds, which is the one an installed host runs.
+# Each job starts in a fresh VM. CLI checks use the checkout build and host
+# checks use the CLI embedded in the app.
 jobs:
   tests:
     name: Tests
     if: github.repository == 'lynnswap/XcodeHomeRunner'
-    runs-on: xcode-27
+    runs-on: [self-hosted, macOS, ARM64, xcode-runnerkit-public]
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -49,7 +48,7 @@ jobs:
             --package "$GITHUB_WORKSPACE" --scheme XcodeRunnerKit-Package \
             --destination 'platform=macOS,arch=arm64' \
             --pool-directory "$RUNNER_TEMP/Pool" \
-            --compilation-cache "$RUNNER_TEMP/CompilationCache" \
+            --compilation-cache "$XCODE_RUNNER_PUBLIC_CACHE" --map-source-directory --cache-diagnostics \
             --output-directory "$RUNNER_TEMP/XcodeRunnerKit-macos" \
             -- -parallel-testing-enabled NO -jobs 3
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -65,7 +64,7 @@ jobs:
   cli:
     name: CLI checks
     if: github.repository == 'lynnswap/XcodeHomeRunner'
-    runs-on: xcode-27
+    runs-on: [self-hosted, macOS, ARM64, xcode-runnerkit-public]
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -93,7 +92,7 @@ jobs:
   host:
     name: Host app
     if: github.repository == 'lynnswap/XcodeHomeRunner'
-    runs-on: xcode-27
+    runs-on: [self-hosted, macOS, ARM64, xcode-runnerkit-public]
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
