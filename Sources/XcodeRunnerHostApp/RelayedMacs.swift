@@ -43,7 +43,7 @@ final class RelayedMacs: MacList {
         return report?.codeConfirmation
     }
 
-    func status(of id: HostPairing.ID) -> PairedMacs.Status { report?.macs.first { $0.id == id }?.status ?? .notFound }
+    func nativeStatus(of id: HostPairing.ID) -> PairedMacs.Status { report?.macs.first { $0.id == id }?.status ?? .notFound }
     func settings(of id: HostPairing.ID) -> PairedMacSettings? { settings[id] }
 
     func runtimes(_ request: SimulatorRuntimeRequest, on id: HostPairing.ID) async throws -> SimulatorRuntimeReply {

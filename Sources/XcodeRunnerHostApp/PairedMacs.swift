@@ -408,14 +408,12 @@ final class PairedMacs: MacList {
     }
 
     func mac(_ id: HostPairing.ID) -> PairedMac? { macs.first { $0.id == id } }
-    func status(of id: HostPairing.ID) -> Status {
-        if let vm = settings[id]?.publicVM {
-            if vm.state != .offline { return .online }
-            let connection = statuses[id] ?? .notFound
-            return connection == .online ? .notFound : connection
-        }
+    func nativeStatus(of id: HostPairing.ID) -> Status {
         if browsingError != nil { return .checking }
-        return statuses[id] ?? .notFound
+        let status = statuses[id] ?? .notFound
+        // Older dashboards use this field to decide whether to expose cached native settings.
+        if status == .online, settings[id]?.publicVM != nil { return .notFound }
+        return status
     }
     func settings(of id: HostPairing.ID) -> PairedMacSettings? { settings[id] }
     var pairedWith: MacReference { .thisMac }

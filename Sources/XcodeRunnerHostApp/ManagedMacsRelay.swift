@@ -230,7 +230,7 @@ final class ManagedMacsRelay {
             macs: macs.macs.map { mac in
                 let settings = macs.settings(of: mac.id)
                 return .init(
-                    id: mac.id, name: mac.name, status: macs.status(of: mac.id), settings: settings?.report, readAt: settings?.readAt
+                    id: mac.id, name: mac.name, status: macs.nativeStatus(of: mac.id), settings: settings?.report, readAt: settings?.readAt
                 )
             },
             runnerMacs: [RunnerMacStatus(name: host.management.name, slots: host.runnerSlots)] + macs.listedMacs.map { macs.runnerStatus(of: $0) },

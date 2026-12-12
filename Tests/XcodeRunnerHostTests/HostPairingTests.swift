@@ -1213,6 +1213,9 @@ struct HostPairingTests {
             return
         }
         model.pane = .runners
+        // Dashboards that predate VM status use this field to decide whether native settings are editable.
+        #expect(inventory.macs.first?.status != .online)
+        #expect(pane.connection?.status == .online)
         try model.showRunners(slowPoll, on: shown.id)
         #expect(model.inventory(for: shown.id)?.last?.publicVM == pane.publicVM)
         try model.showRunners(inventory, on: shown.id)
