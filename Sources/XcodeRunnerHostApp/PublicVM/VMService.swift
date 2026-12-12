@@ -15,6 +15,7 @@ final class PublicRunnerControls {
     let pinnedRepositoryID: Int?
     private(set) var repositories: [GitHubRepository] = []
     private(set) var receivedPlan = false
+    var incompatibleManager = false
     var repositoryIDs: Set<Int> { pinnedRepositoryID.map { [$0] } ?? Set(repositories.map(\.id)) }
 
     func updateRepositories(_ selected: [GitHubRepository]) {
@@ -26,7 +27,7 @@ final class PublicRunnerControls {
 
     let storage: VMStorage?
     var vmCount: Int { storage?.vmCount ?? 1 }
-    var shouldDrain: Bool { isPaused || storage?.pending != nil }
+    var shouldDrain: Bool { isPaused || storage?.pending != nil || incompatibleManager }
 
     init(installation: HostInstallation, storage: VMStorage? = nil, pinnedRepositoryID: Int? = nil) {
         self.pinnedRepositoryID = pinnedRepositoryID
@@ -77,6 +78,7 @@ final class PublicRunnerControls {
     var activeSets: [Int: GitHubRunnerScaleSet] = [:]
     private(set) var registered: Set<Int> = []
     var dispatchFailure: (any Error)?
+    var retryCleanupAfter: [Int: ContinuousClock.Instant] = [:]
     var problems: [Int: String] = [:]
     private(set) var serving: String?
     private(set) var claimed: Int?
@@ -140,10 +142,10 @@ final class PublicRunnerControls {
     }
 
     func retire(repositoryID: Int, file: URL, removeByName: () async throws -> Void) async throws {
-        if let set = activeSets[repositoryID] {
+        // A deselected repository can no longer renew its credentials on this Mac.
+        if let set = activeSets[repositoryID], controls.repositoryIDs.contains(repositoryID) {
             try await set.removeScaleSet()
-            activeSets[repositoryID] = nil
-        } else if (number == 1 && controls.pinnedRepositoryID != nil) || FileManager.default.fileExists(atPath: registration(at: file).path) {
+        } else if (number == 1 && controls.pinnedRepositoryID != nil) || registered.contains(repositoryID) {
             try await removeByName()
         } else {
             return
@@ -153,17 +155,23 @@ final class PublicRunnerControls {
             catch CocoaError.fileNoSuchFile {}
         }
         registered.remove(repositoryID)
+        activeSets[repositoryID] = nil
+        problems[repositoryID] = nil
+        retryCleanupAfter[repositoryID] = nil
     }
 
     var report: PublicRunnerStatus.Slot? {
         let current = state == .startingJob && worker?.workerStarted == true ? .running : state
         let busy = current == .running || current == .startingJob
-        if (number > controls.vmCount || controls.repositoryIDs.isEmpty) && !busy && failure == nil { return nil }
+        let cleanup = problems.filter { !controls.repositoryIDs.contains($0.key) }
+            .map { "Repository \($0.key) cleanup: \($0.value)" }.sorted()
+        if (number > controls.vmCount || controls.repositoryIDs.isEmpty) && !busy && failure == nil && cleanup.isEmpty { return nil }
         let unavailable = !busy && !controls.repositoryIDs.isEmpty && controls.repositoryIDs.allSatisfy { problems[$0] != nil }
-        let status: RunnerServiceState = if failure != nil || (unavailable && !draining) { .init(rawValue: "Needs attention") }
+        let status: RunnerServiceState = if failure != nil || (!cleanup.isEmpty && !busy) || (unavailable && !draining) { .init(rawValue: "Needs attention") }
         else if draining { busy ? .finishing : .paused }
         else { current }
-        let error = failure ?? controls.pinnedRepositoryID.flatMap { problems[$0] }
+        let issues = [failure, controls.pinnedRepositoryID.flatMap { problems[$0] }].compactMap { $0 } + cleanup
+        let error = issues.isEmpty ? nil : issues.joined(separator: "\n")
         return .init(number: number, state: status, guest: worker?.guest, error: error, repository: serving)
     }
 }
@@ -264,6 +272,9 @@ extension VMImage {
                 } catch HostLinkError.incompatible(.older) {
                     if let repositoryID {
                         _ = try? await manager.sendToManager(.publicRunner(repositoryID: repositoryID, state: reported))
+                    } else {
+                        controls.incompatibleManager = true
+                        return
                     }
                 } catch {
                     // The next heartbeat includes undelivered samples still in the two-minute history.
@@ -374,7 +385,7 @@ extension VMImage {
         }
 
         @MainActor @Sendable func run(_ slot: PublicVMSlot, on image: VMImage) async {
-            while !Task.isCancelled && storage.pending == nil {
+            while !Task.isCancelled && !controls.incompatibleManager && storage.pending == nil {
                 do {
                     let selected = controls.repositoryIDs
                     if repositoryID == nil && !controls.receivedPlan {
@@ -384,10 +395,11 @@ extension VMImage {
                     let obsolete = slot.registered.subtracting(selected)
                     slot.problems = slot.problems.filter { selected.contains($0.key) || obsolete.contains($0.key) }
                     for id in obsolete {
+                        if let retry = slot.retryCleanupAfter[id], retry > .now { continue }
                         do {
                             try await retire(slot, id: id)
-                            slot.problems[id] = nil
                         } catch {
+                            slot.retryCleanupAfter[id] = .now.advanced(by: .seconds(60))
                             slot.problems[id] = error.localizedDescription
                         }
                     }
@@ -438,6 +450,9 @@ extension VMImage {
 
         try await Self.withCleanup {
             while !Task.isCancelled {
+                if controls.incompatibleManager {
+                    throw HostSettingsError("Update XcodeHomeRunner on the managing host before using --selected-repositories.")
+                }
                 if storage.pending != nil {
                     let verified = await storage.moveIfNeeded(prepare: {
                         for slot in slots { try image.discardInterruptedGuest(slot: slot.number) }

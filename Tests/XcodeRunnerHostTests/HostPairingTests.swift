@@ -1217,6 +1217,8 @@ struct HostPairingTests {
         try restored.restoreRegistrations(in: root, pairing: pairing)
         #expect(restored.registered == [1])
         controls.updateRepositories([])
+        restored.problems[1] = "Permission denied"
+        #expect(restored.report?.error?.contains("Permission denied") == true)
         var removed = false
         try await restored.retire(repositoryID: 1, file: session) { removed = true }
         #expect(removed && restored.registered.isEmpty)
@@ -1266,10 +1268,12 @@ struct HostPairingTests {
         }
         #expect(settings.status(volumes: nil).error?.contains("Guest cleanup failed.") == true)
         #expect(!first.draining && !second.draining)
-        let session = root.appending(path: "second.json")
+        let pairing = UUID()
+        let session = root.appending(path: "\(PublicRunnerStatus.listenerName(pairing: pairing, slot: 2))-7.json")
         try await second.retire(repositoryID: 7, file: session) { Issue.record("An unused slot has no registration.") }
         try second.markRegistration(7, at: session)
         let restored = PublicVMSlot(2, controls: controls)
+        try restored.restoreRegistrations(in: root, pairing: pairing)
         var removals = 0
         try await restored.retire(repositoryID: 7, file: session) { removals += 1 }
         try await restored.retire(repositoryID: 7, file: session) { removals += 1 }
