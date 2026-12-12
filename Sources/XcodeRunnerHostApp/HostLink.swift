@@ -139,7 +139,7 @@ enum RemoteOperationRequest: Codable, Sendable {
 }
 
 /// An operation that a dashboard asks a host to run with a snapshot of its checkout.
-struct RemoteOperation: Codable, Equatable, Sendable {
+struct RemoteOperation: Equatable, Sendable {
     static let keepaliveVersion = 24
     static let keepaliveInterval = Duration.seconds(5)
     static let keepaliveTimeout = Duration.seconds(60)
@@ -150,11 +150,16 @@ struct RemoteOperation: Codable, Equatable, Sendable {
     let name: String
     /// The directory inside the checkout that the operation runs in, or an empty string for the checkout itself.
     let directory: String
-    /// The `xcode-runner` command: `build`, `build-for-testing`, or `test`.
-    let action: String
-    /// The command's options, without those that name the host's own folders.
-    let arguments: [String]
-    var workflow: WorkflowInvocation? = nil
+    enum Command: Equatable, Sendable {
+        case xcode(XcodeInvocation)
+        case workflow(WorkflowInvocation)
+    }
+    let command: Command
+
+    var workflow: WorkflowInvocation? {
+        if case .workflow(let invocation) = command { invocation } else { nil }
+    }
+
     struct Submission: Codable, Equatable, Sendable {
         let id: UUID
         let requestedAt: Date
@@ -166,6 +171,67 @@ struct RemoteOperation: Codable, Equatable, Sendable {
     var githubRepository: String? = nil
     /// Set only by the managing host when forwarding to a worker.
     var cacheRepositoryID: Int? = nil
+}
+
+// Paired Macs exchange the action and its arguments at the top level, including an empty argument list for workflows.
+extension RemoteOperation: Codable {
+    private enum CodingKeys: String, CodingKey {
+        case repository, name, directory, action, arguments, workflow
+        case submission, supportsKeepalive, submissionHold, githubRepository, cacheRepositoryID
+    }
+
+    init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        repository = try values.decode(String.self, forKey: .repository)
+        name = try values.decode(String.self, forKey: .name)
+        directory = try values.decode(String.self, forKey: .directory)
+        let action = try values.decode(String.self, forKey: .action)
+        if action == "workflow" {
+            command = .workflow(try values.decode(WorkflowInvocation.self, forKey: .workflow))
+        } else {
+            guard let action = XcodeBuildAction(rawValue: action) else {
+                throw DecodingError.dataCorruptedError(forKey: .action, in: values, debugDescription: "Unknown Xcode action.")
+            }
+            command = .xcode(XcodeInvocation(action, arguments: try values.decode([String].self, forKey: .arguments)))
+        }
+        submission = try values.decodeIfPresent(Submission.self, forKey: .submission)
+        supportsKeepalive = try values.decodeIfPresent(Bool.self, forKey: .supportsKeepalive)
+        submissionHold = try values.decodeIfPresent(UUID.self, forKey: .submissionHold)
+        githubRepository = try values.decodeIfPresent(String.self, forKey: .githubRepository)
+        cacheRepositoryID = try values.decodeIfPresent(Int.self, forKey: .cacheRepositoryID)
+    }
+
+    func encode(to encoder: any Encoder) throws {
+        var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encode(repository, forKey: .repository)
+        try values.encode(name, forKey: .name)
+        try values.encode(directory, forKey: .directory)
+        switch command {
+        case .xcode(let build):
+            try values.encode(build.action.rawValue, forKey: .action)
+            try values.encode(build.arguments, forKey: .arguments)
+        case .workflow(let workflow):
+            try values.encode("workflow", forKey: .action)
+            try values.encode([String](), forKey: .arguments)
+            try values.encode(workflow, forKey: .workflow)
+        }
+        try values.encodeIfPresent(submission, forKey: .submission)
+        try values.encodeIfPresent(supportsKeepalive, forKey: .supportsKeepalive)
+        try values.encodeIfPresent(submissionHold, forKey: .submissionHold)
+        try values.encodeIfPresent(githubRepository, forKey: .githubRepository)
+        try values.encodeIfPresent(cacheRepositoryID, forKey: .cacheRepositoryID)
+    }
+}
+
+struct XcodeInvocation: Equatable, Sendable {
+    let action: XcodeBuildAction
+    /// Options for the hosted CLI, excluding the host's own folders.
+    let arguments: [String]
+
+    init(_ action: XcodeBuildAction, arguments: [String] = []) {
+        self.action = action
+        self.arguments = arguments
+    }
 }
 
 struct WorkflowInvocation: Codable, Equatable, Sendable {

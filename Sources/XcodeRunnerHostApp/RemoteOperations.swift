@@ -359,57 +359,50 @@ final class RemoteOperations {
         let key = SHA256.hash(data: Data("\(dashboard.uuidString)/\(operation.repository)".utf8)).prefix(8)
             .map { String(format: "%02x", $0) }.joined()
         var hostEnvironment = installation.environment(for: storage, hostExecutable: Bundle.main.executableURL)
-        let workflowCommand: (script: URL, runnerName: String)?
         let folders: RemoteOperationStorage.Allocation
-        // The dashboard sends the whole checkout once this Mac accepts, so what can refuse the operation comes first.
+        let checkout: URL
+        let executable: URL
+        let arguments: [String]
+        // Complete the checks that can refuse the operation before allocating its folders and accepting the checkout.
         do {
             try await Self.requireStorage(storage)
-            if operation.workflow != nil {
+            switch operation.command {
+            case .workflow(let workflow):
                 guard let slot, let script = Bundle.module.url(forResource: "run-workflow", withExtension: "py") else {
                     throw RemoteOperationFailure("This host could not start the workflow.")
                 }
-                workflowCommand = (script, try workflowRunnerName(pool: slot.workload, index: slot.index))
+                let name = try workflowRunnerName(pool: slot.workload, index: slot.index)
                 if let developer = try workflowXcode ?? installation.developerDirectory()?.path {
                     hostEnvironment["DEVELOPER_DIR"] = developer
                 }
-            } else {
-                workflowCommand = nil
+                folders = try await operationStorage.prepare(in: storage, repository: key, workflow: true)
+                checkout = folders.checkout.url.appending(path: operation.name)
+                executable = URL(filePath: "/usr/bin/python3")
+                arguments = [script.path, workflowEngine.path, checkout.path, folders.output.url.path, workflow.file,
+                             workflow.event, workflow.repository, workflow.sha, workflow.ref, workflow.base,
+                             workflow.output.rawValue, runnerName, name] + labels
+                hostEnvironment["XCODE_RUNNER_REMOTE_OPERATION_FD"] = String(folders.lease.fileDescriptor)
+                hostEnvironment["XCODE_RUNNER_WORKFLOW_SLOT_FD"] = String(slot.descriptor)
+            case .xcode(let build):
+                folders = try await operationStorage.prepare(in: storage, repository: key, workflow: false)
+                checkout = folders.checkout.url.appending(path: operation.name)
+                executable = tool
+                hostEnvironment["XCODE_RUNNER_DASHBOARD_CHECKOUT"] = checkout.path(percentEncoded: false)
+                // Git working copies may borrow objects by absolute path. A storage move needs a new workspace.
+                let identity = [key, operation.directory, build.projectArgument].joined(separator: "\0")
+                let packageKey = SHA256.hash(data: Data(identity.utf8)).map { String(format: "%02x", $0) }.joined()
+                hostEnvironment["XCODE_RUNNER_PACKAGE_WORKSPACES"] = storage.directory
+                    .appending(path: "RemotePackages/" + packageKey).path(percentEncoded: false)
+                arguments = [build.action.rawValue, "--output-directory=\(folders.output.url.path(percentEncoded: false))"]
+                    + (slot.map { ["--reserved-slot=\($0.descriptor)"] } ?? []) + build.arguments
             }
-            folders = try await operationStorage.prepare(in: storage, repository: key, workflow: operation.workflow != nil)
         } catch {
             throw HostAvailability.unavailable(error.localizedDescription)
         }
-        let folder = folders.checkout.url
-        let checkout = folder.appending(path: operation.name)
-        hostEnvironment["XCODE_RUNNER_DASHBOARD_CACHE_NAMESPACE"] = cacheRepositoryID.map(String.init) ?? "remote-" + key
         let output = folders.output.url
-        let executable: URL
-        let arguments: [String]
-        if let workflow = operation.workflow, let workflowCommand {
-            executable = URL(filePath: "/usr/bin/python3")
-            arguments = [workflowCommand.script.path, workflowEngine.path, checkout.path, output.path, workflow.file,
-                         workflow.event, workflow.repository, workflow.sha, workflow.ref, workflow.base,
-                         workflow.output.rawValue, runnerName, workflowCommand.runnerName] + labels
-        } else {
-            executable = tool
-            hostEnvironment["XCODE_RUNNER_DASHBOARD_CHECKOUT"] = checkout.path(percentEncoded: false)
-            // Git working copies may borrow objects by absolute path. A storage move needs a new workspace.
-            let project = operation.arguments.prefix { $0 != "--" }.first {
-                $0.hasPrefix("--workspace=") || $0.hasPrefix("--project=") || $0.hasPrefix("--package=")
-            } ?? ""
-            let identity = [key, operation.directory, project].joined(separator: "\0")
-            let packageKey = SHA256.hash(data: Data(identity.utf8)).map { String(format: "%02x", $0) }.joined()
-            hostEnvironment["XCODE_RUNNER_PACKAGE_WORKSPACES"] = storage.directory
-                .appending(path: "RemotePackages/" + packageKey).path(percentEncoded: false)
-            arguments = [operation.action, "--output-directory=\(output.path(percentEncoded: false))"]
-                + (slot.map { ["--reserved-slot=\($0.descriptor)"] } ?? []) + operation.arguments
-        }
         let descriptor = folders.lease.fileDescriptor
+        hostEnvironment["XCODE_RUNNER_DASHBOARD_CACHE_NAMESPACE"] = cacheRepositoryID.map(String.init) ?? "remote-" + key
         hostEnvironment["XCODE_RUNNER_REMOTE_OPERATION_LEASE"] = folders.record.appending(path: "lease").path
-        if workflowCommand != nil, let slot {
-            hostEnvironment["XCODE_RUNNER_REMOTE_OPERATION_FD"] = String(descriptor)
-            hostEnvironment["XCODE_RUNNER_WORKFLOW_SLOT_FD"] = String(slot.descriptor)
-        }
         let environment = hostEnvironment
         let runner = slot.map { _ in runnerName }
         let contact = DashboardContact(timeout: keepaliveTimeout)
@@ -427,7 +420,7 @@ final class RemoteOperations {
             _ = cleanInBackground(folders)
             throw error
         }
-        let archive = folder.appending(path: "files.tar")
+        let archive = folders.checkout.url.appending(path: "files.tar")
         do {
             try await Self.receiveCheckout(into: checkout, archive: archive, next: receive)
         } catch let left as DashboardLeft {
@@ -1366,8 +1359,8 @@ extension HostSettingsModel {
                 // The worker knows only its manager's pairing. Keep different dashboards' checkout folders distinct.
                 var routed = RemoteOperation(
                     repository: "\(dashboard.uuidString)/\(operation.repository)", name: operation.name,
-                    directory: operation.directory, action: operation.action, arguments: operation.arguments,
-                    workflow: operation.workflow, submission: operation.submission, supportsKeepalive: operation.supportsKeepalive,
+                    directory: operation.directory, command: operation.command, submission: operation.submission,
+                    supportsKeepalive: operation.supportsKeepalive,
                     githubRepository: operation.githubRepository, cacheRepositoryID: cacheRepositoryID
                 )
                 guard let endpoint = managedMacs.endpoint(for: mac) else {
@@ -1419,10 +1412,7 @@ extension HostSettingsModel {
             }
 
             var localWithdrawalReason = "runnerUnavailable"
-            var labels: [String] = []
-            var workload = operation.workload
-            var workflowXcode: String?
-            let reservation: HostExecutionPool.Reservation?
+            let selected: (reservation: HostExecutionPool.Reservation, workload: RunnerWorkload, labels: [String], xcode: String?)?
             do {
                 guard !isPaused else {
                     localWithdrawalReason = "runnerPaused"
@@ -1430,51 +1420,55 @@ extension HostSettingsModel {
                 }
                 guard let storage = operations.storage else { throw RemoteOperationFailure("Storage unavailable.") }
                 try await RemoteOperations.requireStorage(storage)
-                let defaults = try optionsForJobs()
-                if let workflow = operation.workflow {
-                    workflowXcode = try defaults.values(for: .environment)["DEVELOPER_DIR"] ?? installation.developerDirectory()?.path
+                let jobXcode = try optionsForJobs().values(for: .environment)["DEVELOPER_DIR"]
+                let labels: [String]
+                let workload: RunnerWorkload
+                let workflowXcode: String?
+                switch operation.command {
+                case .workflow(let workflow):
+                    workflowXcode = try jobXcode ?? installation.developerDirectory()?.path
                     (labels, workload) = try await operations.route(for: workflow, jobXcode: workflowXcode)
-                } else {
+                case .xcode(let build):
                     labels = []
-                    let jobXcode = try defaults.values(for: .environment)["DEVELOPER_DIR"]
-                    try await operation.checkDestination(savedXcode: installation.developerDirectory(), jobXcode: jobXcode, allowRuntimeDownload: allowRuntimeDownload)
+                    workload = build.workload
+                    workflowXcode = nil
+                    try await build.checkDestination(savedXcode: installation.developerDirectory(), jobXcode: jobXcode,
+                                                     allowRuntimeDownload: allowRuntimeDownload)
                 }
-                let selected = workload.pool(in: pool)
-                let configuration = try selected.configuration()
+                let workloadPool = workload.pool(in: pool)
+                let configuration = try workloadPool.configuration()
                 if configuration?.maximumConcurrentJobs == 0 {
                     throw HostAvailability.unavailable("\(HostPane.macName) has no slots enabled for \(workload.rawValue).")
                 }
-                let admission = configuration == nil ? pool : selected
-                reservation = try await operations.reserve(operation, pending: request, in: admission, workload: workload)
-                if reservation == nil {
+                let admission = configuration == nil ? pool : workloadPool
+                guard let reservation = try await operations.reserve(operation, pending: request, in: admission, workload: workload) else {
                     busy = true
                     continue
                 }
+                selected = (reservation, workload, labels, workflowXcode)
             } catch HostAvailability.needsRuntimeDownload {
                 needsDownload = true
                 localWithdrawalReason = "needsRuntimeDownload"
-                reservation = nil
+                selected = nil
             } catch HostAvailability.unavailable(let reason) {
                 reasons.append(reason)
-                reservation = nil
+                selected = nil
             } catch {
                 try Task.checkCancellation()
                 reasons.append(error.localizedDescription)
-                reservation = nil
+                selected = nil
             }
             operations.clearLocalWaiter(request, reason: localWithdrawalReason)
-            if let reservation {
-                let matchedLabels = labels
-                let selectedWorkload = workload
-                let selectedWorkflowXcode = workflowXcode
+            if let selected {
+                let reservation = selected.reservation
                 expectsRetry = true
                 do {
                     try await reservation.withDescriptor { descriptor in
                         try await request?.checkWaiting()
                         guard await !self.isPaused else { throw HostAvailability.unavailable("Paused.") }
-                        try await self.operations.run(operation, for: dashboard, workload: selectedWorkload,
+                        try await self.operations.run(operation, for: dashboard, workload: selected.workload,
                                                        slot: (descriptor, reservation.workload, reservation.index),
-                                                       labels: matchedLabels, workflowXcode: selectedWorkflowXcode,
+                                                       labels: selected.labels, workflowXcode: selected.xcode,
                                                        cacheRepositoryID: cacheRepositoryID, next: next, reply: { answer in
                             if case .operation(.accepted) = answer {
                                 try await self.operations.sendAcceptance(answer, for: request, reply: reply)
@@ -1510,7 +1504,7 @@ extension RemoteOperations {
         accept: @escaping @MainActor @Sendable (HostLinkReply) async throws -> Void, next: @escaping @Sendable () async throws -> HostLinkRequest,
         reply: @escaping @Sendable (HostLinkReply) async throws -> Void
     ) async throws {
-        let request: RemoteOperationRequest = operation.action == "workflow" ? .workflow(operation, dispatch: false)
+        let request: RemoteOperationRequest = operation.workflow != nil ? .workflow(operation, dispatch: false)
             : .startIfAvailable(operation, allowRuntimeDownload: allowRuntimeDownload)
         try await RemoteOperationClient.exchange(request, with: mac, at: endpoint, hold: hold) { accepted, worker in
             try await accept(accepted)
@@ -1559,9 +1553,14 @@ extension RemoteOperations {
     }
 }
 
-extension RemoteOperation {
+extension XcodeInvocation {
+    private var options: ArraySlice<String> { arguments.prefix { $0 != "--" } }
+
+    fileprivate var projectArgument: String {
+        options.first { $0.hasPrefix("--workspace=") || $0.hasPrefix("--project=") || $0.hasPrefix("--package=") } ?? ""
+    }
+
     var workload: RunnerWorkload {
-        let options = arguments.prefix { $0 != "--" }
         if options.contains(where: { $0.hasPrefix("--simulator-runtime=") }) { return .simulator }
         let destination = options.last { $0.hasPrefix("--destination=") }.map { String($0.dropFirst("--destination=".count)) }
         return RunnerWorkload(destination: destination ?? "platform=macOS", additionalArguments: Array(arguments.dropFirst(options.count + 1)))
@@ -1569,7 +1568,7 @@ extension RemoteOperation {
 
     /// The dashboard joins each option to its value, except for empty values, which ArgumentParser reads separately.
     func checkDestination(savedXcode: URL?, jobXcode: String? = nil, allowRuntimeDownload: Bool) async throws {
-        let options = arguments.prefix { $0 != "--" }
+        let options = self.options
         func value(_ key: String) -> String? {
             for index in options.indices.reversed() {
                 let argument = options[index]
