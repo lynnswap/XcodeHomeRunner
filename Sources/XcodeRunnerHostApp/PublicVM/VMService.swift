@@ -1,4 +1,3 @@
-#if arch(arm64)
 import Darwin
 import Foundation
 import Observation
@@ -42,6 +41,7 @@ final class PublicRunnerControls {
     }
 }
 
+#if arch(arm64)
 @available(macOS 27, *)
 extension VMImage {
     func serve(repositoryID: Int) async throws {
@@ -63,12 +63,9 @@ extension VMImage {
         let timeline = GitHubJobTimeline(logsDirectory: installation.logsDirectory)
         let name = "xhr-public-\(manager.id.uuidString.lowercased())"
         let request: @MainActor @Sendable (GitHubRunnerAccess) async throws -> HostLinkReply = { access in
-            // A running worker can still need a grant renewal to finish polling and unregister.
+            // Pause gates acquisition. An acquired job still needs authorization for dispatch and cleanup.
             try Task.checkCancellation()
-            if access == .acceptPublicVMJob { try controls.checkAdmission() }
-            let answer = try await GitHubHostSettings.requestAdmission(from: manager, repositoryID: repositoryID, access: access)
-            if access == .acceptPublicVMJob { try controls.checkAdmission() }
-            return answer
+            return try await GitHubHostSettings.requestAdmission(from: manager, repositoryID: repositoryID, access: access)
         }
         let renew: @MainActor @Sendable () async throws -> GitHubRunnerScaleSet.Grant = {
             guard case .runnerGrant(let grant) = try await request(.connectPublicVM) else { throw HostLinkError.unexpectedReply }

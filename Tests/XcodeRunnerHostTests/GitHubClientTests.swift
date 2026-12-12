@@ -350,11 +350,17 @@ struct GitHubClientTests {
         let set = try await GitHubRunnerScaleSet.connect(grant: grant, name: "runner", labels: ["fixture"], owner: "runner",
             sessionFile: directory.appending(path: "session.json"), renewGrant: { grant }, transport: { try await transport.send($0) })
         var retired = false
+        let controls = PublicRunnerControls(installation: HostInstallation(homeDirectory: directory))
         do {
             try await set.listen(pool: pool,
                 trace: .init(timeline: GitHubJobTimeline(logsDirectory: directory), repositoryID: 1, workload: .macOS, listener: .init(name: "runner")),
-                hasCapacity: { true }, isolatedGuest: true, workerIsRunning: { scenario != .assignedBeforeHook },
-                whileAuthorized: { _ in }, begin: {}, finish: { retired = true }, run: { _, registered, launched in
+                hasCapacity: { !controls.isPaused }, isolatedGuest: true, stopWhenIdle: { controls.isPaused },
+                workerIsRunning: { scenario != .assignedBeforeHook },
+                whileAuthorized: { _ in }, begin: { try controls.checkAdmission() }, finish: { retired = true }, run: { _, registered, launched in
+                    if scenario == .recovered {
+                        controls.apply(.init(id: UUID(), operation: .setPaused(true)))
+                        #expect(controls.isPaused)
+                    }
                     registered(9)
                     launched()
                     launch.yield(())
