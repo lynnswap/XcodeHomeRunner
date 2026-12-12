@@ -457,7 +457,31 @@ package struct GitHubRunnerScaleSet: Sendable {
         private var request: Int64?
         private var admission: Admission?
         private var runnerID: Int?
-        private var activeJobID: UUID?
+        private var pendingJobID: UUID?
+
+        // A worker can pick up a different job from the one that prompted admission.
+        // Never infer its identity from the admission or from the start hook alone.
+        private struct WorkerJob {
+            var job: UUID?
+            var request: Int64?
+
+            func matches(_ event: Offer) -> Bool {
+                if let job, let other = event.details?.jobId { return job == other }
+                return request != nil && request == event.runnerRequestId
+            }
+
+            mutating func observe(_ event: Offer) {
+                let incoming = event.runnerRequestId.flatMap { $0 == 0 ? nil : $0 }
+                let identifier = event.details?.jobId
+                if (job != nil && identifier != nil && job != identifier)
+                    || (request != nil && incoming != nil && request != incoming) {
+                    self = WorkerJob()
+                }
+                job = identifier ?? job
+                request = incoming ?? request
+            }
+        }
+        private var workerJob = WorkerJob()
         private(set) var started = false
         private var wasAssigned = false
         private var pickupRead: Task<Void, Never>?
@@ -556,46 +580,45 @@ package struct GitHubRunnerScaleSet: Sendable {
             let assigned = events.filter { $0.messageType == "JobAssigned" && outstanding($0.runnerRequestId, job: $0.details?.jobId) }
                 .min { age($0.details) < age($1.details) }
             if current != nil {
-                // A worker can start from aggregate demand before its assignment arrives. Once it starts,
-                // only a shared identifier ties delayed messages to this worker.
-                if let assigned {
-                    let sameWorker = runnerID != nil && assigned.runnerId == runnerID
+                if !started, let assigned {
                     let sameRequest = request != nil && request != 0 && assigned.runnerRequestId == request
-                    let sameJob = activeJobID != nil && assigned.details?.jobId == activeJobID
-                    let needsIdentity = !started && (request == nil || request == 0) && activeJobID == nil
-                    if (needsIdentity || sameWorker || sameRequest || sameJob),
-                       assigned.runnerId == nil || runnerID == nil || sameWorker,
-                       activeJobID == nil || assigned.details?.jobId == nil || sameJob,
+                    let sameJob = pendingJobID != nil && assigned.details?.jobId == pendingJobID
+                    let needsIdentity = (request == nil || request == 0) && pendingJobID == nil
+                    if (needsIdentity || sameRequest || sameJob),
+                       assigned.runnerId == nil || runnerID == nil || assigned.runnerId == runnerID,
+                       pendingJobID == nil || assigned.details?.jobId == nil || sameJob,
                        request == nil || request == 0 || assigned.runnerRequestId == 0 || sameRequest {
                         if request == nil || request == 0 { request = assigned.runnerRequestId }
-                        if activeJobID == nil { activeJobID = assigned.details?.jobId }
+                        if pendingJobID == nil { pendingJobID = assigned.details?.jobId }
                     }
                 }
                 if assigned != nil || (statistics?.totalAssignedJobs ?? 0) > 0 { wasAssigned = true }
-                func matches(_ event: Offer) -> Bool {
-                    if let id = event.runnerId, let runnerID { return id == runnerID }
-                    if let job = event.details?.jobId, let activeJobID { return job == activeJobID }
-                    return request != nil && request != 0 && request == event.runnerRequestId
+                func namesWorker(_ event: Offer) -> Bool {
+                    if let id = event.runnerId { return id == runnerID }
+                    return workerJob.matches(event)
                 }
-                // A worker may start a different job. Retain the admission UUID only until GitHub identifies it.
-                for event in events where event.messageType == "JobStarted" && matches(event) {
-                    let job = event.details?.jobId
-                    // Zero is a placeholder. A later real request ID supplements the existing UUID.
-                    let incoming = event.runnerRequestId.flatMap { $0 == 0 ? nil : $0 }
-                    let known = request.flatMap { $0 == 0 ? nil : $0 }
-                    let replacement = (job != nil && activeJobID != nil && job != activeJobID)
-                        || (incoming != nil && known != nil && incoming != known)
-                    if replacement || job != nil { activeJobID = job }
-                    if replacement || incoming != nil { request = incoming }
+                // A delayed assignment may fill in a missing ID, even after the guest hook fired.
+                for event in events where event.messageType == "JobAssigned" && namesWorker(event) {
+                    if workerJob.job == nil && workerJob.request == nil || workerJob.matches(event) {
+                        workerJob.observe(event)
+                    }
+                }
+                for event in events where event.messageType == "JobStarted" {
+                    if namesWorker(event) {
+                        workerJob.observe(event)
+                        started = true
+                    } else if event.runnerId == nil,
+                              (request != nil && request != 0 && request == event.runnerRequestId)
+                               || (pendingJobID != nil && pendingJobID == event.details?.jobId) {
+                        started = true
+                    }
+                }
+                for event in events where event.messageType == "JobCompleted" && namesWorker(event) {
                     started = true
-                }
-                // An unresponsive guest cannot be relied on to report its own exit.
-                for event in events where event.messageType == "JobCompleted" && matches(event) {
-                    if runnerID != nil && event.runnerId == runnerID { started = true }
                     if isolatedGuest { current?.cancel() }
                 }
-                let withdrawn = activeJobID.map(completedJobs.contains) == true
-                    || request.map { ($0 != 0 || activeJobID == nil) && completed.contains($0) } == true
+                let withdrawn = pendingJobID.map(completedJobs.contains) == true
+                    || request.map { ($0 != 0 || pendingJobID == nil) && completed.contains($0) } == true
                 if !started, withdrawn { current?.cancel() }
                 else if !started, !holdsSlot, statistics?.totalAssignedJobs == 0,
                         wasAssigned || statistics?.totalAvailableJobs == 0 { current?.cancel() }
@@ -649,7 +672,7 @@ package struct GitHubRunnerScaleSet: Sendable {
         private func start(_ id: Int64?, details: Offer.Details?, source: GitHubJobTimeline.AdmissionSource, pollID: UUID?) {
             let assigned = source == .assignment || source == .assignmentCount
             request = id
-            activeJobID = details?.jobId
+            pendingJobID = details?.jobId
             // An assigned runner can pick up a different job. Keep the evidence that caused admission.
             let turn = capacity?.takeDiscoveryTurn(for: trace.listener.name)
             let candidateID = capacity?.candidates[trace.listener.name]?.job.id

@@ -284,7 +284,9 @@ struct GitHubClientTests {
         let sets = "/_apis/runtime/runnerscalesets"
         let job = UUID().uuidString
         let previous = UUID().uuidString
-        let assignment = #"""
+        let offered = #"[{"messageType":"JobAssigned","runnerRequestId":7,"jobId":"\#(previous)"}]"#
+        let initial = String(decoding: try JSONEncoder().encode(offered), as: UTF8.self)
+        let assignment = cleanupFails ? #"[{"messageType":"JobCompleted","runnerRequestId":7,"jobId":"\#(previous)"}]"# : #"""
         [
             {"messageType":"JobAssigned","runnerRequestId":0,"jobId":"\#(previous)"},
             {"messageType":"JobCompleted","runnerRequestId":0,"jobId":"\#(previous)"},
@@ -299,11 +301,15 @@ struct GitHubClientTests {
             .init(path: "/actions/runner-registration", body: #"{"url":"https://example.com","token":"admin"}"#),
             .init(path: sets, body: #"{"value":[{"id":1,"labels":[{"name":"fixture","type":"System"}]}]}"#),
             .init(path: sets + "/1/sessions",
-                  body: #"{"sessionId":"00000000-0000-0000-0000-000000000001","messageQueueUrl":"https://example.com/queue","messageQueueAccessToken":"queue","statistics":{"totalAssignedJobs":1}}"#),
+                  body: #"{"sessionId":"00000000-0000-0000-0000-000000000001","messageQueueUrl":"https://example.com/queue","messageQueueAccessToken":"queue","statistics":{"totalAssignedJobs":\#(cleanupFails ? 0 : 1)}}"#),
+        ] + (cleanupFails ? [
+            .init(path: "/queue", body: #"{"messageId":1,"body":\#(initial)}"#),
+            .init(path: "/queue/1", body: ""),
+        ] : []) + [
             .init(path: "/queue", body: #"{"messageId":2,"body":\#(assigned)}"#, beforeReply: {
                 for await _ in started { break }
             }),
-            .init(path: "/queue/2", body: ""),
+            .init(path: "/queue/2", body: "", beforeReply: { try? await Task.sleep(for: .milliseconds(100)) }),
             .init(path: "/queue", body: #"{"messageId":3,"body":\#(message)}"#),
             .init(path: "/queue/3", body: ""),
             .init(path: "/queue", body: "", status: 202, beforeReply: { try? await Task.sleep(for: .seconds(10)) }),
