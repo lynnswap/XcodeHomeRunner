@@ -1210,27 +1210,26 @@ struct HostPairingTests {
         let pairing = UUID()
         let prefix = PublicRunnerStatus.listenerName(pairing: pairing, slot: 1)
         let session = root.appending(path: "\(prefix)-1.json")
-        try Data("legacy session".utf8).write(to: session)
+        let legacy = root.appending(path: "Session-1.json")
+        try Data("legacy session".utf8).write(to: legacy)
         try slot.markRegistration(2, at: root.appending(path: "\(prefix)-2.json"))
         let otherSlot = PublicVMSlot(2, controls: controls)
         try otherSlot.markRegistration(2, at: root.appending(path: "\(prefix)-2-2.json"))
         let restored = PublicVMSlot(1, controls: controls)
-        try restored.restoreRegistrations(in: root, pairing: pairing)
+        try restored.restoreRegistrations(in: root, pairing: pairing, image: root)
         #expect(restored.registered == [1, 2])
+        #expect(try Data(contentsOf: session) == Data("legacy session".utf8))
         controls.updateRepositories([])
         restored.problems[3] = "Approval missing"
         #expect(restored.report == nil)
-        let (wait, release) = AsyncStream<Void>.makeStream()
+        restored.listening.insert(2)
         restored.reconcile { id in
-            if id == 2 {
-                for await _ in wait { break }
-                throw HostSettingsError("Permission denied")
-            }
             try await restored.retire(repositoryID: id, file: session) {}
         }
-        await restored.retirements[1]?.value
+        await restored.finishRetirements()
         #expect(restored.registered == [2])
-        release.finish()
+        restored.listening.remove(2)
+        restored.reconcile { _ in throw HostSettingsError("Permission denied") }
         await restored.finishRetirements()
         #expect(restored.problems[3] == nil && restored.registered == [2])
         #expect(restored.report?.error?.contains("Permission denied") == true)
@@ -1290,7 +1289,7 @@ struct HostPairingTests {
         try await second.retire(repositoryID: 7, file: session) { Issue.record("An unused slot has no registration.") }
         try second.markRegistration(7, at: session)
         let restored = PublicVMSlot(2, controls: controls)
-        try restored.restoreRegistrations(in: root, pairing: pairing)
+        try restored.restoreRegistrations(in: root, pairing: pairing, image: root)
         var removals = 0
         try await restored.retire(repositoryID: 7, file: session) { removals += 1 }
         try await restored.retire(repositoryID: 7, file: session) { removals += 1 }

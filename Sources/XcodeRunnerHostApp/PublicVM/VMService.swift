@@ -83,6 +83,7 @@ final class PublicRunnerControls {
     private(set) var serving: String?
     private(set) var claimed: Int?
     private(set) var consumed = false
+    var listening: Set<Int> = []
     var listenerEnded = false
     var desired: Set<Int> { number > controls.vmCount ? [] : controls.repositoryIDs }
 
@@ -94,7 +95,7 @@ final class PublicRunnerControls {
         let selected = desired
         let obsolete = registered.subtracting(selected)
         problems = problems.filter { selected.contains($0.key) || obsolete.contains($0.key) }
-        for id in obsolete where retirements[id] == nil {
+        for id in obsolete where !listening.contains(id) && retirements[id] == nil {
             if let retry = retryCleanupAfter[id], retry > .now { continue }
             retirements[id] = Task {
                 defer { retirements[id] = nil }
@@ -152,8 +153,20 @@ final class PublicRunnerControls {
     // A GitHub session is short-lived. The scale set survives between sessions and across crashes.
     func registration(at file: URL) -> URL { file.appendingPathExtension("registered") }
 
-    func restoreRegistrations(in root: URL, pairing: UUID) throws {
+    func restoreRegistrations(in root: URL, pairing: UUID, image: URL) throws {
         let prefix = PublicRunnerStatus.listenerName(pairing: pairing, slot: number) + "-"
+        if number == 1 {
+            // Before movable storage the pinned listener kept its session beside the image.
+            for file in try FileManager.default.contentsOfDirectory(atPath: image.path) where file.hasPrefix("Session-") {
+                guard let id = Int(file.dropFirst("Session-".count).dropLast(".json".count)), id > 0,
+                      file == "Session-\(id).json" else { continue }
+                if let pinned = controls.pinnedRepositoryID, id != pinned { continue }
+                let session = root.appending(path: "\(prefix)\(id).json")
+                if !FileManager.default.fileExists(atPath: session.path) {
+                    try FileManager.default.moveItem(at: image.appending(path: file), to: session)
+                }
+            }
+        }
         for file in try FileManager.default.contentsOfDirectory(atPath: root.path) where file.hasPrefix(prefix) {
             // The first slot on an older pinned runner persisted only the session file.
             let suffix = file.hasSuffix(".json.registered") ? ".json.registered" : ".json"
@@ -230,18 +243,9 @@ extension VMImage {
         for number in PublicRunnerStatus.supportedVMCounts { try image.discardInterruptedGuest(slot: number) }
         let timeline = GitHubJobTimeline(logsDirectory: installation.logsDirectory)
         let baseName = PublicRunnerStatus.listenerName(pairing: manager.id, slot: 1)
-        // Session recovery follows the scale set across moves, even if a restart interrupted a drain.
-        if let repositoryID {
-            let sessionFile = installation.hostRoot.appending(path: "\(baseName)-\(repositoryID).json")
-            let legacySession = image.root.appending(path: "Session-\(repositoryID).json")
-            if !FileManager.default.fileExists(atPath: sessionFile.path), FileManager.default.fileExists(atPath: legacySession.path) {
-                try FileManager.default.moveItem(at: legacySession, to: sessionFile)
-            }
-        }
-
         // Status is independent of admission. Losing a dashboard update must not abort a running job.
         let slots = PublicRunnerStatus.supportedVMCounts.map { PublicVMSlot($0, controls: controls) }
-        for slot in slots { try slot.restoreRegistrations(in: installation.hostRoot, pairing: manager.id) }
+        for slot in slots { try slot.restoreRegistrations(in: installation.hostRoot, pairing: manager.id, image: image.root) }
         var sampler = RunnerMetricSampler()
         var history = RunnerMetricHistory()
         history.append(sampler.sample())
@@ -350,7 +354,11 @@ extension VMImage {
             let name = baseName + slot.suffix
             let file = sessionFile(slot, id: id)
             // A quick resume must not leave a partially stopped group serving only some repositories.
-            defer { slot.listenerEnded = true }
+            slot.listening.insert(id)
+            defer {
+                slot.listening.remove(id)
+                slot.listenerEnded = true
+            }
             let stopped: @MainActor @Sendable () -> Bool = {
                 slot.listenerEnded || slot.draining || slot.consumed || selection != controls.repositoryIDs || !wire.isWaiting
             }
@@ -418,11 +426,13 @@ extension VMImage {
             }
         }
 
-        @MainActor @Sendable func retryRetirements(_ slot: PublicVMSlot, selection: Set<Int>, wire: VMWire) async {
-            while !Task.isCancelled && !slot.listenerEnded && !slot.draining && !slot.consumed && wire.isWaiting && selection == controls.repositoryIDs {
-                guard !slot.registered.isSubset(of: selection) else { return }
-                slot.reconcile { try await retire(slot, id: $0) }
-                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+        // Reconcile between heartbeats even when a different repository owns a long-running job.
+        let cleanup = Task {
+            while !Task.isCancelled {
+                if repositoryID != nil || controls.receivedPlan {
+                    for slot in slots { slot.reconcile { try await retire(slot, id: $0) } }
+                }
+                do { try await Task.sleep(for: PairedMacs.settingsInterval) } catch { return }
             }
         }
 
@@ -459,11 +469,6 @@ extension VMImage {
                         // One slot, one admission pool and one disposable guest, regardless of repository count.
                         let selection = controls.repositoryIDs
                         await withTaskGroup(of: Void.self) { group in
-                            // The selection can change while macOS boots. Retire the latest difference
-                            // alongside listeners, including when a healthy listener waits indefinitely.
-                            if !slot.registered.isSubset(of: selection) {
-                                group.addTask { await retryRetirements(slot, selection: selection, wire: wire) }
-                            }
                             for id in selection {
                                 group.addTask {
                                     await listen(to: id, selection: selection, slot: slot, pool: pool, wire: wire, listener: listener)
@@ -508,6 +513,8 @@ extension VMImage {
                 }
             }
         } cleanup: {
+            cleanup.cancel()
+            await cleanup.value
             var failures = [String]()
             for slot in slots {
                 if let failure = slot.failure { failures.append("VM \(slot.number): \(failure)") }
