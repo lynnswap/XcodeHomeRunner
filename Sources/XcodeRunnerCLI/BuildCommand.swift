@@ -199,7 +199,8 @@ struct BuildOptions: ParsableArguments {
         let dashboardCheckout = host == nil ? nil : processEnvironment["XCODE_RUNNER_DASHBOARD_CHECKOUT"]
         let isDashboardJob = dashboardCheckout != nil || host?.isWorkflow == true
         let dashboardNamespace = isDashboardJob ? processEnvironment["XCODE_RUNNER_DASHBOARD_CACHE_NAMESPACE"] : nil
-        let usesRepositoryMapping = isDashboardJob ? dashboardNamespace.flatMap(Int.init) != nil : host != nil
+        // The namespace isolates repositories. Remap paths within each namespace, including private dashboard checkouts.
+        let usesRepositoryMapping = isDashboardJob ? dashboardNamespace != nil : host != nil
         let checkoutRoot: URL?
         if let dashboardCheckout {
             checkoutRoot = Self.url(dashboardCheckout)

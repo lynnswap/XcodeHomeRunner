@@ -65,7 +65,11 @@ On a configured host, local builds use the pool for their destination. To share 
 
 ## Shared compilation cache
 
-On each runner, dashboard and GitHub Actions jobs for the same recognized repository share compiler output across checkouts. Use `--cache-diagnostics` to see hits and misses.
+Open **Runs** or use `xcode-runner host runs` to see how many cacheable compilation tasks were hits. For example, 243 hits out of 268 tasks is 91%. The JSON report includes `compilationCache.hits` and `compilationCache.cacheableTasks` when Xcode reports a summary. A missing measurement is different from zero hits. Quiet builds, runs without compilation, and older runners may omit it. Use `--cache-diagnostics` for individual compiler remarks.
+
+A dashboard workflow reports the counts for each measured job in its local summary. The run total divides all reported hits by all reported cacheable tasks, including jobs outside the short CLI listing. This measures compilation reuse. It does not measure package downloads or GitHub Actions cache restores.
+
+Each runner keeps its own compiler cache. Dashboard builds, dashboard workflows and GitHub Actions jobs for the same recognized GitHub repository can reuse compiler output across checkouts on that Mac. For a repository without a recognized GitHub ID, the runner maps checkout paths inside a cache specific to the dashboard and local Git repository. Moving a build between runner Macs does not copy cached output.
 
 Source mapping changes the paths in debug information, coverage, `#filePath` and `__FILE__`. For a test that opens a source fixture, pass `--test-source-root-variable MY_SOURCE_ROOT` and read that variable in the test. To preserve real paths, use `--no-map-source-directory` and omit explicit prefix mappings. For a standalone local operation, select a cache with `--compilation-cache <directory>`.
 

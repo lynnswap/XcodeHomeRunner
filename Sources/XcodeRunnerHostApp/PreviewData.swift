@@ -198,6 +198,7 @@ enum HostPreview {
                 run.state = index == 4 ? .running : (index == 2 ? .failed : .succeeded)
                 if index < 4 {
                     run.exitCode = index == 2 ? 65 : 0
+                    run.compilationCache = .init(hits: [0, 119, 87, 243][index], cacheableTasks: 268)
                     run.finishedAt = date.addingTimeInterval(Double(65 + index * 43))
                 }
                 settings.operations.history.begin(run)
