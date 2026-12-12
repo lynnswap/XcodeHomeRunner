@@ -174,6 +174,23 @@ struct HostSettingsBridgeTests {
         #expect(missing["status"] as? [String: [String: String]] == ["notFound": [:]])
         #expect(missing["buildProvenance"] is NSNull)
         #expect(missing["readAt"] == nil && missing["hostState"] == nil && missing["runners"] == nil)
+
+        var dedicated = offline
+        var sampler = RunnerMetricSampler()
+        dedicated.publicVM = PublicRunnerStatus(
+            repositoryID: 7, repository: "owner/Project", state: .running,
+            details: .init(cpuCount: 6, memoryBytes: 12 << 30, volumeFreeBytes: nil, guest: nil,
+                           hostSample: sampler.sample(), isPaused: false, vmCount: 2)
+        )
+        let live = try fields(HostControl.Status.Output(dedicated))
+        #expect(live["status"] as? [String: [String: String]] == ["online": [:]])
+        let vm = try #require(live["publicVM"] as? [String: Any])
+        #expect((vm["details"] as? [String: Any])?["vmCount"] as? Int == 2)
+        #expect(live["buildProvenance"] is NSNull && live["runners"] == nil)
+        dedicated.publicVM?.state = .offline
+        let expired = try fields(HostControl.Status.Output(dedicated))
+        #expect(expired["status"] as? [String: [String: String]] == ["notFound": [:]])
+        #expect(expired["publicVM"] != nil && expired["isPaused"] == nil)
     }
 
     @Test func commandsConnectTheHostToGitHub() async throws {

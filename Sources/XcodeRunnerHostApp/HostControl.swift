@@ -532,7 +532,7 @@ struct HostControl: AsyncParsableCommand {
             }
 
             private enum CodingKeys: String, CodingKey {
-                case id, name, status, readAt, buildProvenance
+                case id, name, status, readAt, buildProvenance, publicVM
                 case runnerSlots, resourceSample, supportsActivityHistory, additionalPoolStatus, hostState, isPaused
                 case runnerLabels, environmentLabels, runners, runnerScanError, poolStatus, hasLoadedPoolStatus
                 case poolError, simulatorPoolError, configurationCleanupError
@@ -547,6 +547,13 @@ struct HostControl: AsyncParsableCommand {
                 if let mac {
                     try container.encode(mac.id, forKey: .id)
                     try container.encode(mac.name, forKey: .name)
+                    if let vm = mac.publicVM {
+                        // The native listener is deliberately absent on a dedicated VM host.
+                        try container.encode(vm.state == .offline ? mac.status : .online, forKey: .status)
+                        try container.encode(vm, forKey: .publicVM)
+                        try container.encodeNil(forKey: .buildProvenance)
+                        return
+                    }
                     try container.encode(mac.status, forKey: .status)
                     try container.encodeIfPresent(mac.readAt, forKey: .readAt)
                 }
