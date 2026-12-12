@@ -1209,6 +1209,31 @@ struct HostPairingTests {
             #expect(pane.publicVM?.state == state)
             #expect(pane.report == nil && !pane.showsSave && !pane.canRemove)
         }
+        #expect(pane.publicVM?.details == nil)
+        var sampler = RunnerMetricSampler()
+        let first = sampler.sample()
+        let latest = sampler.sample()
+        let usage = try #require(CompilationCacheUsage(hits: 19, cacheableTasks: 21))
+        let details = PublicRunnerStatus.Details(
+            cpuCount: 6, memoryBytes: 12 * 1024 * 1024 * 1024, volumeFreeBytes: 50_000_000_000,
+            guest: .init(macOS: "27.2.1", xcode: "27.3", preflight: usage), hostSample: latest
+        )
+        let update = HostLinkRequest.publicRunnerReport(
+            repositoryID: repository.id, state: .running, details: details, activity: [first, latest]
+        )
+        guard case .completed = try await HostLink.send(update, to: endpoint, key: mac.pairing.symmetricKey, identity: mac.id.uuidString) else {
+            Issue.record("The manager did not accept public runner metrics.")
+            return
+        }
+        await dashboard.checkStatus(of: shown.id, at: hostEndpoint)
+        #expect(pane.publicVM?.details == details)
+        #expect(pane.resourceHistory.samples == [latest])
+        #expect(try await managed.readActivity(of: mac.id, after: first.clock) == [latest])
+        let activity = Task { await pane.watchActivity() }
+        defer { activity.cancel() }
+        try await waitUntil { pane.resourceHistory.samples == [first, latest] }
+        activity.cancel()
+        await activity.value
         let hostModel = HostWindowModel(settings: host)
         #expect(hostModel.sidebarGroups.last?.title == "Public Runners")
         #expect(hostModel.sidebarGroups.last?.rows.map(\.title) == [mac.name])

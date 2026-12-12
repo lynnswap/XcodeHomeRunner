@@ -10,6 +10,8 @@ import XcodeRunnerHostSupport
 @available(macOS 27, *)
 @MainActor final class VMImage {
     let root: URL
+    let cpuCount = min(6, VZVirtualMachineConfiguration.maximumAllowedCPUCount)
+    let memoryBytes = min(12 * 1024 * 1024 * 1024, VZVirtualMachineConfiguration.maximumAllowedMemorySize)
     let system: URL
     let cache: URL
     private let auxiliary: URL
@@ -97,8 +99,8 @@ import XcodeRunnerHostSupport
         let configuration = VZVirtualMachineConfiguration()
         configuration.platform = platform
         configuration.bootLoader = VZMacOSBootLoader()
-        configuration.cpuCount = min(6, VZVirtualMachineConfiguration.maximumAllowedCPUCount)
-        configuration.memorySize = min(12 * 1024 * 1024 * 1024, VZVirtualMachineConfiguration.maximumAllowedMemorySize)
+        configuration.cpuCount = cpuCount
+        configuration.memorySize = memoryBytes
         let gpu = VZMacGraphicsDeviceConfiguration()
         gpu.displays = [VZMacGraphicsDisplayConfiguration(widthInPixels: 1600, heightInPixels: 1000, pixelsPerInch: 110)]
         configuration.graphicsDevices = [gpu]
@@ -167,7 +169,7 @@ import XcodeRunnerHostSupport
     func verify() async throws {
         for task in [VMTask.writeMarkers, .checkIsolation] {
             try await withGuest { wire, listener in
-                guard let ready = listener.preflight, ready.hits > 0 else { throw HostSettingsError("Xcode did not reuse the trusted cache.") }
+                guard let ready = listener.guest?.preflight, ready.hits > 0 else { throw HostSettingsError("Xcode did not reuse the trusted cache.") }
                 try await wire.send(task)
                 let usage = try await wire.result()
                 print("\(task) passed with \(usage.summary) cache hits.")
@@ -217,7 +219,7 @@ import XcodeRunnerHostSupport
                 listener.attach(to: device, allowsHTTPS: allowsHTTPS)
                 let wire = try await listener.ready(on: machine)
                 if case .validating = cacheSource {
-                    guard let ready = listener.preflight, ready.hits > 0 else {
+                    guard let ready = listener.guest?.preflight, ready.hits > 0 else {
                         throw HostSettingsError("Xcode did not reuse the trusted cache.")
                     }
                 }

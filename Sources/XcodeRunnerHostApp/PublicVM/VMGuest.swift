@@ -85,7 +85,9 @@ enum VMGuest {
             }
             try execute(runner, ["pool", "configure", "--pool-directory", home.appending(path: "pool").path, "--maximum-concurrent-jobs", "1"])
             let warm = try build(changed: false)
-            try await wire.send(VMReport(usage: warm))
+            let version = ProcessInfo.processInfo.operatingSystemVersion
+            let xcode = Bundle(url: URL(filePath: "/Applications/Xcode.app"))?.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+            try await wire.send(VMReport(usage: warm, macOS: "\(version.majorVersion).\(version.minorVersion).\(version.patchVersion)", xcode: xcode))
             let job = try await wire.receive(VMTask.self, timeout: nil)
             switch job {
             case .sealCache:

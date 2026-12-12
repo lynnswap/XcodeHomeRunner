@@ -133,10 +133,27 @@ struct RunnerSlots: Codable, Equatable, Sendable {
 /// A dedicated public service reports over its pairing. It has no native job slots or editable host settings.
 struct PublicRunnerStatus: Codable, Equatable, Sendable {
     static let label = "xcode-runnerkit-public"
+    static let jobLimit = 1
 
     let repositoryID: Int
     let repository: String?
     var state: RunnerServiceState
+    var details: Details?
+
+    struct Details: Codable, Equatable, Sendable {
+        let cpuCount: Int
+        let memoryBytes: UInt64
+        let volumeFreeBytes: Int64?
+        let guest: Guest?
+        let hostSample: RunnerMetricSample
+    }
+
+    /// Captured by the trusted guest during preflight, before a workflow enters the VM.
+    struct Guest: Codable, Equatable, Sendable {
+        let macOS: String?
+        let xcode: String?
+        let preflight: CompilationCacheUsage
+    }
 
     var repositoryTitle: String { repository ?? "Repository \(repositoryID)" }
 }
