@@ -279,11 +279,11 @@ struct GitHubClientTests {
         #expect(await transport.requests.last?.httpMethod == "DELETE")
     }
 
-    enum GuestCompletion: CaseIterable { case recovered, recoveredWithoutRunner, differentPickup, assignedBeforeHook, delayedAssignment, requestOnly, mixed }
+    enum GuestCompletion: CaseIterable { case recovered, recoveredWithoutRunner, batched, differentPickup, assignedBeforeHook, delayedAssignment, requestOnly, mixed }
 
     @MainActor @Test(arguments: GuestCompletion.allCases) func gitHubCompletionRetiresAnUnresponsiveGuest(_ scenario: GuestCompletion) async throws {
         let cleanupFails = scenario == .differentPickup
-        let recovered = scenario == .recovered || scenario == .recoveredWithoutRunner
+        let recovered = [.recovered, .recoveredWithoutRunner, .batched].contains(scenario)
         let (started, launch) = AsyncStream<Void>.makeStream()
         let sets = "/_apis/runtime/runnerscalesets"
         let job = UUID().uuidString
@@ -306,6 +306,9 @@ struct GitHubClientTests {
             assignment = #"[{"messageType":"JobStarted","runnerRequestId":7}]"#
             event = scenario == .requestOnly ? #"[{"messageType":"JobCompleted","runnerRequestId":7}]"#
                 : #"[{"messageType":"JobCompleted","runnerRequestId":0,"jobId":"\#(previous)"}]"#
+        case .batched:
+            assignment = "[]"
+            event = #"[{"messageType":"JobAssigned","runnerRequestId":77},{"messageType":"JobStarted","runnerRequestId":77},{"messageType":"JobCompleted","runnerRequestId":77}]"#
         case .recoveredWithoutRunner:
             assignment = #"[{"messageType":"JobAssigned","runnerRequestId":77}]"#
             event = #"[{"messageType":"JobStarted","runnerRequestId":77},{"messageType":"JobCompleted","runnerRequestId":77}]"#

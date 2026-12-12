@@ -608,7 +608,13 @@ package struct GitHubRunnerScaleSet: Sendable {
                     if let id = event.runnerId {
                         guard id == runnerID else { continue }
                     } else {
-                        // A matching start confirms pickup in this single-worker session.
+                        // A completed assignment cannot trigger admission, but may identify a start
+                        // batched with its completion when recovering a session from a count alone.
+                        if workerJob.isEmpty, pending.isEmpty, let candidate = events.first(where: {
+                            $0.messageType == "JobAssigned" && $0.runnerId == nil && identity.matches(JobIdentity($0))
+                        }) {
+                            pending = JobIdentity(candidate)
+                        }
                         guard (workerJob.isEmpty ? pending : workerJob).matches(identity) else { continue }
                     }
                     if !identity.isEmpty {
