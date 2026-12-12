@@ -1373,6 +1373,56 @@ struct HostPairingTests {
         }
     }
 
+    @Test func dashboardJobsRunFromTheSelectedCheckoutAndKeepTheirLocalFiles() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (host, _, shown, endpoint, directory) = try await hostAndCheckout(at: root)
+        try await host.pool.configure(maximumConcurrentJobs: 1)
+        let installation = HostInstallation(homeDirectory: root.appending(path: "Dashboard"))
+        let source = directory.appending(path: "App/Package.swift")
+        try Data().write(to: source)
+        let plan = RunPlan(source: source, scheme: "App")
+        let ignore = source.deletingLastPathComponent().appending(path: ".gitignore")
+        try Data("Package.swift\n".utf8).write(to: ignore)
+        let checkout = try await Checkout.containing(source.deletingLastPathComponent())
+        await #expect(throws: RemoteOperationFailure.self) { try await checkout.requireBuildSource(source) }
+        try FileManager.default.removeItem(at: ignore)
+        let job = DashboardJob(plan: plan, host: shown)
+        job.start(installation: installation, endpoint: { _ in endpoint })
+        await job.task?.value
+        #expect(job.exitCode == 3)
+        #expect(job.output.contains("--package=. --scheme=App --destination=platform=macOS"))
+        #expect(await host.operations.history.report().runs.first?.id == job.id)
+        let file = LocalRun.file(for: job.id, in: installation)
+        let local = try JSONDecoder().decode(LocalRun.self, from: Data(contentsOf: file))
+        let folder = try #require(local.folders?.first)
+        try Data("error: Missing package dependency\n".utf8).write(to: folder.appending(path: "xcodebuild.log"))
+        let result = try await ResultFolderView.contents(of: folder, failed: true)
+        #expect(result.issues == ["error: Missing package dependency"])
+        #expect(result.files.map(\.lastPathComponent).sorted() == ["Results.xcresult", "xcodebuild.log"])
+        var again = try #require(local.plan)
+        #expect(again.source == source)
+        again.action = .test
+        again.onlyTesting = "AppTests"
+        let store = MemorySecretStore()
+        try store.write(JSONEncoder().encode([shown]))
+        let pairing = PairedMacs(store: store, name: "Dashboard", role: .dashboard, browses: false)
+        let test = pairing.dashboardJobs.submit(again, to: shown, installation: installation, endpoint: { _ in endpoint })
+        defer { test.stop() }
+        try await waitUntil { test.output.contains("started") }
+        #expect(test.output.contains("-only-testing:AppTests"))
+        store.remove()
+        pairing.reload()
+        await pairing.shutDown()
+        #expect(pairing.dashboardJobs.jobs.isEmpty)
+        #expect(test.task == nil)
+        try await waitUntil { try await host.pool.status()?.activeJobCount == 0 }
+        #expect(test.status == "Stopped")
+        let stopped = try Data(contentsOf: LocalRun.file(for: test.id, in: installation))
+        #expect(try JSONDecoder().decode(LocalRun.self, from: stopped).plan?.onlyTesting == "AppTests")
+        await host.management.shutDown()
+    }
+
     @Test func aRepeatedRunSendsSourceButLeavesDownloadedResultsOnTheDashboard() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         let output = root.appending(path: "XcodeRunnerOutput")
@@ -1380,12 +1430,23 @@ struct HostPairingTests {
         try FileManager.default.createDirectory(at: job, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         try git("init", "--quiet", in: root)
+        let nested = root.appending(path: "App/XcodeRunnerOutput/" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        try Data().write(to: nested.appending(path: "xcodebuild.log"))
+        let manifest = nested.appending(path: "Package.swift")
+        try Data().write(to: manifest)
         for name in ["workflow.log", "tracked.txt"] { try Data().write(to: job.appending(path: name)) }
         try git("add", "*.txt", in: root)
-        try Data().write(to: root.appending(path: "new.swift"))
+        let link = root.appending(path: UUID().uuidString)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: job)
+        let sources = root.appending(path: ".results-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: sources, withIntermediateDirectories: false)
+        try Data().write(to: sources.appending(path: "new.swift"))
         let checkout = try await Checkout.containing(root)
         let files = try await checkout.files(excludingResultsIn: output)
-        #expect(Set(files) == ["new.swift", "XcodeRunnerOutput/" + job.lastPathComponent + "/tracked.txt"])
+        let insideResults = try await Checkout.containing(nested)
+        await #expect(throws: RemoteOperationFailure.self) { try await insideResults.requireBuildSource(manifest) }
+        #expect(Set(files) == [link.lastPathComponent, sources.lastPathComponent + "/new.swift", "XcodeRunnerOutput/" + job.lastPathComponent + "/tracked.txt"])
     }
 
     @Test func checkoutAddsOnlyTheSelectedIgnoredPaths() async throws {
@@ -1481,17 +1542,23 @@ struct HostPairingTests {
         #expect(failure?.localizedDescription.contains("--include-path does not exist") == true)
     }
 
-    @Test func compactWorkflowOutputKeepsTheFailedStepInALargeMatrix() throws {
+    @Test func compactWorkflowOutputKeepsTheFailedStepInALargeMatrix() async throws {
         let folder = URL.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
         let successes = (1...20).map { WorkflowSummary.Job(name: "Build \($0)", status: "success") }
         let failure = WorkflowSummary.Job(name: "Test", status: "failure", step: "Run tests", logLine: 50)
-        let full = WorkflowSummary(status: "failed", runner: "Runner", jobs: successes + [failure])
+        let allowed = WorkflowSummary.Job(name: "Experiment", status: "failure", allowedFailure: true)
+        let full = WorkflowSummary(status: "failed", runner: "Runner", jobs: successes + [failure, allowed])
         try JSONEncoder().encode(full).write(to: folder.appending(path: "summary.json"))
         let json = try WorkflowSummary.report(in: folder, format: .json, exitCode: 1)
         let report = try JSONDecoder().decode(WorkflowSummary.self, from: json)
-        #expect(report.jobCount == 21)
+        let result = try await ResultFolderView.contents(of: folder, failed: true)
+        #expect(result.issues == ["Test · Run tests"])
+        let skipped = WorkflowSummary(status: "skipped", runner: "Runner", jobs: [.init(name: "Test", status: "skipped")])
+        try JSONEncoder().encode(skipped).write(to: folder.appending(path: "summary.json"))
+        #expect(try await ResultFolderView.contents(of: folder, failed: false).workflow == "skipped")
+        #expect(report.jobCount == 22)
         #expect(report.jobs.count == 12)
         #expect(report.jobs.first?.step == "Run tests")
         #expect(report.jobs.first?.logLine == 50)
@@ -1524,6 +1591,7 @@ struct HostPairingTests {
 
         let pairing = HostPairing(id: UUID(), name: "Manager", key: Data(repeating: 1, count: 32))
         let mac = PairedMac(pairing: pairing, hostID: UUID())
+        let expectedMode = Mutex(WorkflowOutput.json)
         let acknowledgedResults = DispatchSemaphore(value: 0)
         let (server, endpoint) = try await listener(key: pairing.symmetricKey, identity: pairing.id.uuidString,
                                                     version: RemoteOperation.keepaliveVersion) { request, reply, next in
@@ -1537,7 +1605,7 @@ struct HostPairingTests {
                 _ = try await next()
                 return
             }
-            guard case .operation(.workflow(let operation, dispatch: true)) = request, operation.workflow?.output == .json else {
+            guard case .operation(.workflow(let operation, dispatch: true)) = request, operation.workflow?.output == expectedMode.withLock({ $0 }) else {
                 throw HostLinkError.unexpectedReply
             }
             #expect(operation.submissionHold == nil)
@@ -1578,6 +1646,15 @@ struct HostPairingTests {
         let report = try JSONDecoder().decode(WorkflowSummary.self, from: Data(output.text.utf8))
         #expect(report.status == "passed")
         #expect(report.jobs.map(\.name) == ["Test"])
+        if !connectionClosesAfterResults {
+            expectedMode.withLock { $0 = .concise }
+            let plan = RunPlan(action: .workflow, source: directory.appending(path: "ci.yml"), event: "push")
+            let run = DashboardJob(plan: plan, host: mac)
+            run.start(installation: .init(homeDirectory: root), endpoint: { _ in endpoint })
+            await run.task?.value
+            #expect(run.exitCode == 0)
+            #expect(run.output.contains("Workflow passed on Runner"))
+        }
     }
 
     @Test func aDashboardRunsAJobRestrictedToSameRepositoryPullRequests() async throws {
@@ -1720,6 +1797,13 @@ struct HostPairingTests {
         """#
         try Data(caller.utf8).write(to: root.appending(path: "ci.yml"))
         let checkout = try await Checkout.containing(directory)
+        let result = directory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: result, withIntermediateDirectories: false)
+        try Data().write(to: result.appending(path: "workflow.log"))
+        try Data(shared.utf8).write(to: result.appending(path: "ci.yml"))
+        await #expect(throws: RemoteOperationFailure.self) {
+            try await checkout.workflow(file: result.lastPathComponent + "/ci.yml", event: "push")
+        }
         let workflow = try await checkout.workflow(file: "../ci.yml", event: "push")
         #expect(workflow.file == "ci.yml")
         #expect(workflow.repository == "owner/project")
@@ -2556,7 +2640,7 @@ struct HostPairingTests {
             while true {
                 switch try await link.receive() {
                 case .operation(.output): continue
-                case .operation(.exited(3)):
+                case .operation(.exited(3, _)):
                     let pid = try #require(Int32(String(contentsOf: detachedPID, encoding: .utf8)))
                     if invalidResults {
                         guard case .refused(let reason) = try await link.receive(), reason.contains("Invalid.xcresult") else {

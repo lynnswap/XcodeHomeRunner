@@ -666,6 +666,17 @@ final class RemoteOperations {
     }
 
     /// Runs the command in the checkout and sends its output, its exit status, and its log and result bundles.
+    // This optional metadata must not delay the exit event until result validation succeeds.
+    private nonisolated static func workflowWasSkipped(in output: URL) throws -> Bool? {
+        let jobs = try FileManager.default.contentsOfDirectory(at: output, includingPropertiesForKeys: nil)
+        guard jobs.count == 1, let job = jobs.first else { return nil }
+        try RemoteOperation.requireResultType(.typeDirectory, at: job)
+        let summary = job.appending(component: "summary.json")
+        try RemoteOperation.requireResultType(.typeRegular, at: summary)
+        struct Outcome: Decodable { let status: String }
+        return try JSONDecoder().decode(Outcome.self, from: Data(contentsOf: summary)).status == "skipped"
+    }
+
     @concurrent private nonisolated static func execute(
         _ operation: RemoteOperation, in checkout: URL, output: URL, tool: URL, arguments: [String], environment: [String: String], slot: Int32?,
         lease: Int32, runner: String, processes: OperationProcesses, reply: @escaping @Sendable (HostLinkReply) async throws -> Void
@@ -711,7 +722,8 @@ final class RemoteOperations {
         case .exited(let code): code
         case .signaled(let signal): 128 + signal
         }
-        try await send(.exited(status))
+        let skipped = operation.workflow != nil && status == 0 ? try? workflowWasSkipped(in: output) : nil
+        try await send(.exited(status, workflowSkipped: skipped))
         // The tool keeps each operation's log and result bundles in a folder that it names, beside its build products.
         var results: [String] = []
         for job in try FileManager.default.contentsOfDirectory(atPath: output.path(percentEncoded: false)) {

@@ -86,25 +86,7 @@ struct Checkout: Equatable, Sendable {
     /// The files that Git tracks or would add, together with any paths explicitly selected for transfer.
     /// The result includes files from nested repositories and is relative to `root`.
     func files(including paths: [String] = [], excludingResultsIn destination: URL? = nil) async throws -> [String] {
-        var excluded = Set<String>()
-        if let destination {
-            let base = root.resolvingSymlinksInPath().standardizedFileURL.pathComponents
-            let output = destination.resolvingSymlinksInPath().standardizedFileURL.pathComponents
-            if output.starts(with: base) {
-                let relative = output.dropFirst(base.count)
-                let prefix = relative.isEmpty ? "" : relative.joined(separator: "/") + "/"
-                let items: [String]
-                do { items = try FileManager.default.contentsOfDirectory(atPath: destination.path) }
-                catch let error as CocoaError where error.code == .fileReadNoSuchFile { items = [] }
-                for name in items where UUID(uuidString: name) != nil {
-                    let job = destination.appending(component: name)
-                    if ["workflow.log", "xcodebuild.log"].contains(where: { FileManager.default.fileExists(atPath: job.appending(component: $0).path) }) {
-                        excluded.insert(prefix + name)
-                    }
-                }
-            }
-        }
-        let files = try await Self.files(in: root, under: "", excluding: excluded)
+        let files = try await Self.files(in: root, under: "")
         guard !paths.isEmpty else { return files }
         let selections = try includedItems(paths, excludingResultsIn: destination)
         var additionalFiles = Set<String>()
@@ -263,18 +245,46 @@ struct Checkout: Equatable, Sendable {
         return missing.reversed().reduce(ancestor.resolvingSymlinksInPath()) { $0.appending(component: $1) }
     }
 
-    private static func files(in repository: URL, under prefix: String, excluding: Set<String>) async throws -> [String] {
-        let listed = try await git(["ls-files", "-t", "-z", "--cached", "--others", "--exclude-standard"], in: repository)
+    private static func files(in repository: URL, under prefix: String, selecting paths: [String] = []) async throws -> [String] {
+        var arguments = ["--literal-pathspecs", "ls-files", "-t", "-z", "--cached", "--others", "--exclude-standard"]
+        if !paths.isEmpty { arguments += ["--"] + paths }
+        let listed = try await git(arguments, in: repository)
         var files: [String] = []
         var seen: Set<String> = []
+        var resultFolders: [String: Bool] = [:]
+        // CLI and dashboard jobs may have used different working directories and output paths.
+        func isResult(_ path: String) -> Bool {
+            guard path.utf8.count >= 36 else { return false }
+            for component in path.split(separator: "/") where component.utf8.count >= 36 {
+                let folder = String(path[..<component.endIndex])
+                if component.hasPrefix(".results-"), UUID(uuidString: String(component.dropFirst(".results-".count))) != nil {
+                    let staging = repository.appending(path: folder)
+                    if ["results.tar", "payload"].contains(where: {
+                        FileManager.default.fileExists(atPath: staging.appending(component: $0).path)
+                    }) { return true }
+                }
+                guard UUID(uuidString: String(component)) != nil else { continue }
+                if resultFolders[folder] == nil {
+                    let url = repository.appending(path: folder)
+                    resultFolders[folder] = ["workflow.log", "xcodebuild.log"].contains {
+                        FileManager.default.fileExists(atPath: url.appending(component: $0).path)
+                    }
+                }
+                if resultFolders[folder] == true { return true }
+            }
+            return false
+        }
         for entry in listed.split(separator: "\0") {
             // Git lists a repository that it does not track with a trailing slash.
             var path = String(entry.dropFirst(2))
+            if entry.hasPrefix("? ") {
+                // Git appends a slash to untracked repositories. Otherwise a UUID-named leaf can be a link.
+                let candidate = (path as NSString).deletingLastPathComponent
+                if isResult(path.hasSuffix("/") ? path : candidate) { continue }
+            }
             while path.hasSuffix("/") { path.removeLast() }
             // An unmerged file is listed once for each version.
             guard seen.insert(path).inserted else { continue }
-            let relative = prefix + path
-            if entry.hasPrefix("? "), excluding.contains(where: { relative == $0 || relative.hasPrefix($0 + "/") }) { continue }
             let url = repository.appending(path: path)
             // A link is sent as a link, and a file deleted from the working tree is not sent.
             guard let type = try? FileManager.default.attributesOfItem(atPath: url.path(percentEncoded: false))[.type]
@@ -282,7 +292,7 @@ struct Checkout: Equatable, Sendable {
             if type == .typeDirectory {
                 // A submodule that is not checked out is an empty folder.
                 guard FileManager.default.fileExists(atPath: url.appending(path: ".git").path(percentEncoded: false)) else { continue }
-                files += try await Self.files(in: url, under: prefix + path + "/", excluding: excluding)
+                files += try await Self.files(in: url, under: prefix + path + "/")
             } else {
                 files.append(prefix + path)
             }
@@ -325,12 +335,10 @@ struct Checkout: Equatable, Sendable {
         if base.isEmpty && event.hasPrefix("pull_request") {
             throw RemoteOperationFailure("Specify the pull request target with --base when origin has no default branch.")
         }
-        let definition = try String(contentsOf: url, encoding: .utf8)
         let file = String(url.path(percentEncoded: false).dropFirst(prefix.count))
-        let listed = try await Self.git(["--literal-pathspecs", "ls-files", "-z", "--cached", "--others",
-                                         "--exclude-standard", "--", file, ".github/workflows"], in: root)
-        let allowed = listed.split(separator: "\0").map(String.init)
+        let allowed = try await Self.files(in: root, under: "", selecting: [file, ".github/workflows"])
         guard allowed.contains(file) else { throw RemoteOperationFailure("The selected workflow is excluded from the checkout.") }
+        let definition = try String(contentsOf: url, encoding: .utf8)
         // Reusable workflow references are literal job.uses strings. Ship only their transitive definitions.
         let references = try await Subprocess.run(.path("/usr/bin/ruby"), arguments: .init(["-ryaml", "-rjson", "-e", #"""
             root, entry = ARGV
@@ -395,6 +403,19 @@ struct Checkout: Equatable, Sendable {
             file: file, event: event, repository: repository,
             sha: sha, ref: ref, base: base, definition: definition, localWorkflows: localWorkflows, workloadLabel: workload.rawValue
         )
+    }
+
+    func requireBuildSource(_ source: URL) async throws {
+        let file = switch source.pathExtension {
+        case "xcworkspace": source.lastPathComponent + "/contents.xcworkspacedata"
+        case "xcodeproj": source.lastPathComponent + "/project.pbxproj"
+        default: source.lastPathComponent
+        }
+        let path = directory.isEmpty ? file : directory + "/" + file
+        let listed = try await Self.files(in: root, under: "", selecting: [path])
+        guard listed.contains(path) else {
+            throw RemoteOperationFailure("The checkout does not include \(file). If Git ignores it, run xcode-runner with --include-path from Terminal.")
+        }
     }
 
     private static func git(_ arguments: [String], in directory: URL) async throws -> String {
@@ -490,7 +511,11 @@ final class RemoteOperationProgress: Sendable {
     private let currentStage = Mutex<(stage: Stage, startedAt: ContinuousClock.Instant)?>(nil)
     private let write: @Sendable (String) -> Void
 
-    init(write: @escaping @Sendable (String) -> Void) {
+    enum ResultStage: Sendable { case receiving, unpacking }
+    let resultStage: @MainActor @Sendable (ResultStage) -> Void
+
+    init(resultStage: @escaping @MainActor @Sendable (RemoteOperationProgress.ResultStage) -> Void = { _ in }, write: @escaping @Sendable (String) -> Void) {
+        self.resultStage = resultStage
         self.write = write
     }
 
@@ -863,6 +888,7 @@ enum RemoteOperationClient {
         outputDirectory: URL, automatic: Bool = false, submission: RemoteOperation.Submission? = nil, allowRuntimeDownload: Bool = false, version: Int = HostLink.version,
         hold: SubmissionHold? = nil, progress: RemoteOperationProgress? = nil, includePaths: [String] = [],
         warning: @escaping @Sendable (String) -> Void = { _ in },
+        received: @escaping @Sendable ([URL]) throws -> Void = { _ in },
         output: @escaping @Sendable (Data) throws -> Void
     ) async throws -> Int32 {
         try await hold?.check()
@@ -894,7 +920,9 @@ enum RemoteOperationClient {
                     completedTransfer.withLock { $0 = received }
                     return received
                 }
-                try? await exchange.send(.operation(.received))
+                try? await HostLink.within(HostLink.requestTimeout) {
+                    try await exchange.send(.operation(.received))
+                }
                 return received
             }
         } catch {
@@ -916,6 +944,8 @@ enum RemoteOperationClient {
         if let folder = results.archiveFolder {
             folders = try await unpackResults(in: folder, into: outputDirectory, rewriter: results.rewriter, workflow: workflow != nil)
         }
+        do { try received(folders) }
+        catch { warning("Could not index local results for the dashboard. \(error.localizedDescription)") }
         if let workflow {
             guard let folder = folders.first, folders.count == 1 else {
                 throw RemoteOperationFailure("No workflow results were received. " + String(decoding: results.diagnostic, as: UTF8.self))
@@ -967,7 +997,8 @@ enum RemoteOperationClient {
                     if workflow?.output == .json {
                         diagnostic = (diagnostic + bytes).suffix(2048)
                     } else { try output(bytes) }
-                case .operation(.exited(let code)):
+                case .operation(.exited(let code, _)):
+                    await progress?.resultStage(.receiving)
                     let remaining = rewriter.finish()
                     if workflow?.output == .json { diagnostic = (diagnostic + remaining).suffix(2048) }
                     else { try output(remaining) }
@@ -987,6 +1018,7 @@ enum RemoteOperationClient {
                 case .operation(.finished(let cleanupWarning)):
                     guard let status else { throw HostLinkError.unexpectedReply }
                     try results?.handle?.close()
+                    await progress?.resultStage(.unpacking)
                     return ReceivedResults(status: status, archiveFolder: results?.folder, rewriter: rewriter, diagnostic: diagnostic,
                                            cleanupWarning: cleanupWarning)
                 case let reply:
@@ -1024,8 +1056,16 @@ enum RemoteOperationClient {
                 throw RemoteOperationFailure("Pair a host in XcodeHomeRunner to run this checkout, or pass --local.")
             }
             let checkout = try await Checkout.containing(.currentDirectory())
+            let id = HostRun.ID(dashboard: host.id, submission: UUID())
+            let file = LocalRun.file(for: id, in: installation)
             return try await run(
                 command, in: checkout, host: host, outputDirectory: outputDirectory, includePaths: includePaths, endpoint: find,
+                submissionID: id.submission, received: { folders in
+                    try LocalRun(folders: folders, plan: nil).save(to: file)
+                    DistributedNotificationCenter.default().postNotificationName(
+                        LocalRun.indexed, object: nil, userInfo: nil, deliverImmediately: true
+                    )
+                },
                 progress: terminal.writeProgress, output: terminal.writeStdout
             )
         } catch {
@@ -1046,17 +1086,21 @@ enum RemoteOperationClient {
     static func run(
         _ command: [String], in checkout: Checkout, host: PairedMac, outputDirectory: URL, includePaths: [String] = [],
         endpoint: @Sendable (PairedMac) async throws -> NWEndpoint, dispatchRetryTimeout: Duration = RemoteOperation.keepaliveTimeout,
+        submissionID: UUID = UUID(),
+        resultStage: @escaping @MainActor @Sendable (RemoteOperationProgress.ResultStage) -> Void = { _ in },
+        received: @escaping @Sendable ([URL]) throws -> Void = { _ in },
         progress: @escaping @Sendable (String) -> Void = { _ in },
         output: @escaping @Sendable (Data) throws -> Void
     ) async throws -> Int32 {
         try checkout.validateIncludedPaths(includePaths, excludingResultsIn: outputDirectory)
-        let reporter = RemoteOperationProgress(write: progress)
+        let reporter = RemoteOperationProgress(resultStage: resultStage, write: progress)
         reporter.show(.connecting(host.name))
         return try await withThrowingTaskGroup(of: Void.self) { group in
             group.addTask { await reporter.reportElapsedTime() }
             defer { group.cancelAll() }
             return try await run(command, in: checkout, host: host, outputDirectory: outputDirectory, endpoint: endpoint,
-                                 dispatchRetryTimeout: dispatchRetryTimeout, reporter: reporter, includePaths: includePaths, output: output)
+                                 dispatchRetryTimeout: dispatchRetryTimeout, reporter: reporter, includePaths: includePaths,
+                                 submissionID: submissionID, received: received, output: output)
         }
     }
 
@@ -1066,9 +1110,11 @@ enum RemoteOperationClient {
         dispatchRetryTimeout: Duration,
         reporter: RemoteOperationProgress,
         includePaths: [String],
+        submissionID: UUID,
+        received: @escaping @Sendable ([URL]) throws -> Void,
         output: @escaping @Sendable (Data) throws -> Void
     ) async throws -> Int32 {
-        let submission = RemoteOperation.Submission(id: UUID(), requestedAt: Date())
+        let submission = RemoteOperation.Submission(id: submissionID, requestedAt: Date())
         let hold = SubmissionHold()
         defer { hold.close() }
         var allowRuntimeDownload = false
@@ -1103,7 +1149,7 @@ enum RemoteOperationClient {
                 return try await run(invocation, in: checkout, on: host, at: address, outputDirectory: outputDirectory,
                                      automatic: true, submission: submission,
                                      allowRuntimeDownload: allowRuntimeDownload, hold: hold, progress: reporter, includePaths: includePaths,
-                                     warning: { reporter.finish("Warning: \($0)") }, output: output)
+                                     warning: { reporter.finish("Warning: \($0)") }, received: received, output: output)
             } catch HostAvailability.needsRuntimeDownload where !allowRuntimeDownload {
                 allowRuntimeDownload = true
             } catch HostAvailability.busy {

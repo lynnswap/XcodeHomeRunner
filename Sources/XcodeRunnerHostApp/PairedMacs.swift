@@ -299,6 +299,7 @@ final class PairedMacs: MacList {
     private let name: String
     /// What this Mac does with the Macs it pairs with.
     let role: PairingRole
+    @ObservationIgnored private(set) lazy var dashboardJobs = DashboardJobs()
     private let browses: Bool
     private let version: Int
     private let openURL: @MainActor (URL) -> Bool
@@ -339,7 +340,7 @@ final class PairedMacs: MacList {
     /// do not answer a message that does.
     private var unversioned: Set<HostPairing.ID> = []
     @ObservationIgnored private var statusChecks: [HostPairing.ID: Task<Void, Never>] = [:]
-    private var isShuttingDown = false
+    private(set) var isShuttingDown = false
     private var browsing: Task<Void, Never>?
     @ObservationIgnored private var currentBrowser: NetworkBrowser<Bonjour>?
     private var pairableBrowsing: Task<Void, Never>?
@@ -523,6 +524,7 @@ final class PairedMacs: MacList {
         pairableBrowsing = nil
         for task in tasks { task.cancel() }
         for update in updates { update.cancel() }
+        if role == .dashboard { await dashboardJobs.shutDown() }
         for task in tasks { await task.value }
         for update in updates { _ = await update.result }
     }
@@ -708,6 +710,7 @@ final class PairedMacs: MacList {
         }
         for mac in saved where settings[mac.id] == nil { settings[mac.id] = PairedMacSettings() }
         macs = saved
+        if role == .dashboard { dashboardJobs.keepJobs(for: dashboardHost) }
         if macs.isEmpty || hasLegacyHosts {
             stopBrowsing()
         } else if browsing == nil {

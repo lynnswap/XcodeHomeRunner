@@ -20,7 +20,7 @@ The dashboard receives `xcodebuild.log` and any `Results.xcresult` in `XcodeRunn
 
 ### Send generated inputs
 
-The dashboard sends tracked edits and unignored new files, including submodule contents. If a build needs an ignored path, generate it first and pass `--include-path Generated/LocalPackage`. Repeat for additional paths inside the checkout. Directory selections include ignored descendants and exclude Git metadata. To send the contents behind a symlink, specify the target path.
+The dashboard sends tracked edits and unignored new files, including submodule contents. It skips untracked files under previous result folders identified by a UUID and a runner log, even if the output directory changes. If a build needs an ignored path, generate it first and pass `--include-path Generated/LocalPackage`. Repeat for additional paths inside the checkout. Explicit directory selections include ignored descendants and any previous results within the selection. They exclude Git metadata. Choose paths that do not overlap the current output directory. To send the contents behind a symlink, specify the target path.
 
 ### Pass a revision or version to the build
 
@@ -30,7 +30,7 @@ A direct build or test on a runner has no Git metadata. If a build script reads 
 
 Open **Runs** on any dashboard paired to the host, or run `xcode-runner host runs`. Add `--json` to read the timestamps, exit code and submission ID in a script.
 
-The managing host keeps active runs and the latest 200 completed submissions in its own run history. It records the project, scheme or workflow, submitting Mac, runner, status and timing. Logs, result bundles, environment values and command lines stay out of the shared history. Jobs still in progress when the host restarts appear as interrupted. Local jobs and GitHub Actions have separate execution paths.
+The managing host keeps active runs and the latest 200 completed submissions in its own run history. It records the project, scheme or workflow, submitting Mac, runner, status and timing. Logs, result bundles, environment values and command lines stay out of the shared history. Jobs still in progress when the host restarts appear as interrupted. Local jobs and GitHub Actions have separate execution paths. When all jobs in a workflow are skipped, updated runners report `workflowSkipped: true` alongside the successful process exit in JSON. The dashboard and text report show **Skipped**.
 
 ### Run locally
 
