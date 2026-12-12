@@ -111,6 +111,52 @@ For example, use `runs-on: [self-hosted, macOS, ARM64, xcode-runnerkit-simulator
 
 Grant the GitHub App **Contents: read** on the dependency repositories, sign in on the managing host with an account that can read them, and use HTTPS package URLs. Jobs can fetch any repository both grants cover. Select **Only select repositories** in the GitHub App installation to limit access.
 
+## Verify an isolated public runner
+
+Use a dedicated Apple silicon Mac with macOS 27 or later. The host and guest need the same build of XcodeHomeRunner. Keep the image on a private local APFS volume. Anyone who can change the template can change every subsequent job.
+
+The host keeps one macOS guest ready after a trusted Xcode build. Each job gets a fresh system disk overlay, auxiliary storage, machine identity and compiler cache overlay. The host stops the VM and discards these writes after one job. The next job waits until the replacement guest has warmed up. No job can publish a cache. The template and cache must contain only material you would publish.
+
+### Prepare the guest
+
+Run these commands from a trusted checkout. Use a macOS 27 or later restore image from Apple, an installed Xcode, the signed app and the [macOS arm64 runner archive](https://github.com/actions/runner/releases/tag/v2.339.0). The script checks the archive against the pinned release digest. The Xcode installation must include everything needed to run macOS tests offline.
+
+```sh
+umask 077
+app="$HOME/Applications/XcodeHomeRunner.app"
+runner="$app/Contents/Helpers/xcode-runner"
+image="$HOME/PublicRunner"
+tools="$HOME/Tools.asif"
+mkdir "$image"
+"$runner" host vm install --image "$image" --restore-image "$HOME/Downloads/Restore.ipsw"
+Scripts/make-public-tools.sh /Applications/Xcode.app "$tools"
+```
+
+The following step **accepts the Xcode license in the guest**. Run it only if you are authorized to do so. Provisioning uses temporary SSH access over a NAT adapter, copies Xcode from the read-only tools disk and installs the guest agent. Jobs have no network adapter or shared folders. If provisioning fails, start again with a new image directory. macOS processes the initial user settings only on first boot.
+
+```sh
+Scripts/provision-public-vm.sh "$image" "$tools" "$app" \
+    "$HOME/Downloads/actions-runner-osx-arm64-2.339.0.tar.gz" --accept-guest-xcode-license
+"$runner" host vm seed --image "$image"
+"$runner" host vm verify --image "$image"
+```
+
+`seed` tests the bundled Swift and C package offline and checks reuse from a second clean guest before publishing the cache. `verify` runs two guests. The first writes to the home and cache directories and edits a source file. The second checks for those markers before building the original source. Each test uses a different checkout and DerivedData directory. Compare the preflight and job hit counts. The denominator includes only tasks that Xcode reports as cacheable.
+
+Both guests check HTTPS access to GitHub and rejection of a loopback tunnel. Verification requires no pairing or GitHub registration. It can run while a native host is paused.
+
+### Accept public jobs
+
+This step registers a live scale set. Until you intend to accept work, stop after verification.
+
+1. Update the manager and the dedicated Mac, then pair them. Select the public repository on the manager and record its numeric ID from `xcode-runner host github status`. Require approval for all external contributors in the repository's Actions settings. Review the workflow **and** the code before approval. Keep signing, deployment, private dependencies and credentials off this runner. Use a read-only workflow token and avoid privileged triggers that check out untrusted code.
+2. Remove independent native services. On the dedicated Mac, set all three native job limits to zero and let existing jobs finish. If the Mac is paused, resume it only after disabling those queues. Disable the native login service with `launchctl disable "gui/$(id -u)/lynnpd.xcodehomerunner"` and stop it with `launchctl bootout "gui/$(id -u)/lynnpd.xcodehomerunner"`. The VM command requires exclusive ownership and refuses a paused installation. Keep the managing host running.
+3. Run `"$runner" host vm serve --image "$image" --repository-id "$id"` in the foreground. The terminal reports preflight cache hits and the repository awaiting work. Use `runs-on: [self-hosted, macOS, ARM64, xcode-runnerkit-public]`. The manager checks visibility and fork approval when granting access and again before dispatch. Only the single-job configuration enters the VM. Use Control-C to stop the service, including any current job. A service error ends the command. Let the service finish removing its scale set before unpairing or deselecting the repository. If cleanup fails, restore access under the same pairing and restart the service before stopping it again.
+
+The guest proxy permits HTTPS CONNECT to selected GitHub endpoints and Actions storage on public IPv4 addresses. Tools must honor the proxy environment. SSH, arbitrary package hosts and direct network access are unavailable. GitHub and Azure storage can still carry job data outside the VM. Treat every file and credential in the guest as accessible to the workflow. See [GitHub's security guidance](https://docs.github.com/en/actions/reference/security/secure-use).
+
+For a build inside a public workflow, pass `--compilation-cache "$XCODE_RUNNER_PUBLIC_CACHE" --map-source-directory --cache-diagnostics` to `xcode-runner`. The seed warms shared toolchain work. Project-specific changes last only for the current job. See [source mapping](CLI.md) for how remapping affects tests that use file paths.
+
 ## Manage a runner
 
 Open **Runners** on the dashboard to see available slots and waiting jobs for each Mac. A disabled queue has a limit of zero. Choose **Runner Settings…** on that Mac to change its Xcode, storage, labels or job limits. To run your first macOS build, give **macOS builds and tests** at least one slot and save the change. Set shared **Build Settings** and **Environment Variables** on the managing host. Hosted `xcode-runner` commands use these defaults. Override them with `--setting` or `--environment`. Use `--developer-directory` or `DEVELOPER_DIR` to override the runner’s Xcode for a job.

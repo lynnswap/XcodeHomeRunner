@@ -720,19 +720,23 @@ extension GitHubHostSettings {
     /// Only the managing host uses its account token. Its runner receives a short-lived registration token.
     func runnerAdmission(repositoryID: Int, access: GitHubRunnerAccess) async throws -> HostLinkReply {
         if let manager = management?.manager {
-            let endpoint = NWEndpoint.service(name: PackageFetch.serviceName(manager.id), type: HostLink.managementService,
-                                              domain: "local.", interface: nil)
-            let reply = try await HostLink.send(.runnerAdmission(repositoryID: repositoryID, access: access),
-                to: endpoint, key: manager.symmetricKey, identity: manager.id.uuidString,
-                timeout: access == .connect || access == .queuedJobs ? PairedMacs.changeTimeout : HostLink.requestTimeout)
-            if case .refused(let reason) = reply { throw HostSettingsError(reason) }
-            if case .queueReadPaused(let retryAfter) = reply {
-                // The manager and runner can have different wall clocks.
-                throw GitHubError.queueReadPaused(until: Date().addingTimeInterval(retryAfter))
-            }
-            return reply
+            return try await Self.requestAdmission(from: manager, repositoryID: repositoryID, access: access)
         }
         return try await authorizeRunner(repositoryID: repositoryID, access: access)
+    }
+
+    static func requestAdmission(from manager: HostPairing, repositoryID: Int, access: GitHubRunnerAccess) async throws -> HostLinkReply {
+        let endpoint = NWEndpoint.service(name: PackageFetch.serviceName(manager.id), type: HostLink.managementService,
+                                          domain: "local.", interface: nil)
+        let reply = try await HostLink.send(.runnerAdmission(repositoryID: repositoryID, access: access),
+            to: endpoint, key: manager.symmetricKey, identity: manager.id.uuidString,
+            timeout: access == .connect || access == .connectPublicVM || access == .queuedJobs ? PairedMacs.changeTimeout : HostLink.requestTimeout)
+        if case .refused(let reason) = reply { throw HostSettingsError(reason) }
+        if case .queueReadPaused(let retryAfter) = reply {
+            // The manager and runner can have different wall clocks.
+            throw GitHubError.queueReadPaused(until: Date().addingTimeInterval(retryAfter))
+        }
+        return reply
     }
 
     func authorizeRunner(repositoryID: Int, access: GitHubRunnerAccess) async throws -> HostLinkReply {
@@ -743,7 +747,10 @@ extension GitHubHostSettings {
         if access == .checkConnection { return .completed }
         if access == .queuedJobs { return try await queueSnapshot(repositoryID: repositoryID, accountID: accountID) }
         let grant = try await authenticated { token in
-            try await client.authorizeJob(in: repositoryID, issueToken: access == .connect, accessToken: token)
+            try await client.authorizeJob(
+                in: repositoryID, issueToken: access == .connect || access == .connectPublicVM,
+                publicVM: access == .connectPublicVM || access == .acceptPublicVMJob, accessToken: token
+            )
         }
         guard account?.id == accountID, configuration.repositories.contains(where: { $0.id == repositoryID }) else {
             throw GitHubError.authenticationChanged

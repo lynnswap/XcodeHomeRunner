@@ -8,11 +8,17 @@ struct Host: AsyncParsableCommand {
         abstract: "Manage the paired host, its runners, and this Mac’s local service.",
         subcommands: [
             Status.self, Runs.self, Runners.self, Runtimes.self, Configure.self, Pause.self, Resume.self, Restart.self, Labels.self, GitHub.self, Pairing.self,
-            Macs.self, Storage.self, BuildService.self, Settings.self, InstallXcode.self,
+            Macs.self, VM.self, Storage.self, BuildService.self, Settings.self, InstallXcode.self,
         ]
     )
 
     // The app has these commands, with the requests that its window sends a host. Their options and help are its own.
+    struct VM: ParsableCommand {
+        static let configuration = CommandConfiguration(commandName: "vm", abstract: "Prepare and verify public runner VMs on Apple silicon with macOS 27 or later.")
+        @Argument(parsing: .captureForPassthrough) var arguments: [String] = []
+        func run() throws { try HostApp.run(["vm"] + arguments) }
+    }
+
     struct Status: ParsableCommand {
         static let configuration = CommandConfiguration(abstract: "Print the host's state, jobs, runners, and settings as JSON.")
         @Argument(parsing: .captureForPassthrough) var arguments: [String] = []

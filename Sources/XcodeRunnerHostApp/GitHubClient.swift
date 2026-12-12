@@ -314,11 +314,25 @@ struct GitHubClient: Sendable {
 
     /// Admission uses the selected repository ID for visibility, fork policy, and the registration token.
     /// Names can be reused after a transfer or rename.
-    func authorizeJob(in repositoryID: Int, issueToken: Bool, accessToken: String) async throws -> GitHubRunnerScaleSet.Grant? {
+    func authorizeJob(in repositoryID: Int, issueToken: Bool, publicVM: Bool = false, accessToken: String) async throws -> GitHubRunnerScaleSet.Grant? {
         let path = "repositories/\(repositoryID)"
         let repository: GitHubRepository = try await api(path: path, accessToken: accessToken, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData)
         guard repository.id == repositoryID else { throw ProvisioningError("The selected GitHub repository changed.") }
-        try await requireNativeRunner(for: repository, path: path, accessToken: accessToken)
+        if publicVM {
+            guard repository.isPrivate == false, repository.visibility == "public" else {
+                throw ProvisioningError("A public VM requires a verified public repository.")
+            }
+            struct Policy: Decodable { let approval_policy: String }
+            let policy: Policy = try await api(
+                path: path + "/actions/permissions/fork-pr-contributor-approval", accessToken: accessToken,
+                cachePolicy: .reloadIgnoringLocalAndRemoteCacheData
+            )
+            guard policy.approval_policy == "all_external_contributors" else {
+                throw ProvisioningError("Require approval for all external contributors on GitHub before serving public jobs.")
+            }
+        } else {
+            try await requireNativeRunner(for: repository, path: path, accessToken: accessToken)
+        }
         guard issueToken else { return nil }
         return .init(repository: repository.fullName, registrationToken: try await registrationToken(path: path, accessToken: accessToken))
     }

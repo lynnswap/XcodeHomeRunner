@@ -14,8 +14,15 @@ struct HostControl: AsyncParsableCommand {
         abstract: "Manage the paired host and its runners, or the local service on an unpaired host Mac.",
         subcommands: [
             Status.self, Runs.self, Runners.self, Runtimes.self, Configure.self, Pause.self, Resume.self, Restart.self, Labels.self, GitHub.self, Pairing.self, Macs.self,
-        ]
+        ] + virtualMachineCommands
     )
+
+    private static var virtualMachineCommands: [any ParsableCommand.Type] {
+        #if arch(arm64)
+        if #available(macOS 27, *) { return [VMCommand.self] }
+        #endif
+        return []
+    }
 
     /// The settings that a Mac's pane saves with Save, for the host on this Mac or on another one.
     /// `xcode-runner host settings` changes the same settings on this Mac, with a catalog of their types.

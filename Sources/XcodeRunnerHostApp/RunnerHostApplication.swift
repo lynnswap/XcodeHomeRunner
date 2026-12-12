@@ -163,7 +163,8 @@ public enum RunnerHostApplication {
                     source.setEventHandler {
                         command.cancel()
                         // A request that the host has not answered does not end with its task.
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { Darwin.exit(128 + number) }
+                        let grace = options.operation.first == "vm" ? 60 : 3
+                        DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(grace)) { Darwin.exit(128 + number) }
                     }
                     source.resume()
                     return source
