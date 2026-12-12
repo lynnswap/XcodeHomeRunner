@@ -1197,12 +1197,15 @@ struct HostPairingTests {
         #expect(try Data(contentsOf: destination.appending(path: "System.asif")) == Data("System.asif".utf8))
         #expect(throws: HostSettingsError.self) { _ = try VMStorage.lock(destination) }
         try maintenance.close()
+        let disposable = destination.appending(path: ".xhr-transient-vm")
+        try files.createDirectory(at: disposable, withIntermediateDirectories: false)
         let recovery = try VMStorage(initial: source, record: interrupted)
         try Data("partial".utf8).write(to: destination.appending(path: "System.asif"), options: .atomic)
         await recovery.moveIfNeeded { (copy: URL, _: FileHandle) async throws in
             #expect(try Data(contentsOf: copy.appending(path: "System.asif")) == Data("System.asif".utf8))
         }
         #expect(recovery.directory.path == destination.path)
+        #expect(!files.fileExists(atPath: disposable.path))
         try resumed.request(root.appending(path: "Failed").path)
         await resumed.moveIfNeeded { _, _ in throw HostSettingsError("Verification failed.") }
         let restarted = try VMStorage(initial: source, record: record)

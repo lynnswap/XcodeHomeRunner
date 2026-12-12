@@ -268,7 +268,15 @@ final class MacPaneModel: PaneSaving {
     private var storageEdit: (target: PublicRunnerChange.Target, path: String)?
     private(set) var savingPublicStorage = false
     private var storageFailure: String?
-    var storageSaveError: String? { storageEdit?.target == publicVM?.target ? storageFailure : nil }
+    var storageSaveError: String? { hasEdits && publicVM?.details?.storage?.pending == nil ? storageFailure : nil }
+
+    func reconcilePublicStorage() {
+        guard let edit = storageEdit, edit.target == publicVM?.target, let storage = publicVM?.details?.storage else { return }
+        if edit.path == storage.directory.path || edit.path == storage.pending?.path {
+            storageEdit = nil
+            storageFailure = nil
+        }
+    }
 
     var publicStoragePath: String {
         if let storageEdit, storageEdit.target == publicVM?.target { return storageEdit.path }

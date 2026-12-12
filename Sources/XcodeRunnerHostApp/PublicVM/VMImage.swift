@@ -189,7 +189,7 @@ import XcodeRunnerHostSupport
         // Clean up an interrupted run only inside an initialized, locked image directory.
         guard files.fileExists(atPath: root.appending(path: "HardwareModel").path),
               files.fileExists(atPath: system.path) else { throw HostSettingsError("Missing macOS template.") }
-        if files.fileExists(atPath: current.path) { try files.removeItem(at: current) }
+        try VMStorage.discardGuest(in: root)
         try files.createDirectory(at: current, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         do {
             let systemDisk = try overlay(system)

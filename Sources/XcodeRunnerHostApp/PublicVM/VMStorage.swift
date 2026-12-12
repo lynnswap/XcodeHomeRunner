@@ -159,6 +159,8 @@ final class VMStorage {
             created = handle
             try checkCopy()
             if selection.copyInode != nil {
+                // Verification can leave its own disposable disks behind after an interrupted boot.
+                try Self.discardGuest(in: destination)
                 // Only this volume and APFS file ID belong to the interrupted request.
                 for name in Self.template {
                     if unlinkat(fd, name, 0) != 0, errno != ENOENT { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
@@ -200,6 +202,11 @@ final class VMStorage {
             }
             return nil
         }
+    }
+
+    static func discardGuest(in directory: URL) throws {
+        do { try FileManager.default.removeItem(at: directory.appending(path: ".xhr-transient-vm")) }
+        catch CocoaError.fileNoSuchFile {}
     }
 
     private nonisolated static let template = ["HardwareModel", "MachineID", "BootstrapMAC", "AuxiliaryStorage", "Cache.asif", "System.asif"]
