@@ -46,13 +46,13 @@ final class PublicRunnerControls {
 extension VMImage {
     func serve(repositoryID: Int) async throws {
         let installation = HostInstallation()
-        let controls = PublicRunnerControls(installation: installation)
         let fd = open(installation.ownershipLock.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
         defer { close(fd) }
         guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
             throw HostSettingsError("Stop the native host before serving public VMs on this Mac.")
         }
+        let controls = PublicRunnerControls(installation: installation)
         let store = KeychainSecretStore.managingHost(hostRoot: installation.hostRoot)
         guard let data = try store.read(),
               let manager = try JSONDecoder().decode(HostManagement.Record.self, from: data).manager else {
@@ -118,7 +118,6 @@ extension VMImage {
             sampling.cancel()
         }
 
-        let startedPaused = controls.isPaused
         var activeSet: GitHubRunnerScaleSet?
         try await Self.withCleanup {
             while !Task.isCancelled {
@@ -177,7 +176,7 @@ extension VMImage {
         } cleanup: {
             if let activeSet {
                 try await activeSet.removeScaleSet()
-            } else if startedPaused {
+            } else {
                 // A previous process may have exited before deleting the set. Never open a session to remove it.
                 let grant = try await renew()
                 try await GitHubRunnerScaleSet.remove(name: name, repository: grant.repository,
