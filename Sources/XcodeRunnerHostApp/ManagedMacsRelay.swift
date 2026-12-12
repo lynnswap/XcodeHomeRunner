@@ -153,6 +153,12 @@ struct RunnerMacStatus: Codable, Equatable, Identifiable, Sendable {
     let name: String
     let slots: RunnerSlots
     var publicVM: PublicRunnerStatus?
+
+    /// Polling supplies only native capacity. Pairings and VM state can change while the poll is in flight.
+    func withNativeCapacity(from poll: [RunnerMacStatus]) -> Self {
+        guard publicVM == nil else { return self }
+        return poll.first { $0.id == id && $0.publicVM == nil } ?? self
+    }
 }
 
 /// The Macs that a host manages, as its own window lists them and as it sends them to a dashboard.
@@ -266,9 +272,9 @@ final class ManagedMacsRelay {
             case .listRunners:
                 async let peers = macs.readRunnerSlots()
                 let own = RunnerMacStatus(name: host.management.name, slots: await host.readRunnerSlots())
-                let slots = await peers
+                let slots = [own] + (await peers)
                 var inventory = report(for: dashboard, on: host)
-                inventory.runnerMacs = [own] + slots
+                inventory.runnerMacs = inventory.runnerMacs?.map { $0.withNativeCapacity(from: slots) }
                 return (.macs(inventory), false)
             case .read(let refreshing):
                 if let refreshing { await macs.refresh(refreshing) }

@@ -1161,6 +1161,8 @@ struct HostPairingTests {
         await host.managedMacs.checkStatus(of: mac.id, at: nativeEndpoint)
         await dashboard.checkStatus(of: shown.id, at: hostEndpoint)
         #expect(pane.draft?.runnerLabels == "old")
+        let native = try #require(pane.report)
+        let priorCapacity = await host.managedMacs.readRunnerSlots()
 
         // The VM service uses only the outbound pairing. It never advertises a native host.
         let (server, endpoint) = try await listener(key: mac.pairing.symmetricKey, identity: mac.id.uuidString) {
@@ -1198,6 +1200,10 @@ struct HostPairingTests {
         #expect(HostControl.Runners.summary(status).contains(repository.fullName))
 
         let settings = try #require(host.managedMacs.settings(of: mac.id))
+        // A native save and slot read that finished late cannot undo the switch.
+        settings.show(native)
+        #expect(settings.publicVM == pane.publicVM)
+        #expect(status.withNativeCapacity(from: priorCapacity) == status)
         settings.show(publicVM: pane.publicVM, expiresAfter: .zero)
         try await waitUntil { settings.publicVM?.state == .offline }
         await dashboard.checkStatus(of: shown.id, at: hostEndpoint)

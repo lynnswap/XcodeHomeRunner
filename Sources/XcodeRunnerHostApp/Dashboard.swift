@@ -361,11 +361,7 @@ final class DashboardWindowModel: PaneWindowModel {
 
     func inventory(for host: UUID) -> [RunnerMacStatus]? {
         guard pane == .runners, let runnerInventory, runnerInventory.host == host else { return nil }
-        // Only native capacity is polled separately. Membership and VM status follow the latest accepted report.
-        return pairing.macsManaged(by: host).runnerMacs?.map { mac in
-            guard mac.publicVM == nil else { return mac }
-            return runnerInventory.macs.first { $0.id == mac.id && $0.publicVM == nil } ?? mac
-        }
+        return pairing.macsManaged(by: host).runnerMacs?.map { $0.withNativeCapacity(from: runnerInventory.macs) }
     }
 
     init(pairing: PairedMacs, pane: HostPane? = nil) {

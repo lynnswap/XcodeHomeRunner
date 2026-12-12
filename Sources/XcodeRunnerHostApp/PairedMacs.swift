@@ -59,6 +59,8 @@ final class PairedMacSettings {
         publicExpiry?.cancel()
         self.publicVM = publicVM
         guard publicVM != nil else { return }
+        // A native status read already in flight predates this service report.
+        changeCount += 1
         readAt = nil
         jobOptionsSyncError = nil
         // Only the manager times out the service. Dashboards receive its decision with the inventory.
@@ -81,7 +83,7 @@ final class PairedMacSettings {
     ///
     /// - Parameter readAt: When the report was read, if another Mac read it.
     func show(_ report: HostSettingsReport, readAt: Date = .now) {
-        if publicVM != nil { show(publicVM: nil) }
+        guard publicVM == nil else { return }
         if let sample = report.resourceSample { resourceHistory.append(sample) }
         if report.hasLoadedPoolStatus, report.poolError == nil { runnerDraft.pool.update(from: report.poolStatus?.configuration) }
         runnerDraft.updateStorage(from: self.report?.savedStorageDirectory, to: report.savedStorageDirectory)
@@ -945,6 +947,7 @@ final class PairedMacs: MacList {
         guard !Task.isCancelled, self.mac(id) != nil, endpoints[id] == endpoint else { return }
         statuses[id] = status
         if let report, let settings = settings[id], settings.changeCount == changeCount, !settings.isChanging {
+            if settings.publicVM != nil { settings.show(publicVM: nil) }
             settings.show(report)
             if let github { settings.show(github) }
         }
@@ -1295,10 +1298,7 @@ final class PairedMacs: MacList {
             for await report in group {
                 if let id = report.id { reports[id] = report }
             }
-            return macs.map { mac in
-                if settings[mac.id]?.publicVM == nil, let report = reports[mac.id] { return report }
-                return runnerStatus(of: mac.listed)
-            }
+            return listed.compactMap { reports[$0.id] }
         }
     }
 
