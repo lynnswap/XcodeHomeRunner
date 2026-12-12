@@ -65,9 +65,13 @@ final class RelayedMacs: MacList {
         for mac in report.macs {
             let settings = settings[mac.id] ?? PairedMacSettings()
             next[mac.id] = settings
-            settings.show(publicVM: report.runnerMacs?.first { $0.id == mac.id }?.publicVM)
-            // A change that is still being sent shows the settings that it saved.
-            if let read = mac.settings, let readAt = mac.readAt, !settings.isChanging { settings.show(read, readAt: readAt) }
+            if let read = mac.settings, let readAt = mac.readAt {
+                // A change that is still being sent shows the settings that it saved.
+                if settings.publicVM != nil { settings.show(publicVM: nil) }
+                if !settings.isChanging { settings.show(read, readAt: readAt) }
+            } else {
+                settings.show(publicVM: report.runnerMacs?.first { $0.id == mac.id }?.publicVM)
+            }
         }
         settings = next
         self.report = report

@@ -1157,6 +1157,7 @@ struct HostPairingTests {
         let pane = MacPaneModel(macs: managed, id: mac.id, relay: (dashboard, shown.id), removed: {})
         await dashboard.checkStatus(of: shown.id, at: hostEndpoint)
         #expect(managed.runnerGroup(for: mac.id) == .unknown)
+        let restarted = ManagedMacsRelay().report(for: shown.id, on: host)
         _ = await runner.answer(.saveRunnerLabels(["old"]))
         await host.managedMacs.checkStatus(of: mac.id, at: nativeEndpoint)
         await dashboard.checkStatus(of: shown.id, at: hostEndpoint)
@@ -1219,6 +1220,11 @@ struct HostPairingTests {
         #expect(pane.publicVM?.state == .offline)
         #expect(model.sidebarGroups.last?.title == "Public Runners")
         #expect(model.sidebarGroups.last?.rows.first?.subtitle == "Offline")
+
+        // A restarted manager has no service report until the first heartbeat or native read.
+        managed.show(restarted)
+        #expect(managed.runnerGroup(for: mac.id) == .unknown)
+        #expect(pane.report == nil && pane.publicVM == nil)
 
         _ = await runner.answer(.saveRunnerLabels(["new"]))
         await host.managedMacs.checkStatus(of: mac.id, at: nativeEndpoint)

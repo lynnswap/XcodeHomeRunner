@@ -22,7 +22,7 @@ final class PairedMacSettings {
     private(set) var resourceHistory = RunnerMetricHistory()
     // Keep the draft's comparison baseline while the public service hides native settings.
     private var nativeReport: HostSettingsReport?
-    var report: HostSettingsReport? { publicVM == nil ? nativeReport : nil }
+    var report: HostSettingsReport? { readAt == nil ? nil : nativeReport }
     private(set) var publicVM: PublicRunnerStatus?
     @ObservationIgnored private var publicExpiry: Task<Void, Never>?
 
@@ -58,10 +58,10 @@ final class PairedMacSettings {
     func show(publicVM: PublicRunnerStatus?, expiresAfter lifetime: Duration? = nil) {
         publicExpiry?.cancel()
         self.publicVM = publicVM
+        readAt = nil
         guard publicVM != nil else { return }
         // A native status read already in flight predates this service report.
         changeCount += 1
-        readAt = nil
         jobOptionsSyncError = nil
         // Only the manager times out the service. Dashboards receive its decision with the inventory.
         if let lifetime {
@@ -86,10 +86,10 @@ final class PairedMacSettings {
         guard publicVM == nil else { return }
         if let sample = report.resourceSample { resourceHistory.append(sample) }
         if report.hasLoadedPoolStatus, report.poolError == nil { runnerDraft.pool.update(from: report.poolStatus?.configuration) }
-        runnerDraft.updateStorage(from: self.report?.savedStorageDirectory, to: report.savedStorageDirectory)
-        runnerDraft.updateXcode(from: self.report?.savedDeveloperDirectory, to: report.savedDeveloperDirectory)
-        runnerDraft.updateBuildService(from: self.report?.savedBuildService, to: report.savedBuildService)
-        runnerDraft.updateLabels(from: self.report?.runnerLabels ?? [], to: report.runnerLabels)
+        runnerDraft.updateStorage(from: nativeReport?.savedStorageDirectory, to: report.savedStorageDirectory)
+        runnerDraft.updateXcode(from: nativeReport?.savedDeveloperDirectory, to: report.savedDeveloperDirectory)
+        runnerDraft.updateBuildService(from: nativeReport?.savedBuildService, to: report.savedBuildService)
+        runnerDraft.updateLabels(from: nativeReport?.runnerLabels ?? [], to: report.runnerLabels)
         nativeReport = report
         self.readAt = readAt
     }
