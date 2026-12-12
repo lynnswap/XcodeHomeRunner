@@ -47,7 +47,7 @@ struct HostControl: AsyncParsableCommand {
         var xcode: String?
         @Option(help: "The build service for jobs that name none: the path of its executable, or `none` to save no path.")
         var buildService: String?
-        @Option(help: "The folder for checkouts, build output, and the compiler cache. It applies when the host restarts.")
+        @Option(help: "Storage folder on the runner. Private runners apply it at restart. Public runners copy the template to a new folder between jobs.")
         var storage: String?
         @Option(parsing: .upToNextOption, help: "The IDs of the repositories whose runners the host registers, as `github status` lists them. They replace the selection.")
         var repositories: [Int] = []
@@ -864,8 +864,17 @@ struct HostControl: AsyncParsableCommand {
     ) async throws -> ManagedMacsReport.Mac {
         let (id, publicVM) = try await managedRunner(mac, on: host, over: bridge)
         var change = try request(id)
-        if let target = publicVM?.target, case .setPaused(let paused, _) = change {
-            change = .changePublic(.setPaused(paused), target: target, mac: id)
+        if let publicVM {
+            switch change {
+            case .read: break
+            case .setPaused(let paused, _):
+                guard let target = publicVM.target else { throw HostSettingsError("The public runner is unavailable.") }
+                change = .changePublic(.setPaused(paused), target: target, mac: id)
+            case .saveStorage(let path, _) where publicVM.details?.storage != nil:
+                guard let target = publicVM.target else { throw HostSettingsError("The public runner is unavailable.") }
+                change = .changePublic(.saveStorage(directory: path), target: target, mac: id)
+            default: throw HostSettingsError("This setting is unavailable on the public runner.")
+            }
         }
         guard case .macs(let report) = try await reply(to: .macs(change), on: host, over: bridge),
               var answered = report.macs.first(where: { $0.id == id }) else { throw unexpectedAnswer }

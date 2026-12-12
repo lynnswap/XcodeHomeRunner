@@ -72,7 +72,7 @@ private struct PublicRunnerSections: View {
             }
             if let paused = vm.details?.isPaused, let target = vm.target {
                 Toggle("Take new jobs", isOn: Binding(get: { !paused }, set: { model.setPublicPaused(!$0, target: target) }))
-                    .disabled(model.isChangingPause || vm.state == .offline)
+                    .disabled(model.isChangingPause || model.savingPublicStorage || vm.state == .offline)
                     .accessibilityIdentifier("take-new-jobs")
                 if paused {
                     Text("Active jobs finish before the runner pauses.").font(.callout).foregroundStyle(.secondary)
@@ -87,6 +87,27 @@ private struct PublicRunnerSections: View {
             }
         }
         if let details = vm.details {
+            if let storage = details.storage, let target = vm.target {
+                Section("Storage") {
+                    ForEach(storage.volumes ?? []) { VolumeUsageRow(volume: $0) }
+                    TextField("Storage folder", text: Binding(
+                        get: { model.publicStoragePath },
+                        set: { model.editPublicStorage($0, target: target) }
+                    ))
+                    .accessibilityIdentifier("storage-folder")
+                    .disabled(!model.canEditPublicStorage)
+                    if let pending = storage.pending {
+                        LabeledContent("New folder") { Text(pending.path).textSelection(.enabled) }
+                        Text(storage.copying ? "Copying and verifying the template…" : "Waiting for active jobs to finish…")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        if model.hasEdits { LabeledContent("Active folder", value: storage.directory.path) }
+                        Text("Enter a new folder on a local APFS volume with ownership enabled. After active jobs finish, the runner copies and verifies the template. The original stays in place.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
+                    if let error = model.storageSaveError ?? storage.error { ErrorText(error) }
+                }
+            }
             Section {
                 if let guest = details.guest {
                     if let os = guest.macOS { LabeledContent("macOS", value: os) }

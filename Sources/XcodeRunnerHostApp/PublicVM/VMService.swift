@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 import Observation
@@ -11,7 +12,11 @@ final class PublicRunnerControls {
     private(set) var isPaused: Bool
     private(set) var receipt: PublicRunnerChange.Receipt?
 
-    init(installation: HostInstallation) {
+    let storage: VMStorage?
+    var shouldDrain: Bool { isPaused || storage?.pending != nil }
+
+    init(installation: HostInstallation, storage: VMStorage? = nil) {
+        self.storage = storage
         self.installation = installation
         isPaused = installation.isPaused()
     }
@@ -23,6 +28,9 @@ final class PublicRunnerControls {
             case .setPaused(let paused):
                 try installation.savePaused(paused)
                 isPaused = paused
+            case .saveStorage(let path):
+                guard let storage else { throw HostSettingsError("VM storage is unavailable.") }
+                try storage.request(path)
             }
             receipt = .init(id: change.id, error: nil)
         } catch {
@@ -32,11 +40,12 @@ final class PublicRunnerControls {
 
     func checkAdmission() throws {
         try Task.checkCancellation()
-        if isPaused { throw Paused() }
+        if shouldDrain { throw Paused() }
     }
 
     func reportedState(_ state: RunnerServiceState) -> RunnerServiceState {
-        guard isPaused else { return state }
+        if storage?.isCopying == true { return .init(rawValue: "Moving storage") }
+        guard shouldDrain else { return state }
         return state == .running || state == .startingJob ? .finishing : .paused
     }
 }
@@ -44,7 +53,7 @@ final class PublicRunnerControls {
 #if arch(arm64)
 @available(macOS 27, *)
 extension VMImage {
-    func serve(repositoryID: Int) async throws {
+    static func serve(initial: URL, repositoryID: Int) async throws {
         let installation = HostInstallation()
         let fd = open(installation.ownershipLock.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
@@ -52,14 +61,17 @@ extension VMImage {
         guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
             throw HostSettingsError("Stop the native host before serving public VMs on this Mac.")
         }
-        let controls = PublicRunnerControls(installation: installation)
         let store = KeychainSecretStore.managingHost(hostRoot: installation.hostRoot)
         guard let data = try store.read(),
               let manager = try JSONDecoder().decode(HostManagement.Record.self, from: data).manager else {
             throw HostSettingsError("Pair this Mac with a managing host first.")
         }
-        let pool = HostExecutionPool(directory: root.appending(path: "Pool"))
-        _ = try await pool.configure(maximumConcurrentJobs: PublicRunnerStatus.jobLimit)
+        let key = SHA256.hash(data: Data(initial.path.utf8)).map { String(format: "%02x", $0) }.joined()
+        let record = installation.hostRoot.appending(path: "vm-\(manager.id)-\(repositoryID)-\(key).json")
+        let storage = try VMStorage(initial: initial, record: record)
+        let controls = PublicRunnerControls(installation: installation, storage: storage)
+        try storage.checkActive()
+        var image = try VMImage(root: storage.directory)
         let timeline = GitHubJobTimeline(logsDirectory: installation.logsDirectory)
         let name = "xhr-public-\(manager.id.uuidString.lowercased())"
         let request: @MainActor @Sendable (GitHubRunnerAccess) async throws -> HostLinkReply = { access in
@@ -88,11 +100,14 @@ extension VMImage {
             var delivered: RunnerMetricSample.SampleClock?
             while !Task.isCancelled, let sample = history.samples.last {
                 let current = state == .startingJob && worker?.workerStarted == true ? .running : state
-                let free = try? root.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity
+                let folder = storage.directory
+                let volumes = await RunnerVolume.mountedExternalVolumes(storageDirectory: folder)
+                guard folder == storage.directory else { continue }
+                let free = try? folder.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity
                 let details = PublicRunnerStatus.Details(
-                    cpuCount: cpuCount, memoryBytes: memoryBytes, volumeFreeBytes: free.map(Int64.init),
+                    cpuCount: image.cpuCount, memoryBytes: image.memoryBytes, volumeFreeBytes: free.map(Int64.init),
                     guest: state == .preparingVM ? nil : worker?.guest, hostSample: sample,
-                    isPaused: controls.isPaused, receipt: controls.receipt
+                    isPaused: controls.isPaused, receipt: controls.receipt, storage: storage.status(volumes: volumes)
                 )
                 let reported = controls.reportedState(current)
                 do {
@@ -121,17 +136,31 @@ extension VMImage {
         var activeSet: GitHubRunnerScaleSet?
         try await Self.withCleanup {
             while !Task.isCancelled {
+                if storage.pending != nil {
+                    var candidate: VMImage?
+                    await storage.moveIfNeeded { url in
+                        let copy = try VMImage(root: url)
+                        try await copy.verify()
+                        candidate = copy
+                    }
+                    if let candidate, candidate.root == storage.directory { image = candidate }
+                    continue
+                }
                 if controls.isPaused {
                     try await Task.sleep(for: .seconds(1))
                     continue
                 }
                 do {
-                    try await withGuest { wire, listener in
+                    try storage.checkActive()
+                    let root = image.root
+                    let pool = HostExecutionPool(directory: root.appending(path: "Pool"))
+                    _ = try await pool.configure(maximumConcurrentJobs: PublicRunnerStatus.jobLimit)
+                    try await image.withGuest { wire, listener in
                         worker = listener
                         defer { state = .preparingVM }
                         var dispatched = false
                         // GitHub may withdraw an offer before acquisition. Nothing has entered the guest in that case.
-                        while !dispatched && !Task.isCancelled && !controls.isPaused && wire.isWaiting {
+                        while !dispatched && !Task.isCancelled && !controls.shouldDrain && wire.isWaiting {
                             let grant = try await renew()
                             let set = try await GitHubRunnerScaleSet.connect(
                                 grant: grant, name: name, labels: ["self-hosted", "macOS", "ARM64", PublicRunnerStatus.label],
@@ -144,8 +173,8 @@ extension VMImage {
                                 print("Waiting for one public job in \(grant.repository).")
                                 state = .waitingForJob
                                 try await set.listen(
-                                    pool: pool, trace: trace, hasCapacity: { !controls.isPaused && wire.isWaiting },
-                                    isolatedGuest: true, stopWhenIdle: { controls.isPaused }, workerIsRunning: { listener.workerStarted },
+                                    pool: pool, trace: trace, hasCapacity: { !controls.shouldDrain && wire.isWaiting },
+                                    isolatedGuest: true, stopWhenIdle: { controls.shouldDrain }, workerIsRunning: { listener.workerStarted },
                                     whileAuthorized: { access in
                                         guard wire.isWaiting else { throw HostSettingsError("The idle VM disconnected.") }
                                         let check: GitHubRunnerAccess = access == .acceptJob ? .acceptPublicVMJob : .checkConnection

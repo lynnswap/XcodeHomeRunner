@@ -265,7 +265,27 @@ final class MacPaneModel: PaneSaving {
 
     // MARK: Saving
 
-    var saveProgress: (completed: Int, total: Int)? { draft?.save.progress }
+    private var storageEdit: (target: PublicRunnerChange.Target, path: String)?
+    private(set) var savingPublicStorage = false
+    private(set) var storageSaveError: String?
+
+    var publicStoragePath: String {
+        if let storageEdit, storageEdit.target == publicVM?.target { return storageEdit.path }
+        return publicVM?.details?.storage?.directory.path ?? ""
+    }
+
+    func editPublicStorage(_ path: String, target: PublicRunnerChange.Target) {
+        guard publicVM?.target == target else { return }
+        storageEdit = (target, path)
+        storageSaveError = nil
+    }
+
+    var canEditPublicStorage: Bool {
+        guard let vm = publicVM, let storage = vm.details?.storage else { return false }
+        return vm.target != nil && vm.state != .offline && storage.pending == nil && !savingPublicStorage && !isChangingPause
+    }
+
+    var saveProgress: (completed: Int, total: Int)? { savingPublicStorage ? (0, 1) : draft?.save.progress }
 
     private var fieldsToSave: [RunnerSetting] {
         guard let report, let draft, !isSaving else { return [] }
@@ -283,20 +303,41 @@ final class MacPaneModel: PaneSaving {
         return RunnerSetting.allCases.filter { fields.contains($0) && !isSaving($0) }
     }
 
-    var showsSave: Bool { report != nil }
-    var canSave: Bool { !fieldsToSave.isEmpty }
+    var showsSave: Bool { publicVM?.details?.storage != nil || report != nil }
+    var canSave: Bool { publicVM != nil ? canEditPublicStorage && hasEdits : !fieldsToSave.isEmpty }
 
     var hasEdits: Bool {
+        if let vm = publicVM {
+            guard let storageEdit, storageEdit.target == vm.target else { return false }
+            return storageEdit.path != vm.details?.storage?.directory.path
+        }
         guard let report, let draft else { return false }
         return !draft.editedFields(in: report).isEmpty
     }
 
     func revert() {
+        storageEdit = nil
+        storageSaveError = nil
         guard let report else { return }
         draft?.revert(to: report)
     }
 
     func save() {
+        if publicVM != nil {
+            guard case .listed(let macs, let id) = source, canSave, let edit = storageEdit else { return }
+            savingPublicStorage = true
+            Task {
+                defer { savingPublicStorage = false }
+                do {
+                    try await macs.changePublic(.saveStorage(directory: edit.path), target: edit.target, of: id)
+                    storageEdit = nil
+                    storageSaveError = nil
+                } catch {
+                    if publicVM?.target == edit.target { storageSaveError = error.localizedDescription }
+                }
+            }
+            return
+        }
         draft?.save.start(fieldsToSave) { [source, registrationsChanged] field in
             switch (source, field) {
             case (.thisMac(let settings), .pool): await settings.applyPoolConfiguration()
