@@ -267,7 +267,8 @@ final class MacPaneModel: PaneSaving {
 
     private var storageEdit: (target: PublicRunnerChange.Target, path: String)?
     private(set) var savingPublicStorage = false
-    private(set) var storageSaveError: String?
+    private var storageFailure: String?
+    var storageSaveError: String? { storageEdit?.target == publicVM?.target ? storageFailure : nil }
 
     var publicStoragePath: String {
         if let storageEdit, storageEdit.target == publicVM?.target { return storageEdit.path }
@@ -277,7 +278,7 @@ final class MacPaneModel: PaneSaving {
     func editPublicStorage(_ path: String, target: PublicRunnerChange.Target) {
         guard publicVM?.target == target else { return }
         storageEdit = (target, path)
-        storageSaveError = nil
+        storageFailure = nil
     }
 
     var canEditPublicStorage: Bool {
@@ -317,7 +318,7 @@ final class MacPaneModel: PaneSaving {
 
     func revert() {
         storageEdit = nil
-        storageSaveError = nil
+        storageFailure = nil
         guard let report else { return }
         draft?.revert(to: report)
     }
@@ -331,9 +332,9 @@ final class MacPaneModel: PaneSaving {
                 do {
                     try await macs.changePublic(.saveStorage(directory: edit.path), target: edit.target, of: id)
                     storageEdit = nil
-                    storageSaveError = nil
+                    storageFailure = nil
                 } catch {
-                    if publicVM?.target == edit.target { storageSaveError = error.localizedDescription }
+                    if publicVM?.target == edit.target { storageFailure = error.localizedDescription }
                 }
             }
             return

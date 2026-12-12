@@ -47,6 +47,7 @@ final class VMStorage {
         var active: Location
         var pending: Location?
         var failure: String?
+        var copyInode: UInt64?
     }
 
     private let file: URL
@@ -90,7 +91,8 @@ final class VMStorage {
     private func checkDestination(_ destination: Location) throws {
         guard destination.volume == selection.active.volume else { return }
         var relationship: FileManager.URLRelationship = .other
-        try FileManager.default.getRelationship(&relationship, ofDirectoryAt: directory, toItemAt: destination.directory.deletingLastPathComponent())
+        try FileManager.default.getRelationship(&relationship, ofDirectoryAt: directory.resolvingSymlinksInPath(),
+                                                toItemAt: destination.directory.deletingLastPathComponent().resolvingSymlinksInPath())
         guard relationship == .other else { throw HostSettingsError("Choose a folder outside the active VM folder.") }
     }
 
@@ -120,10 +122,25 @@ final class VMStorage {
             try checkActive()
             try target.check(new: true)
             try checkDestination(target)
-            guard mkdir(destination.path, 0o700) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+            if selection.copyInode == nil, mkdir(destination.path, 0o700) != 0 {
+                throw POSIXError(.init(rawValue: errno) ?? .EIO)
+            }
             let fd = open(destination.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
             guard fd >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
-            created = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            var attributes = stat()
+            guard fstat(fd, &attributes) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+            if let inode = selection.copyInode {
+                guard inode == attributes.st_ino else { throw HostSettingsError("The incomplete copy was replaced.") }
+                // Only this volume and APFS file ID belong to the interrupted request.
+                for name in Self.template {
+                    if unlinkat(fd, name, 0) != 0, errno != ENOENT { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+                }
+            }
+            created = handle
+            var copying = selection
+            copying.copyInode = attributes.st_ino
+            try save(copying)
             try await Self.copyTemplate(from: directory, to: fd)
             try checkCopy()
             try await verify(destination)

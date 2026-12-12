@@ -1167,10 +1167,14 @@ struct HostPairingTests {
         let alias = root.appending(path: "Template alias")
         try files.createSymbolicLink(at: alias, withDestinationURL: source)
         #expect(throws: HostSettingsError.self) { try storage.request(alias.appending(path: "New").path) }
+        let aliased = try VMStorage(initial: alias, record: root.appending(path: "alias.json"))
+        #expect(throws: HostSettingsError.self) { try aliased.request(source.appending(path: "New").path) }
         try storage.request(destination.path)
         let resumed = try VMStorage(initial: source, record: record)
         #expect(resumed.directory.path == source.path)
+        let interrupted = root.appending(path: "interrupted.json")
         await resumed.moveIfNeeded { (copy: URL) async throws in
+            try files.copyItem(at: record, to: interrupted)
             #expect(resumed.directory.path == source.path)
             #expect(try files.contentsOfDirectory(atPath: copy.path).sorted() == template.sorted())
             for name in template {
@@ -1180,6 +1184,12 @@ struct HostPairingTests {
         #expect(resumed.status(volumes: nil).error == nil)
         #expect(resumed.directory.path == destination.path)
         #expect(try Data(contentsOf: source.appending(path: "System.asif")) == Data("System.asif".utf8))
+        let recovery = try VMStorage(initial: source, record: interrupted)
+        try Data("partial".utf8).write(to: destination.appending(path: "System.asif"), options: .atomic)
+        await recovery.moveIfNeeded { (copy: URL) async throws in
+            #expect(try Data(contentsOf: copy.appending(path: "System.asif")) == Data("System.asif".utf8))
+        }
+        #expect(recovery.directory.path == destination.path)
         try resumed.request(root.appending(path: "Failed").path)
         await resumed.moveIfNeeded { _ in throw HostSettingsError("Verification failed.") }
         let restarted = try VMStorage(initial: source, record: record)
