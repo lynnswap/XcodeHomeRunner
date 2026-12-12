@@ -135,7 +135,7 @@ struct RunnerSlots: Codable, Equatable, Sendable {
 struct PublicRunnerChange: Codable, Sendable {
     struct Target: Codable, Equatable, Sendable {
         let session: UUID
-        let repository: Int?
+        let repository: Int
     }
 
     enum Operation: Codable, Sendable {
@@ -158,8 +158,10 @@ struct PublicRunnerStatus: Codable, Equatable, Sendable {
     static let label = "xcode-runnerkit-public"
     static let supportedVMCounts = 1...2
 
-    /// Only pinned installations have a fixed repository. Pools list their current repositories in details.
-    let repositoryID: Int?
+    // Older dashboards require a numeric target on every Mac. Zero is reserved for a pool,
+    // never used to request a GitHub grant. Its selection can change within one service session.
+    static let poolTarget = 0
+    let repositoryID: Int
     let repository: String?
     var state: RunnerServiceState
     var details: Details?
@@ -213,11 +215,15 @@ struct PublicRunnerStatus: Codable, Equatable, Sendable {
         return .init(session: session, repository: repositoryID)
     }
 
-    var repositoryTitle: String {
-        if let repository { return repository }
-        if let repositoryID { return "Repository \(repositoryID)" }
-        guard let repositories = details?.repositories, let first = repositories.first else { return "No repositories" }
+    var repositoryTitle: String { repository ?? "Repository \(repositoryID)" }
+
+    static func poolTitle(_ repositories: [Repository]) -> String {
+        guard let first = repositories.first else { return "No repositories" }
         return repositories.count == 1 ? first.fullName : "\(repositories.count) repositories"
+    }
+
+    static func listenerName(pairing: UUID, slot: Int) -> String {
+        "xhr-public-\(pairing.uuidString.lowercased())" + (slot == 1 ? "" : "-\(slot)")
     }
 }
 

@@ -36,6 +36,7 @@ struct HostPairing: Codable, Equatable, Identifiable, Sendable {
 enum HostLinkRequest: Codable, Sendable {
     case fetchPackage(PackageFetch)
     case runnerAdmission(repositoryID: Int, access: GitHubRunnerAccess)
+    case retirePublicRunner(repositoryID: Int, slot: Int)
     case publicRunner(repositoryID: Int, state: RunnerServiceState)
     case publicRunnerReport(repositoryID: Int?, state: RunnerServiceState, details: PublicRunnerStatus.Details, activity: [RunnerMetricSample])
     case packageData(Data)

@@ -578,13 +578,21 @@ final class PairedMacs: MacList {
             return try await reply(.refused("This Mac is no longer managed by this host."))
         }
         func recordVM(_ id: Int?, _ state: RunnerServiceState, details: PublicRunnerStatus.Details? = nil, activity: [RunnerMetricSample] = []) {
-            let repository = owner.github.selectableRepositories.first { $0.id == id }
+            let title = id.map { id in owner.github.selectableRepositories.first { $0.id == id }?.fullName }
+                ?? PublicRunnerStatus.poolTitle(details?.repositories ?? [])
             settings[pairing.id]?.show(
-                publicVM: PublicRunnerStatus(repositoryID: id, repository: repository?.fullName, state: state, details: details),
+                publicVM: PublicRunnerStatus(repositoryID: id ?? PublicRunnerStatus.poolTarget, repository: title, state: state, details: details),
                 activity: activity, expiresAfter: Self.settingsInterval * 6
             )
         }
         switch request {
+        case .retirePublicRunner(let id, let slot):
+            do {
+                try await owner.github.retirePublicRunner(repositoryID: id, pairing: pairing.id, slot: slot)
+            } catch {
+                return try await reply(.refused(error.localizedDescription))
+            }
+            return try await reply(.completed)
         case .publicRunner(let id, let state):
             recordVM(id, state)
             return try await reply(.completed)
@@ -1415,7 +1423,7 @@ extension HostLinkRequest {
         switch self {
         case .runs, .settings(.read), .github(.read):
             HostLink.requestTimeout
-        case .actions, .settings, .syncJobOptions, .github, .runnerAdmission, .publicRunner, .publicRunnerReport, .fetchPackage, .packageData, .packageEnd:
+        case .actions, .settings, .syncJobOptions, .github, .runnerAdmission, .retirePublicRunner, .publicRunner, .publicRunnerReport, .fetchPackage, .packageData, .packageEnd:
             PairedMacs.changeTimeout
         case .macs(let request):
             // The host reads or changes one of its Macs before it answers, within its own time limits.

@@ -14,12 +14,14 @@ final class PublicRunnerControls {
 
     let pinnedRepositoryID: Int?
     private(set) var repositories: [GitHubRepository] = []
+    private(set) var receivedPlan = false
     var repositoryIDs: Set<Int> { pinnedRepositoryID.map { [$0] } ?? Set(repositories.map(\.id)) }
 
     func updateRepositories(_ selected: [GitHubRepository]) {
         guard pinnedRepositoryID == nil else { return }
         let eligible = selected.filter { RepositoryScope($0) == .publicRunners }
         if repositories != eligible { repositories = eligible }
+        receivedPlan = true
     }
 
     let storage: VMStorage?
@@ -73,6 +75,8 @@ final class PublicRunnerControls {
     weak var worker: VMListener?
     var failure: String?
     var activeSets: [Int: GitHubRunnerScaleSet] = [:]
+    private(set) var registered: Set<Int> = []
+    var dispatchFailure: (any Error)?
     var problems: [Int: String] = [:]
     private(set) var serving: String?
     private(set) var claimed: Int?
@@ -100,6 +104,7 @@ final class PublicRunnerControls {
 
     func freshGuest() {
         consumed = false
+        dispatchFailure = nil
         release()
         state = .preparingVM
     }
@@ -116,8 +121,22 @@ final class PublicRunnerControls {
     // A GitHub session is short-lived. The scale set survives between sessions and across crashes.
     func registration(at file: URL) -> URL { file.appendingPathExtension("registered") }
 
-    func markRegistration(at file: URL) throws {
+    func restoreRegistrations(in root: URL, pairing: UUID) throws {
+        let prefix = PublicRunnerStatus.listenerName(pairing: pairing, slot: number) + "-"
+        let suffix = ".json.registered"
+        for file in try FileManager.default.contentsOfDirectory(atPath: root.path)
+        where file.hasPrefix(prefix) && file.hasSuffix(suffix) {
+            guard let id = Int(file.dropFirst(prefix.count).dropLast(suffix.count)), id > 0,
+                  file == "\(prefix)\(id)\(suffix)" else { continue }
+            if let pinned = controls.pinnedRepositoryID, id != pinned { continue }
+            registered.insert(id)
+        }
+    }
+
+    func markRegistration(_ id: Int, at file: URL) throws {
+        guard !registered.contains(id) else { return }
         try Data().write(to: registration(at: file), options: .atomic)
+        registered.insert(id)
     }
 
     func retire(repositoryID: Int, file: URL, removeByName: () async throws -> Void) async throws {
@@ -133,6 +152,7 @@ final class PublicRunnerControls {
             do { try FileManager.default.removeItem(at: record) }
             catch CocoaError.fileNoSuchFile {}
         }
+        registered.remove(repositoryID)
     }
 
     var report: PublicRunnerStatus.Slot? {
@@ -172,7 +192,7 @@ extension VMImage {
         var image = try VMImage(root: storage.directory)
         for number in PublicRunnerStatus.supportedVMCounts { try image.discardInterruptedGuest(slot: number) }
         let timeline = GitHubJobTimeline(logsDirectory: installation.logsDirectory)
-        let baseName = "xhr-public-\(manager.id.uuidString.lowercased())"
+        let baseName = PublicRunnerStatus.listenerName(pairing: manager.id, slot: 1)
         // Session recovery follows the scale set across moves, even if a restart interrupted a drain.
         if let repositoryID {
             let sessionFile = installation.hostRoot.appending(path: "\(baseName)-\(repositoryID).json")
@@ -184,6 +204,7 @@ extension VMImage {
 
         // Status is independent of admission. Losing a dashboard update must not abort a running job.
         let slots = PublicRunnerStatus.supportedVMCounts.map { PublicVMSlot($0, controls: controls) }
+        for slot in slots { try slot.restoreRegistrations(in: installation.hostRoot, pairing: manager.id) }
         var sampler = RunnerMetricSampler()
         var history = RunnerMetricHistory()
         history.append(sampler.sample())
@@ -269,6 +290,12 @@ extension VMImage {
 
         @MainActor @Sendable func retire(_ slot: PublicVMSlot, id: Int) async throws {
             try await slot.retire(repositoryID: id, file: sessionFile(slot, id: id)) {
+                if repositoryID == nil {
+                    let reply = try await manager.sendToManager(.retirePublicRunner(repositoryID: id, slot: slot.number))
+                    if case .refused(let message) = reply { throw HostSettingsError(message) }
+                    guard case .completed = reply else { throw HostLinkError.unexpectedReply }
+                    return
+                }
                 let registration = try await grant(for: id)
                 try await GitHubRunnerScaleSet.remove(name: baseName + slot.suffix, repository: registration.repository,
                     registrationToken: registration.registrationToken, transport: { try await URLSession.shared.data(for: $0) })
@@ -289,10 +316,11 @@ extension VMImage {
             }
 
             while !Task.isCancelled && !stopped() {
+                var handedOff = false
                 do {
                     let registration = try await grant(for: id)
                     guard !stopped() else { break }
-                    try slot.markRegistration(at: file)
+                    try slot.markRegistration(id, at: file)
                     slot.activeSets[id] = nil
                     let set = try await GitHubRunnerScaleSet.connect(
                         grant: registration, name: name, labels: ["self-hosted", "macOS", "ARM64", PublicRunnerStatus.label],
@@ -319,6 +347,7 @@ extension VMImage {
                             finish: { slot.release() },
                             run: { _, registered, launched in
                                 try slot.consume(id)
+                                handedOff = true
                                 try await Self.dispatchJob(on: wire, set: set, name: name, registered: registered, launched: launched,
                                                            retire: { try await listener.retire() }) {
                                     try await check(.acceptPublicVMJob)
@@ -332,6 +361,7 @@ extension VMImage {
                     return
                 } catch {
                     if Task.isCancelled && error is CancellationError { return }
+                    if handedOff { slot.dispatchFailure = error }
                     slot.problems[id] = error.localizedDescription
                     FileHandle.standardError.write(Data("VM \(slot.number), repository \(id): \(error.localizedDescription)\n".utf8))
                     // A repository without the required fork policy must not block the other listeners.
@@ -347,7 +377,11 @@ extension VMImage {
             while !Task.isCancelled && storage.pending == nil {
                 do {
                     let selected = controls.repositoryIDs
-                    let obsolete = Set(slot.activeSets.keys).subtracting(selected)
+                    if repositoryID == nil && !controls.receivedPlan {
+                        try await Task.sleep(for: .seconds(1))
+                        continue
+                    }
+                    let obsolete = slot.registered.subtracting(selected)
                     slot.problems = slot.problems.filter { selected.contains($0.key) || obsolete.contains($0.key) }
                     for id in obsolete {
                         do {
@@ -389,6 +423,7 @@ extension VMImage {
                                 }
                             }
                         }
+                        if let error = slot.dispatchFailure { throw error }
                     }
                 } catch {
                     // A failed boot or listener must not cancel another slot's assigned job.
@@ -426,7 +461,7 @@ extension VMImage {
             var failures = [String]()
             for slot in slots {
                 if let failure = slot.failure { failures.append("VM \(slot.number): \(failure)") }
-                for id in controls.repositoryIDs.union(slot.activeSets.keys) {
+                for id in controls.repositoryIDs.union(slot.registered) {
                     do { try await retire(slot, id: id) }
                     catch { failures.append("VM \(slot.number), repository \(id): \(error.localizedDescription)") }
                 }

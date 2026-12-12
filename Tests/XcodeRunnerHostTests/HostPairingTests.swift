@@ -1181,7 +1181,7 @@ struct HostPairingTests {
     }
 
     #if arch(arm64)
-    @Test func publicRepositoriesCompeteForOneGuestAndKeepSeparateSessions() throws {
+    @Test func publicRepositoriesCompeteForOneGuestAndKeepSeparateSessions() async throws {
         let installation = HostInstallation(homeDirectory: .temporaryDirectory.appending(path: UUID().uuidString))
         let controls = PublicRunnerControls(installation: installation)
         let first = GitHubRepository(id: 1, fullName: "owner/A", isPrivate: false, visibility: "public")
@@ -1204,6 +1204,22 @@ struct HostPairingTests {
         try slot.claim(first.id, name: first.fullName)
         try slot.consume(first.id)
         #expect(slot.report?.repository == first.fullName)
+        let root = installation.homeDirectory
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let pairing = UUID()
+        let prefix = PublicRunnerStatus.listenerName(pairing: pairing, slot: 1)
+        let session = root.appending(path: "\(prefix)-1.json")
+        try slot.markRegistration(1, at: session)
+        let otherSlot = PublicVMSlot(2, controls: controls)
+        try otherSlot.markRegistration(2, at: root.appending(path: "\(prefix)-2-2.json"))
+        let restored = PublicVMSlot(1, controls: controls)
+        try restored.restoreRegistrations(in: root, pairing: pairing)
+        #expect(restored.registered == [1])
+        controls.updateRepositories([])
+        var removed = false
+        try await restored.retire(repositoryID: 1, file: session) { removed = true }
+        #expect(removed && restored.registered.isEmpty)
         let fixed = PublicRunnerControls(installation: installation, pinnedRepositoryID: second.id)
         fixed.updateRepositories([first])
         #expect(fixed.repositoryIDs == [second.id])
@@ -1252,7 +1268,7 @@ struct HostPairingTests {
         #expect(!first.draining && !second.draining)
         let session = root.appending(path: "second.json")
         try await second.retire(repositoryID: 7, file: session) { Issue.record("An unused slot has no registration.") }
-        try second.markRegistration(at: session)
+        try second.markRegistration(7, at: session)
         let restored = PublicVMSlot(2, controls: controls)
         var removals = 0
         try await restored.retire(repositoryID: 7, file: session) { removals += 1 }
