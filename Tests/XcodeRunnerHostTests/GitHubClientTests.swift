@@ -279,10 +279,11 @@ struct GitHubClientTests {
         #expect(await transport.requests.last?.httpMethod == "DELETE")
     }
 
-    enum GuestCompletion: CaseIterable { case recovered, differentPickup, assignedBeforeHook, delayedAssignment, requestOnly, mixed }
+    enum GuestCompletion: CaseIterable { case recovered, recoveredWithoutRunner, differentPickup, assignedBeforeHook, delayedAssignment, requestOnly, mixed }
 
     @MainActor @Test(arguments: GuestCompletion.allCases) func gitHubCompletionRetiresAnUnresponsiveGuest(_ scenario: GuestCompletion) async throws {
         let cleanupFails = scenario == .differentPickup
+        let recovered = scenario == .recovered || scenario == .recoveredWithoutRunner
         let (started, launch) = AsyncStream<Void>.makeStream()
         let sets = "/_apis/runtime/runnerscalesets"
         let job = UUID().uuidString
@@ -305,6 +306,9 @@ struct GitHubClientTests {
             assignment = #"[{"messageType":"JobStarted","runnerRequestId":7}]"#
             event = scenario == .requestOnly ? #"[{"messageType":"JobCompleted","runnerRequestId":7}]"#
                 : #"[{"messageType":"JobCompleted","runnerRequestId":0,"jobId":"\#(previous)"}]"#
+        case .recoveredWithoutRunner:
+            assignment = #"[{"messageType":"JobAssigned","runnerRequestId":77}]"#
+            event = #"[{"messageType":"JobStarted","runnerRequestId":77},{"messageType":"JobCompleted","runnerRequestId":77}]"#
         case .recovered:
             assignment = #"""
             [
@@ -321,8 +325,8 @@ struct GitHubClientTests {
             .init(path: "/actions/runner-registration", body: #"{"url":"https://example.com","token":"admin"}"#),
             .init(path: sets, body: #"{"value":[{"id":1,"labels":[{"name":"fixture","type":"System"}]}]}"#),
             .init(path: sets + "/1/sessions",
-                  body: #"{"sessionId":"00000000-0000-0000-0000-000000000001","messageQueueUrl":"https://example.com/queue","messageQueueAccessToken":"queue","statistics":{"totalAssignedJobs":\#(scenario == .recovered ? 1 : 0)}}"#),
-        ] + (scenario != .recovered ? [
+                  body: #"{"sessionId":"00000000-0000-0000-0000-000000000001","messageQueueUrl":"https://example.com/queue","messageQueueAccessToken":"queue","statistics":{"totalAssignedJobs":\#(recovered ? 1 : 0)}}"#),
+        ] + (!recovered ? [
             .init(path: "/queue", body: #"{"messageId":1,"body":\#(initial)}"#),
             .init(path: "/queue/1", body: ""),
         ] : []) + [

@@ -590,7 +590,9 @@ package struct GitHubRunnerScaleSet: Sendable {
                 .min { age($0.details) < age($1.details) }
             if current != nil {
                 if assigned != nil || (statistics?.totalAssignedJobs ?? 0) > 0 { wasAssigned = true }
-                if !started, pending.isEmpty, let assigned,
+                // A recovered session can learn the candidate after the hook. Only a matching start
+                // can promote an assignment without a runner ID to the worker's job.
+                if pending.isEmpty, let assigned,
                    assigned.runnerId == nil || runnerID == nil || assigned.runnerId == runnerID {
                     pending = JobIdentity(assigned)
                 }
