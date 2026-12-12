@@ -1210,7 +1210,7 @@ struct HostPairingTests {
         let pairing = UUID()
         let prefix = PublicRunnerStatus.listenerName(pairing: pairing, slot: 1)
         let session = root.appending(path: "\(prefix)-1.json")
-        try slot.markRegistration(1, at: session)
+        try Data("legacy session".utf8).write(to: session)
         try slot.markRegistration(2, at: root.appending(path: "\(prefix)-2.json"))
         let otherSlot = PublicVMSlot(2, controls: controls)
         try otherSlot.markRegistration(2, at: root.appending(path: "\(prefix)-2-2.json"))
@@ -1220,10 +1220,18 @@ struct HostPairingTests {
         controls.updateRepositories([])
         restored.problems[3] = "Approval missing"
         #expect(restored.report == nil)
-        await restored.reconcile { id in
-            if id == 2 { throw HostSettingsError("Permission denied") }
+        let (wait, release) = AsyncStream<Void>.makeStream()
+        restored.reconcile { id in
+            if id == 2 {
+                for await _ in wait { break }
+                throw HostSettingsError("Permission denied")
+            }
             try await restored.retire(repositoryID: id, file: session) {}
         }
+        await restored.retirements[1]?.value
+        #expect(restored.registered == [2])
+        release.finish()
+        await restored.finishRetirements()
         #expect(restored.problems[3] == nil && restored.registered == [2])
         #expect(restored.report?.error?.contains("Permission denied") == true)
         controls.updateRepositories([first])

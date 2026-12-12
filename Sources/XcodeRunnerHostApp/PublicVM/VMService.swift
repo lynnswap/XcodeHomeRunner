@@ -86,19 +86,30 @@ final class PublicRunnerControls {
     var listenerEnded = false
     var desired: Set<Int> { number > controls.vmCount ? [] : controls.repositoryIDs }
 
-    func reconcile(retire: (Int) async throws -> Void) async {
+    // Cleanup touches only the manager and session records. Only a listener reopening the
+    // same registration needs to wait for it. Shutdown joins every outstanding deletion.
+    private(set) var retirements: [Int: Task<Void, Never>] = [:]
+
+    func reconcile(retire: @escaping @MainActor (Int) async throws -> Void) {
         let selected = desired
         let obsolete = registered.subtracting(selected)
         problems = problems.filter { selected.contains($0.key) || obsolete.contains($0.key) }
-        for id in obsolete {
-            guard !Task.isCancelled, selected == desired else { return }
+        for id in obsolete where retirements[id] == nil {
             if let retry = retryCleanupAfter[id], retry > .now { continue }
-            do { try await retire(id) }
-            catch {
-                retryCleanupAfter[id] = .now.advanced(by: .seconds(60))
-                problems[id] = error.localizedDescription
+            retirements[id] = Task {
+                defer { retirements[id] = nil }
+                guard !desired.contains(id) else { return }
+                do { try await retire(id) }
+                catch {
+                    retryCleanupAfter[id] = .now.advanced(by: .seconds(60))
+                    problems[id] = error.localizedDescription
+                }
             }
         }
+    }
+
+    func finishRetirements() async {
+        for task in retirements.values { await task.value }
     }
 
     /// All listeners for this slot compete for one preflighted guest. A withdrawn offer leaves it reusable.
@@ -143,13 +154,13 @@ final class PublicRunnerControls {
 
     func restoreRegistrations(in root: URL, pairing: UUID) throws {
         let prefix = PublicRunnerStatus.listenerName(pairing: pairing, slot: number) + "-"
-        let suffix = ".json.registered"
-        for file in try FileManager.default.contentsOfDirectory(atPath: root.path)
-        where file.hasPrefix(prefix) && file.hasSuffix(suffix) {
+        for file in try FileManager.default.contentsOfDirectory(atPath: root.path) where file.hasPrefix(prefix) {
+            // The first slot on an older pinned runner persisted only the session file.
+            let suffix = file.hasSuffix(".json.registered") ? ".json.registered" : ".json"
             guard let id = Int(file.dropFirst(prefix.count).dropLast(suffix.count)), id > 0,
                   file == "\(prefix)\(id)\(suffix)" else { continue }
             if let pinned = controls.pinnedRepositoryID, id != pinned { continue }
-            registered.insert(id)
+            try markRegistration(id, at: root.appending(path: "\(prefix)\(id).json"))
         }
     }
 
@@ -348,6 +359,7 @@ extension VMImage {
                 guard case .completed = reply else { throw HostLinkError.unexpectedReply }
             }
 
+            await slot.retirements[id]?.value
             while !Task.isCancelled && !stopped() {
                 var handedOff = false
                 do {
@@ -409,7 +421,7 @@ extension VMImage {
         @MainActor @Sendable func retryRetirements(_ slot: PublicVMSlot, selection: Set<Int>, wire: VMWire) async {
             while !Task.isCancelled && !slot.listenerEnded && !slot.draining && !slot.consumed && wire.isWaiting && selection == controls.repositoryIDs {
                 guard !slot.registered.isSubset(of: selection) else { return }
-                await slot.reconcile { try await retire(slot, id: $0) }
+                slot.reconcile { try await retire(slot, id: $0) }
                 do { try await Task.sleep(for: .seconds(1)) } catch { return }
             }
         }
@@ -422,7 +434,7 @@ extension VMImage {
                         try await Task.sleep(for: .seconds(1))
                         continue
                     }
-                    await slot.reconcile { try await retire(slot, id: $0) }
+                    slot.reconcile { try await retire(slot, id: $0) }
                     guard selected == controls.repositoryIDs else { continue }
                     if slot.draining || selected.isEmpty {
                         if slot.failure != nil {
@@ -499,6 +511,7 @@ extension VMImage {
             var failures = [String]()
             for slot in slots {
                 if let failure = slot.failure { failures.append("VM \(slot.number): \(failure)") }
+                await slot.finishRetirements()
                 for id in controls.repositoryIDs.union(slot.registered) {
                     do { try await retire(slot, id: id) }
                     catch { failures.append("VM \(slot.number), repository \(id): \(error.localizedDescription)") }
