@@ -1,4 +1,5 @@
 import Foundation
+import XcodeRunnerHostSupport
 
 /// One repository's runners on a host and the Macs it manages, as Settings shows them.
 struct RepositoryRunnerReport: Codable, Equatable, Identifiable, Sendable {

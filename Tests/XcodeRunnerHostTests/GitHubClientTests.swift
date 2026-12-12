@@ -1,6 +1,7 @@
 import Foundation
 import Synchronization
 import Testing
+import XcodeRunnerHostSupport
 import XcodeRunnerKit
 @testable import XcodeRunnerHostApp
 

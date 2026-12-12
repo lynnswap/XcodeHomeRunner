@@ -240,7 +240,7 @@ package struct HostSettingsService: Sendable {
     package init(
         installation: HostInstallation = .init(), pool: HostExecutionPool? = nil,
         installedXcodes: @escaping @Sendable () -> [InstalledXcode] = InstalledXcode.installed,
-        hostRequest: @escaping @Sendable (HostSettingsBridgeRequest) async throws -> HostSettingsBridgeResponse = HostSettingsBridge.request
+        hostRequest: @escaping @Sendable (HostSettingsBridgeRequest) async throws -> HostSettingsBridgeResponse = HostSettingsBridge().request
     ) {
         self.installation = installation
         self.pool = pool ?? HostExecutionPool(directory: installation.poolDirectory)
@@ -307,19 +307,20 @@ package struct HostSettingsService: Sendable {
         case .storage(let directory):
             _ = try await requestStorageDirectory(URL(filePath: directory))
         case .githubRepositories(let ids):
-            let response = try await hostRequest(.updateRepositories(ids))
-            if let error = response.error { throw HostSettingsError(error) }
-            if let error = response.synchronizationError { errors.append(error) }
-            guard let saved = response.settings else { throw HostSettingsError("The host did not return the saved repository selection.") }
-            return HostSettingsUpdateResult(
-                scope: update.scope, state: errors.isEmpty ? "saved" : "savedWithErrors",
-                settings: [Self.repositorySetting(saved, editable: true)], errors: errors
-            )
+            switch try await hostRequest(.updateRepositories(ids)) {
+            case .repositories(let saved, let synchronizationError):
+                if let synchronizationError { errors.append(synchronizationError) }
+                return HostSettingsUpdateResult(
+                    scope: update.scope, state: errors.isEmpty ? "saved" : "savedWithErrors",
+                    settings: [Self.repositorySetting(saved, editable: true)], errors: errors
+                )
+            case .rejectedSelection(_, let reason): throw HostSettingsError(reason)
+            case .saved: throw HostSettingsError("The host did not return the saved repository selection.")
+            }
         case .runnerLabels(let labels):
-            // The host saves the labels and gives them to its runners, as when its window saves them.
-            if let error = try await hostRequest(.updateRunnerLabels(labels)).error { throw HostSettingsError(error) }
+            _ = try await hostRequest(.updateRunnerLabels(labels))
         case .paused(let isPaused):
-            if let error = try await hostRequest(.setPaused(isPaused)).error { throw HostSettingsError(error) }
+            _ = try await hostRequest(.setPaused(isPaused))
         }
         let snapshot = await getSettings(scope: update.scope)
         errors += snapshot.settings.compactMap(\.readError)
@@ -419,9 +420,9 @@ package struct HostSettingsService: Sendable {
     /// Asks the running host for its repository selection, which fails only when the host does not answer.
     private func savedRepositories() async -> Result<HostGitHubRepositorySettings, any Error> {
         do {
-            let response = try await hostRequest(.getRepositories)
-            if let error = response.error { throw HostSettingsError(error) }
-            guard let settings = response.settings else { throw HostSettingsError("The host did not return repository settings.") }
+            guard case .repositories(let settings, _) = try await hostRequest(.getRepositories) else {
+                throw HostSettingsError("The host did not return repository settings.")
+            }
             return .success(settings)
         } catch {
             return .failure(error)
@@ -434,9 +435,9 @@ package struct HostSettingsService: Sendable {
         } catch {
             var item = Self.repositorySetting(.init(selectedRepositoryIDs: [], choices: []), editable: false)
             item.unavailableReason = error.localizedDescription
-            struct Saved: Decodable { let repositories: [HostSettingsRepository] }
+            struct Saved: Decodable { let repositories: [GitHubRepository] }
             do {
-                let repositories: [HostSettingsRepository]
+                let repositories: [GitHubRepository]
                 do { repositories = try JSONDecoder().decode(Saved.self, from: Data(contentsOf: installation.hostRoot.appending(path: "github-host.json"))).repositories }
                 catch let failure as CocoaError where failure.code == .fileReadNoSuchFile { repositories = [] }
                 item.value = .array(repositories.map { .integer($0.id) })

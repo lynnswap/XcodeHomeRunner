@@ -7,7 +7,7 @@ import XcodeRunnerKit
 struct HostSettingsServiceTests {
     private func service(at root: URL) -> HostSettingsService {
         HostSettingsService(installation: HostInstallation(homeDirectory: root), hostRequest: { _ in
-            HostSettingsBridgeResponse(settings: .init(selectedRepositoryIDs: [], choices: []))
+            .repositories(.init(selectedRepositoryIDs: [], choices: []))
         })
     }
 
@@ -52,11 +52,11 @@ struct HostSettingsServiceTests {
             switch request {
             case .updateRunnerLabels(let labels):
                 try installation.saveRunnerLabels(labels)
-                return HostSettingsBridgeResponse()
+                return .saved
             case .setPaused:
-                return HostSettingsBridgeResponse(error: "The host is stopping.")
+                throw HostSettingsError("The host is stopping.")
             default:
-                return HostSettingsBridgeResponse(settings: .init(selectedRepositoryIDs: [], choices: []))
+                return .repositories(.init(selectedRepositoryIDs: [], choices: []))
             }
         })
         let patch = try JSONDecoder().decode(HostSettingsUpdate.self, from: Data(#"{"scope":"runnerLabels","labels":["fast"]}"#.utf8))
@@ -82,7 +82,7 @@ struct HostSettingsServiceTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let service = HostSettingsService(installation: HostInstallation(homeDirectory: root), hostRequest: { _ in
-            HostSettingsBridgeResponse(settings: .init(selectedRepositoryIDs: [7], choices: [.init(id: 7, fullName: "owner/Project")]), synchronizationError: "GitHub is unavailable.")
+            .repositories(.init(selectedRepositoryIDs: [7], choices: [.init(id: 7, fullName: "owner/Project")]), synchronizationError: "GitHub is unavailable.")
         })
         let result = try await service.update(.githubRepositories(selectedRepositoryIDs: [7]))
         #expect(result.state == "savedWithErrors")

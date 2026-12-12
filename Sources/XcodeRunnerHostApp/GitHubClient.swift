@@ -1,17 +1,5 @@
 import Foundation
-
-struct GitHubRepository: Codable, Equatable, Identifiable, Sendable {
-    let id: Int
-    let fullName: String
-    // Saved selections and reports from earlier hosts omit GitHub's visibility flag.
-    var isPrivate: Bool? = nil
-
-    enum CodingKeys: String, CodingKey {
-        case id
-        case fullName = "full_name"
-        case isPrivate = "private"
-    }
-}
+import XcodeRunnerHostSupport
 
 /// An installation of the GitHub App that the signed-in person can reach.
 ///

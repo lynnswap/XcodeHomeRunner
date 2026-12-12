@@ -482,7 +482,7 @@ struct HostControl: AsyncParsableCommand {
 
         @MainActor static func output(
             host: PairedMac?, mac: String?,
-            over bridge: (HostSettingsBridgeRequest) async throws -> HostSettingsBridgeResponse = HostSettingsBridge.request
+            over bridge: HostSettingsBridge = .init()
         ) async throws -> Output {
             if let mac {
                 return Output(try await HostControl.managed(mac, on: host, over: bridge) { .read(refreshing: $0) })
@@ -706,7 +706,7 @@ struct HostControl: AsyncParsableCommand {
     /// Asks a host about the Macs that it manages, or to change them, as a dashboard does.
     @MainActor static func macs(
         _ request: ManagedMacsRequest, on host: PairedMac?,
-        over bridge: (HostSettingsBridgeRequest) async throws -> HostSettingsBridgeResponse = HostSettingsBridge.request
+        over bridge: HostSettingsBridge = .init()
     ) async throws -> ManagedMacsReport {
         guard case .macs(let report) = try await reply(to: .macs(request), on: host, over: bridge) else { throw unexpectedAnswer }
         return report
@@ -723,7 +723,7 @@ struct HostControl: AsyncParsableCommand {
     /// - Returns: The host's Macs after the pairing, with the Mac that it added.
     @MainActor static func pairManagedMac(
         named mac: String, on host: PairedMac?, timeout: Duration,
-        over bridge: @escaping (HostSettingsBridgeRequest) async throws -> HostSettingsBridgeResponse = HostSettingsBridge.request,
+        over bridge: HostSettingsBridge = .init(),
         showCode: (PairedMacs.CodeConfirmation) throws -> Void, otherCode: @escaping @MainActor () async throws -> String
     ) async throws -> ManagedMacsReport {
         // The host lists the Macs that wait to pair while it is asked for them.
@@ -806,7 +806,7 @@ struct HostControl: AsyncParsableCommand {
     ///   - request: Makes the request for the Mac's ID, which the host's list gives for its name.
     @MainActor static func managed(
         _ mac: String, on host: PairedMac?,
-        over bridge: (HostSettingsBridgeRequest) async throws -> HostSettingsBridgeResponse = HostSettingsBridge.request,
+        over bridge: HostSettingsBridge = .init(),
         _ request: (HostPairing.ID) throws -> ManagedMacsRequest
     ) async throws -> ManagedMacsReport.Mac {
         let id = try await managedID(mac, on: host, over: bridge)
@@ -817,7 +817,7 @@ struct HostControl: AsyncParsableCommand {
 
     @MainActor static func managedID(
         _ mac: String, on host: PairedMac?,
-        over bridge: (HostSettingsBridgeRequest) async throws -> HostSettingsBridgeResponse = HostSettingsBridge.request
+        over bridge: HostSettingsBridge = .init()
     ) async throws -> HostPairing.ID {
         guard case .macs(let list) = try await reply(to: .macs(.read(refreshing: nil)), on: host, over: bridge) else {
             throw unexpectedAnswer
@@ -882,14 +882,9 @@ struct HostControl: AsyncParsableCommand {
     /// - Parameter bridge: Sends the request to the running host. Tests pass a connection to a host of their own.
     @MainActor static func pairing(
         _ request: HostPairingRequest,
-        over bridge: (HostSettingsBridgeRequest) async throws -> HostSettingsBridgeResponse = HostSettingsBridge.request
+        over bridge: HostSettingsBridge = .init()
     ) async throws -> HostPairingReport {
-        let response = try await bridge(.pairing(JSONEncoder().encode(request)))
-        if let error = response.error { throw HostSettingsError(error) }
-        guard let data = response.reply else {
-            throw HostSettingsError("The host that runs on this Mac does not take this command. Update it and try again.")
-        }
-        return try JSONDecoder().decode(HostPairingReport.self, from: data)
+        try await bridge.send(request) { $0.pairing($1, withReply: $2) }
     }
 
     static func write(_ answer: some Encodable) throws {
@@ -907,7 +902,7 @@ struct HostControl: AsyncParsableCommand {
     ///   - bridge: Sends the request to the host on this Mac. Tests pass a connection to a host of their own.
     @MainActor static func reply(
         to request: HostLinkRequest, on host: PairedMac? = nil,
-        over bridge: (HostSettingsBridgeRequest) async throws -> HostSettingsBridgeResponse = HostSettingsBridge.request
+        over bridge: HostSettingsBridge = .init()
     ) async throws -> HostLinkReply {
         let reply: HostLinkReply
         if let paired = host {
@@ -916,12 +911,7 @@ struct HostControl: AsyncParsableCommand {
                 identity: paired.id.uuidString, timeout: request.replyTimeout
             )
         } else {
-            let response = try await bridge(.link(JSONEncoder().encode(request)))
-            if let error = response.error { throw HostSettingsError(error) }
-            guard let data = response.reply else {
-                throw HostSettingsError("The host that runs on this Mac does not take this command. Update it and try again.")
-            }
-            reply = try JSONDecoder().decode(HostLinkReply.self, from: data)
+            reply = try await bridge.send(request) { $0.link($1, withReply: $2) }
         }
         if case .refused(let reason) = reply { throw HostSettingsError(reason) }
         return reply
