@@ -567,7 +567,7 @@ struct HostPairingTests {
     @Test func theManagingHostRegistersAndRemovesRunnersOnAPairedMac() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let repository = GitHubRepository(id: 1, fullName: "owner/Project", isPrivate: false)
+        let repository = GitHubRepository(id: 1, fullName: "owner/Project", isPrivate: true, visibility: "private")
         let installs = Installs()
         // The managed Mac has no GitHub sign-in, so any GitHub request from it fails the test.
         let client = await GitHubTestTransport([]).client
@@ -603,7 +603,7 @@ struct HostPairingTests {
         )))
         let listing: [GitHubTestTransport.Reply] = [
             .init(path: "/user/installations", body: #"{"installations":[{"id":10}]}"#),
-            .init(path: "/user/installations/10/repositories", body: #"{"repositories":[{"id":1,"full_name":"owner/Project","private":false}]}"#),
+            .init(path: "/user/installations/10/repositories", body: #"{"repositories":[{"id":1,"full_name":"owner/Project","private":true,"visibility":"private"}]}"#),
         ]
         func runners(_ runners: [(id: Int, name: String)]) -> GitHubTestTransport.Reply {
             let listed = runners.map { #"{"id":\#($0.id),"name":"\#($0.name)","status":"online","busy":false,"labels":[]}"# }
@@ -612,7 +612,7 @@ struct HostPairingTests {
         let bothRunners = runners([(1, "existing"), (2, newRunner)])
         // Neither runner has opened its first scale-set session yet.
         let scaleSetLookup: [GitHubTestTransport.Reply] = [
-            .init(path: "/repos/owner/Project/actions/runners/registration-token", body: #"{"token":"registration-token"}"#),
+            .init(path: "/repositories/1/actions/runners/registration-token", body: #"{"token":"registration-token"}"#),
             .init(path: "/actions/runner-registration", body: #"{"url":"https://actions.invalid/","token":"service-token"}"#),
             .init(path: "/_apis/runtime/runnerscalesets", body: #"{"value":[]}"#),
         ]
@@ -620,12 +620,13 @@ struct HostPairingTests {
             // Selecting the repository leaves this Mac's runner and registers one on the managed Mac.
         ] + listing + [
             runners([(1, "existing")]),
-            .init(path: "/repos/owner/Project/actions/permissions/fork-pr-contributor-approval", body: #"{"approval_policy":"all_external_contributors"}"#),
+            .init(path: "/repos/owner/Project/actions/permissions/fork-pr-workflows-private-repos", body: #"{"run_workflows_from_fork_pull_requests":false}"#),
             runners([(1, "existing")]),
-            .init(path: "/repos/owner/Project/actions/permissions/fork-pr-contributor-approval", body: #"{"approval_policy":"all_external_contributors"}"#),
+            .init(path: "/repos/owner/Project/actions/permissions/fork-pr-workflows-private-repos", body: #"{"run_workflows_from_fork_pull_requests":false}"#),
             .init(path: "/repos/actions/runner/releases/latest", body: #"{"assets":[{"name":"actions-runner-osx-arm64-2.338.0.tar.gz","browser_download_url":"https://example.invalid/runner.tar.gz","digest":"sha256:\#(String(repeating: "a", count: 64))"}]}"#),
-            .init(path: "/repos/owner/Project/actions/permissions/fork-pr-contributor-approval", body: #"{"approval_policy":"all_external_contributors"}"#),
-            .init(path: "/repos/owner/Project/actions/runners/registration-token", body: #"{"token":"registration-token"}"#),
+            .init(path: "/repositories/1", body: #"{"id":1,"full_name":"owner/Project","private":true,"visibility":"private"}"#),
+            .init(path: "/repositories/1/actions/permissions/fork-pr-workflows-private-repos", body: #"{"run_workflows_from_fork_pull_requests":false}"#),
+            .init(path: "/repositories/1/actions/runners/registration-token", body: #"{"token":"registration-token"}"#),
             bothRunners,
         ] + listing + [
             // Unlinking removes this Mac's runner while the managed Mac does not answer.
@@ -687,7 +688,7 @@ struct HostPairingTests {
         #expect(try RunnerDirectory(url: newRunnerFolder).isRemoved())
         #expect(manager.github.runnerStatuses.isEmpty)
         #expect(try GitHubHostConfiguration.load(from: record).unlinkedRepositories.isEmpty)
-        #expect(await transport.requests.count == 24 + 2 * scaleSetLookup.count)
+        #expect(await transport.requests.count == 25 + 2 * scaleSetLookup.count)
 
         await managed.management.shutDown()
         await macs.shutDown()
@@ -947,17 +948,20 @@ struct HostPairingTests {
         let installs = Installs()
         let listing: [GitHubTestTransport.Reply] = [
             .init(path: "/user/installations", body: #"{"installations":[{"id":10}]}"#),
-            .init(path: "/user/installations/10/repositories", body: #"{"repositories":[{"id":1,"full_name":"owner/Project","private":false}]}"#),
+            .init(path: "/user/installations/10/repositories", body: #"{"repositories":[{"id":1,"full_name":"owner/Project","private":true,"visibility":"private"}]}"#),
         ]
         let noRunners = GitHubTestTransport.Reply(path: "/repos/owner/Project/actions/runners", body: #"{"runners":[]}"#)
         // Restoring the sign-in lists the repositories, and the limit change synchronizes once.
         let transport = GitHubTestTransport(listing + listing + [
             noRunners,
-            .init(path: "/repos/owner/Project/actions/permissions/fork-pr-contributor-approval", body: #"{"approval_policy":"all_external_contributors"}"#),
+            .init(path: "/repos/owner/Project/actions/permissions/fork-pr-workflows-private-repos", body: #"{"run_workflows_from_fork_pull_requests":false}"#),
             .init(path: "/repos/actions/runner/releases/latest", body: #"{"assets":[{"name":"actions-runner-osx-arm64-2.338.0.tar.gz","browser_download_url":"https://example.invalid/runner.tar.gz","digest":"sha256:\#(String(repeating: "a", count: 64))"}]}"#),
-            .init(path: "/repos/owner/Project/actions/permissions/fork-pr-contributor-approval", body: #"{"approval_policy":"all_external_contributors"}"#),
-            .init(path: "/repos/owner/Project/actions/runners/registration-token", body: #"{"token":"registration-token"}"#),
-            .init(path: "/repos/owner/Project/actions/permissions/fork-pr-contributor-approval", body: #"{"approval_policy":"all_external_contributors"}"#),
+            .init(path: "/repositories/1", body: #"{"id":1,"full_name":"owner/Project","private":true,"visibility":"private"}"#),
+            .init(path: "/repositories/1/actions/permissions/fork-pr-workflows-private-repos", body: #"{"run_workflows_from_fork_pull_requests":false}"#),
+            .init(path: "/repositories/1/actions/runners/registration-token", body: #"{"token":"registration-token"}"#),
+            .init(path: "/repositories/1", body: #"{"id":1,"full_name":"owner/Project","private":true,"visibility":"private"}"#),
+            .init(path: "/repositories/1/actions/permissions/fork-pr-workflows-private-repos", body: #"{"run_workflows_from_fork_pull_requests":false}"#),
+            .init(path: "/repositories/1/actions/runners/registration-token", body: #"{"token":"registration-token"}"#),
             noRunners,
         ])
         let client = await transport.client
@@ -1000,7 +1004,7 @@ struct HostPairingTests {
         try await waitUntil { await installs.requests.count == 2 }
         try await waitUntil { !host.github.isSynchronizing }
         #expect(await installs.requests.allSatisfy { $0.registrationToken == "registration-token" })
-        #expect(await transport.requests.count == 11)
+        #expect(await transport.requests.count == 14)
         await #expect(throws: HostLinkError.refused("Managed changes its runners only for its managing Mac.")) {
             _ = try await dashboard.requestRunners(.inventory, from: shown.id)
         }
@@ -2778,10 +2782,10 @@ struct HostPairingTests {
             sha256Checksum: "", registrationToken: "test-token", labels: [], replaceRegistration: false
         )
         let answer = try await HostLink.send(
-            .runners(.install(installation)), to: endpoint, key: mac.pairing.symmetricKey, identity: mac.id.uuidString, version: 8
+            .runners(.installPrivateRunner(installation)), to: endpoint, key: mac.pairing.symmetricKey, identity: mac.id.uuidString, version: 31
         )
         guard case .refused(let reason) = answer, reason.contains("Update the managing Mac") else {
-            Issue.record("Expected the Mac to ask for a manager that checks fork workflow approval.")
+            Issue.record("Expected the Mac to ask for a manager that checks repository visibility.")
             return
         }
 

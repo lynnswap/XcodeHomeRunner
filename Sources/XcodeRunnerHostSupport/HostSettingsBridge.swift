@@ -71,17 +71,23 @@ package struct GitHubRepository: Codable, Equatable, Identifiable, Sendable {
     package let fullName: String
     // Saved selections and reports from earlier hosts omit GitHub's visibility flag.
     package var isPrivate: Bool?
+    // GitHub also sets its private flag on internal repositories.
+    package var visibility: String?
+    package var allowsNativeRunner: Bool { isPrivate == true && visibility == "private" }
+    package var requiresNativeRemoval: Bool { isPrivate == false || visibility == "public" || visibility == "internal" }
 
-    package init(id: Int, fullName: String, isPrivate: Bool? = nil) {
+    package init(id: Int, fullName: String, isPrivate: Bool? = nil, visibility: String? = nil) {
         self.id = id
         self.fullName = fullName
         self.isPrivate = isPrivate
+        self.visibility = visibility
     }
 
     enum CodingKeys: String, CodingKey {
         case id
         case fullName = "full_name"
         case isPrivate = "private"
+        case visibility
     }
 }
 
@@ -96,7 +102,7 @@ package struct HostGitHubRepositorySettings: Codable, Sendable, Equatable {
 
 package enum HostSettingsBridgeRequest: Codable, Sendable {
     case getRepositories
-    case updateRepositories([Int])
+    case selectRepositoriesWithPrivateRunners([Int])
     case updateRunnerLabels([String])
     case setPaused(Bool)
 }

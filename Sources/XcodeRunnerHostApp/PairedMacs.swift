@@ -227,7 +227,7 @@ struct PairedRunnerMac: RunnerMac {
 
     func install(_ request: RunnerProvisioner.InstallationRequest) async throws {
         try await macs.synchronizeSettings(beforeRegistering: id)
-        try await change(.install(request))
+        try await change(.installPrivateRunner(request))
     }
 
     func markUnregistering(_ runner: String, from repositoryID: Int) async throws -> Bool {
@@ -1073,7 +1073,7 @@ final class PairedMacs: MacList {
 
     /// Sends explicit edits, or asks the host to retry registration against its current saved selection.
     func applyRepositorySelection(_ selection: Set<Int>?, of id: HostPairing.ID) async {
-        await changeGitHub(selection.map(GitHubRequest.applySelection) ?? .retryRunnerRegistration, of: id)
+        await changeGitHub(selection.map(GitHubRequest.selectRepositoriesWithPrivateRunners) ?? .retryPrivateRunnerRegistration, of: id)
     }
 
     /// Opens the page that chooses the repositories of the host's GitHub App, in this Mac's browser.
@@ -1316,7 +1316,7 @@ extension HostLinkRequest {
         case .runners(let request):
             switch request {
             case .prepareArchive: PairedMacs.downloadTimeout
-            case .install: PairedMacs.changeTimeout
+            case .installPrivateRunner: PairedMacs.changeTimeout
             default: HostLink.requestTimeout
             }
         case .simulatorRuntimes(.list, _), .simulatorRuntimes(.install, _): PairedMacs.changeTimeout

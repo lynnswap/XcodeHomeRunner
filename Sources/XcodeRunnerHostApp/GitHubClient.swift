@@ -281,7 +281,7 @@ struct GitHubClient: Sendable {
     }
 
     func removeJobScaleSet(_ name: String, in repository: GitHubRepository, accessToken: String) async throws {
-        let token = try await registrationToken(repository: repository, accessToken: accessToken)
+        let token = try await registrationToken(path: "repositories/\(repository.id)", accessToken: accessToken)
         try await GitHubRunnerScaleSet.remove(name: name, repository: repository.fullName, registrationToken: token, transport: transport)
     }
 
@@ -317,45 +317,40 @@ struct GitHubClient: Sendable {
     func authorizeJob(in repositoryID: Int, issueToken: Bool, accessToken: String) async throws -> GitHubRunnerScaleSet.Grant? {
         let path = "repositories/\(repositoryID)"
         let repository: GitHubRepository = try await api(path: path, accessToken: accessToken, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData)
-        try await requireForkApproval(for: repository, path: path, accessToken: accessToken)
+        guard repository.id == repositoryID else { throw ProvisioningError("The selected GitHub repository changed.") }
+        try await requireNativeRunner(for: repository, path: path, accessToken: accessToken)
         guard issueToken else { return nil }
         return .init(repository: repository.fullName, registrationToken: try await registrationToken(path: path, accessToken: accessToken))
     }
 
     /// Reads the repository settings GitHub uses before it assigns a fork workflow to a runner.
     func requireForkApproval(for repository: GitHubRepository, accessToken: String) async throws {
-        try await requireForkApproval(for: repository, path: "repos/\(repository.fullName)", accessToken: accessToken)
+        try await requireNativeRunner(for: repository, path: "repos/\(repository.fullName)", accessToken: accessToken)
     }
 
-    private func requireForkApproval(for repository: GitHubRepository, path: String, accessToken: String) async throws {
-        guard let isPrivate = repository.isPrivate else {
-            throw ProvisioningError("GitHub did not report the visibility of \(repository.fullName). Cannot verify fork workflow settings.")
+    private func requireNativeRunner(for repository: GitHubRepository, path: String, accessToken: String) async throws {
+        guard repository.allowsNativeRunner else {
+            throw ProvisioningError("Native runners require a verified private repository. Use an isolated VM for public repositories.")
         }
-        let path = path + "/actions/permissions"
-        if isPrivate {
-            struct Policy: Decodable {
-                let run_workflows_from_fork_pull_requests: Bool
-                let require_approval_for_fork_pr_workflows: Bool?
-            }
-            let policy: Policy = try await api(
-                path: path + "/fork-pr-workflows-private-repos", accessToken: accessToken, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData
-            )
-            guard !policy.run_workflows_from_fork_pull_requests || policy.require_approval_for_fork_pr_workflows == true else {
-                throw ProvisioningError("In GitHub Settings > Actions > General, disable workflows from fork pull requests or require approval for them.")
-            }
-        } else {
-            struct Policy: Decodable { let approval_policy: String }
-            let policy: Policy = try await api(
-                path: path + "/fork-pr-contributor-approval", accessToken: accessToken, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData
-            )
-            guard policy.approval_policy == "all_external_contributors" else {
-                throw ProvisioningError("In GitHub Settings > Actions > General, choose Require approval for all external contributors.")
-            }
+        struct Policy: Decodable {
+            let run_workflows_from_fork_pull_requests: Bool
+            let require_approval_for_fork_pr_workflows: Bool?
+        }
+        let policy: Policy = try await api(
+            path: path + "/actions/permissions/fork-pr-workflows-private-repos", accessToken: accessToken,
+            cachePolicy: .reloadIgnoringLocalAndRemoteCacheData
+        )
+        guard !policy.run_workflows_from_fork_pull_requests || policy.require_approval_for_fork_pr_workflows == true else {
+            throw ProvisioningError("In GitHub Settings > Actions > General, disable workflows from fork pull requests or require approval for them.")
         }
     }
 
     func registrationToken(repository: GitHubRepository, accessToken: String) async throws -> String {
-        try await registrationToken(path: "repos/\(repository.fullName)", accessToken: accessToken)
+        guard let grant = try await authorizeJob(in: repository.id, issueToken: true, accessToken: accessToken),
+              grant.repository.caseInsensitiveCompare(repository.fullName) == .orderedSame else {
+            throw ProvisioningError("The repository changed during setup. Reload repositories and retry.")
+        }
+        return grant.registrationToken
     }
 
     private func registrationToken(path: String, accessToken: String) async throws -> String {

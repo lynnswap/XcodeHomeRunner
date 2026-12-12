@@ -265,7 +265,7 @@ package struct HostSettingsService: Sendable {
         case .storage(let directory):
             _ = try await installation.requestStorageDirectory(URL(filePath: directory))
         case .githubRepositories(let ids):
-            switch try await hostRequest(.updateRepositories(ids)) {
+            switch try await hostRequest(.selectRepositoriesWithPrivateRunners(ids)) {
             case .repositories(let saved, let synchronizationError):
                 if let synchronizationError { errors.append(synchronizationError) }
                 return HostSettingsUpdateResult(

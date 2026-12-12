@@ -4,10 +4,11 @@ import XcodeRunnerKit
 import XcodeRunnerHostSupport
 
 package enum GitHubRunnerAccess: String, Codable, Sendable {
-    case connect
+    // A peer predating the private-only check must not acknowledge a native job.
+    case connect = "connectPrivate"
     case queuedJobs
     case checkConnection
-    case acceptJob
+    case acceptJob = "acceptPrivateJob"
 }
 
 /// One repository runner's GitHub scale set. An offer remains on GitHub until the host acquires it.

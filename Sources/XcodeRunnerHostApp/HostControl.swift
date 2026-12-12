@@ -97,7 +97,7 @@ struct HostControl: AsyncParsableCommand {
                 }
             }
             for request in settingsRequests { try await HostControl.perform(request, host: host, mac: mac.mac) }
-            if let selection { try await HostControl.perform(.github(.applySelection(selection)), on: host) }
+            if let selection { try await HostControl.perform(.github(.selectRepositoriesWithPrivateRunners(selection)), on: host) }
         }
     }
 

@@ -127,7 +127,9 @@ struct GitHubClientTests {
         let transport = GitHubTestTransport([
             .init(path: path, body: #"{"workflow_runs":[]}"#,
                   headers: ["X-RateLimit-Limit": "5000", "X-RateLimit-Remaining": "500", "X-RateLimit-Reset": reset]),
-            .init(path: "/repos/example/project/actions/runners/registration-token", body: #"{"token":"grant"}"#),
+            .init(path: "/repositories/7", body: #"{"id":7,"full_name":"example/project","private":true,"visibility":"private"}"#),
+            .init(path: "/repositories/7/actions/permissions/fork-pr-workflows-private-repos", body: #"{"run_workflows_from_fork_pull_requests":false}"#),
+            .init(path: "/repositories/7/actions/runners/registration-token", body: #"{"token":"grant"}"#),
             .init(path: path, body: #"{"workflow_runs":[]}"#,
                   headers: ["X-RateLimit-Limit": "5000", "X-RateLimit-Remaining": "2500", "X-RateLimit-Reset": reset])
         ] + Array(repeating: .init(path: path, body: #"{"workflow_runs":[]}"#), count: 4))
@@ -455,10 +457,20 @@ struct GitHubClientTests {
         ) == true)
     }
 
+    @Test(arguments: [true, false]) func nativeAdmissionRejectsPublicRepositories(issueToken: Bool) async throws {
+        let transport = GitHubTestTransport([
+            .init(path: "/repositories/1", body: #"{"id":1,"full_name":"owner/Project","private":false}"#),
+        ])
+        let client = await transport.client
+        await #expect(throws: ProvisioningError.self) {
+            _ = try await client.authorizeJob(in: 1, issueToken: issueToken, accessToken: "user")
+        }
+    }
+
     @Test func jobGrantUsesTheSelectedRepositoryIDAfterARename() async throws {
         let transport = GitHubTestTransport([
-            .init(path: "/repositories/1", body: #"{"id":1,"full_name":"owner/Renamed","private":false}"#),
-            .init(path: "/repositories/1/actions/permissions/fork-pr-contributor-approval", body: #"{"approval_policy":"all_external_contributors"}"#),
+            .init(path: "/repositories/1", body: #"{"id":1,"full_name":"owner/Renamed","private":true,"visibility":"private"}"#),
+            .init(path: "/repositories/1/actions/permissions/fork-pr-workflows-private-repos", body: #"{"run_workflows_from_fork_pull_requests":false}"#),
             .init(path: "/repositories/1/actions/runners/registration-token", body: #"{"token":"registration"}"#),
         ])
         let client = await transport.client
@@ -467,10 +479,22 @@ struct GitHubClientTests {
         #expect(grant?.registrationToken == "registration")
     }
 
+    @Test func internalVisibilityDoesNotQualifyAsPrivate() async throws {
+        let transport = GitHubTestTransport([
+            .init(path: "/repositories/1", body: #"{"id":1,"full_name":"owner/App","private":true,"visibility":"internal"}"#),
+        ])
+        let client = await transport.client
+        await #expect(throws: ProvisioningError.self) {
+            _ = try await client.authorizeJob(in: 1, issueToken: false, accessToken: "user")
+        }
+    }
+
     @Test func runnerRegistrationUsesTheRepositoryEndpoint() async throws {
         let transport = GitHubTestTransport([
             .init(path: "/repos/owner/repository/actions/runners", body: #"{"runners":[{"id":3,"name":"runner-1","status":"online","busy":true,"labels":[{"name":"xcode-runner"}]}]}"#),
-            .init(path: "/repos/owner/repository/actions/runners/registration-token", body: #"{"token":"registration"}"#),
+            .init(path: "/repositories/1", body: #"{"id":1,"full_name":"owner/repository","private":true,"visibility":"private"}"#),
+            .init(path: "/repositories/1/actions/permissions/fork-pr-workflows-private-repos", body: #"{"run_workflows_from_fork_pull_requests":false}"#),
+            .init(path: "/repositories/1/actions/runners/registration-token", body: #"{"token":"registration"}"#),
         ])
         let client = await transport.client
         let repository = GitHubRepository(id: 1, fullName: "owner/repository")
@@ -479,20 +503,19 @@ struct GitHubClientTests {
         #expect(runners.first?.labels.map(\.name) == ["xcode-runner"])
         #expect(try await client.registrationToken(repository: repository, accessToken: "user") == "registration")
         let requests = await transport.requests
-        #expect(requests.map(\.httpMethod) == ["GET", "POST"])
+        #expect(requests.map(\.httpMethod) == ["GET", "GET", "GET", "POST"])
     }
 
     @Test func forkApprovalUsesTheRepositorysActionsSettings() async throws {
         let prefix = "/repos/owner/project/actions/permissions/"
         let transport = GitHubTestTransport([
-            .init(path: prefix + "fork-pr-contributor-approval", body: #"{"approval_policy":"first_time_contributors"}"#),
             .init(path: prefix + "fork-pr-workflows-private-repos", body: #"{"run_workflows_from_fork_pull_requests":false}"#),
             .init(path: prefix + "fork-pr-workflows-private-repos", body: #"{"run_workflows_from_fork_pull_requests":true,"require_approval_for_fork_pr_workflows":true}"#),
             .init(path: prefix + "fork-pr-workflows-private-repos", body: #"{"run_workflows_from_fork_pull_requests":true,"require_approval_for_fork_pr_workflows":false}"#),
         ])
         let client = await transport.client
         let publicRepo = GitHubRepository(id: 1, fullName: "owner/project", isPrivate: false)
-        let privateRepo = GitHubRepository(id: 2, fullName: "owner/project", isPrivate: true)
+        let privateRepo = GitHubRepository(id: 2, fullName: "owner/project", isPrivate: true, visibility: "private")
         await #expect(throws: ProvisioningError.self) { try await client.requireForkApproval(for: publicRepo, accessToken: "user") }
         try await client.requireForkApproval(for: privateRepo, accessToken: "user")
         try await client.requireForkApproval(for: privateRepo, accessToken: "user")
@@ -520,7 +543,9 @@ struct GitHubClientTests {
 
     @Test func permissionFailuresKeepGitHubsExplanation() async throws {
         let transport = GitHubTestTransport([
-            .init(path: "/repos/owner/repository/actions/runners/registration-token",
+            .init(path: "/repositories/1", body: #"{"id":1,"full_name":"owner/repository","private":true,"visibility":"private"}"#),
+            .init(path: "/repositories/1/actions/permissions/fork-pr-workflows-private-repos", body: #"{"run_workflows_from_fork_pull_requests":false}"#),
+            .init(path: "/repositories/1/actions/runners/registration-token",
                   body: #"{"message":"Resource not accessible by integration"}"#, status: 403),
         ])
         let client = await transport.client

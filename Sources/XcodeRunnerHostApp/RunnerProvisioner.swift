@@ -193,7 +193,7 @@ actor RunnerProvisioner {
     /// - Parameter unlinked: Repositories that left the selection. Only runners that GitHub lists for them are
     ///   removed, and a busy runner is removed at a later call, after its job finishes.
     func reconcile(
-        repositories: [GitHubRepository], unlinked: [GitHubRepository] = [], capacity: Int, token: String
+        repositories: [GitHubRepository], unlinked: [GitHubRepository] = [], retained: Set<Int> = [], capacity: Int, token: String
     ) async throws -> [RepositoryRunnerStatus] {
         guard !isReconciling else {
             return repositories.map {
@@ -217,6 +217,46 @@ actor RunnerProvisioner {
         let initialScan = Self.localRunners(in: inventory)
         let initialLocal = initialScan.runners
         var snapshots: [Int: Result<[GitHubRunner], any Error>] = [:]
+        var resolvedRepositories: [String: Result<GitHubRepository?, any Error>] = [:]
+        func resolve(_ fullName: String) async -> Result<GitHubRepository?, any Error> {
+            do {
+                try Task.checkCancellation()
+                return .success(try await client.repository(fullName: fullName, accessToken: token))
+            } catch GitHubError.response(status: 404, message: _) {
+                return .success(nil)
+            } catch { return .failure(error) }
+        }
+        // Resolve legacy registrations before asking for admin-only runner listings.
+        if unlinked.contains(where: \.requiresNativeRemoval) {
+            for local in initialLocal where local.job == nil {
+                if let name = local.registration.repositoryFullName, resolvedRepositories[name.lowercased()] == nil,
+                   !(repositories + unlinked).contains(where: { name.caseInsensitiveCompare($0.fullName) == .orderedSame }) {
+                    resolvedRepositories[name.lowercased()] = await resolve(name)
+                }
+            }
+        }
+        // A public selection stays visible in Actions. Only contact the runners API on Macs
+        // that can still own a native registration, including interrupted installations.
+        let unlinked = unlinked.filter { repository in
+            if !repository.requiresNativeRemoval || !initialScan.problems.isEmpty { return true }
+            let pending = initialLocal.contains {
+                if let job = $0.job { return job.repositoryID == repository.id }
+                guard let name = $0.registration.repositoryFullName else { return false }
+                if name.caseInsensitiveCompare(repository.fullName) == .orderedSame { return true }
+                guard let resolution = resolvedRepositories[name.lowercased()] else { return false }
+                do { return try resolution.get()?.id == repository.id } catch { return true }
+            } || inventory.folders.contains { folder in
+                do {
+                    guard try !folder.isRemoved() else { return false }
+                    return try folder.incompleteInstallationOwner() == String(repository.id)
+                        || folder.unregisteringRepository() == String(repository.id)
+                } catch { return true }
+            }
+            if !pending {
+                statuses.append(Self.removalStatus(repository: repository, remaining: 0, busyCount: 0, problems: []))
+            }
+            return pending
+        }
         for repository in repositories + unlinked {
             do {
                 try Task.checkCancellation()
@@ -224,28 +264,14 @@ actor RunnerProvisioner {
                 snapshots[repository.id] = .success(runners)
             } catch { snapshots[repository.id] = .failure(error) }
         }
-        var resolvedRepositories: [String: Result<GitHubRepository?, any Error>] = [:]
-        for local in initialLocal {
-            guard local.job == nil, let fullName = local.registration.repositoryFullName, resolvedRepositories[fullName.lowercased()] == nil else { continue }
-            let needsResolution = (repositories + unlinked).contains { repository in
-                guard fullName.caseInsensitiveCompare(repository.fullName) != .orderedSame,
-                      let snapshot = snapshots[repository.id], case .success(let remote) = snapshot else { return false }
+        for local in initialLocal where local.job == nil {
+            guard let name = local.registration.repositoryFullName, resolvedRepositories[name.lowercased()] == nil else { continue }
+            if (repositories + unlinked).contains(where: { repository in
+                guard name.caseInsensitiveCompare(repository.fullName) != .orderedSame,
+                      case .success(let remote) = snapshots[repository.id] else { return false }
                 return remote.contains(where: local.matches)
-            }
-            guard needsResolution else { continue }
-            do {
-                try Task.checkCancellation()
-                resolvedRepositories[fullName.lowercased()] = .success(
-                    try await client.repository(fullName: fullName, accessToken: token)
-                )
-            } catch let error as GitHubError {
-                if case .response(status: 404, message: _) = error {
-                    resolvedRepositories[fullName.lowercased()] = .success(nil)
-                } else {
-                    resolvedRepositories[fullName.lowercased()] = .failure(error)
-                }
-            } catch {
-                resolvedRepositories[fullName.lowercased()] = .failure(error)
+            }) {
+                resolvedRepositories[name.lowercased()] = await resolve(name)
             }
         }
         var localOwnership: [Int: Result<[LocalRunner], any Error>] = [:]
@@ -388,9 +414,8 @@ actor RunnerProvisioner {
                         archive = archiveResult
                     }
                     let prepared = try archiveResult.get()
-                    // The paired Mac may have spent several minutes downloading the runner since the first check.
-                    try await client.requireForkApproval(for: repository, accessToken: token)
-                    let registrationToken = try await client.registrationToken(repository: repository, accessToken: token)
+                    // Issuing a native token rechecks visibility and fork policy after the download.
+                    var registrationToken = try await client.registrationToken(repository: repository, accessToken: token)
                     var nextSlot = 1
                     do {
                         for (index, kind) in missing.enumerated() {
@@ -399,9 +424,6 @@ actor RunnerProvisioner {
                             else if inventory.environmentLabels != nil { labels = labels.filter { !RunnerEnvironment.isSimulatorLabel($0) } }
                             if !extraCapacity.isEmpty { labels.insert(kind.rawValue) }
                             try Task.checkCancellation()
-                            if index > 0 {
-                                try await client.requireForkApproval(for: repository, accessToken: token)
-                            }
                             let name: String
                             var replaceRegistration = false
                             while true {
@@ -417,6 +439,9 @@ actor RunnerProvisioner {
                                     name = candidate
                                     break
                                 }
+                            }
+                            if index > 0 {
+                                registrationToken = try await client.registrationToken(repository: repository, accessToken: token)
                             }
                             try await mac.install(InstallationRequest(
                                 repository: repository, runnerName: name, archive: prepared.url,
@@ -472,39 +497,62 @@ actor RunnerProvisioner {
                 // Provisioning can take long enough for an idle runner to start a job, so its state is listed again.
                 let remote = try await client.listRunners(repository: repository, accessToken: token)
                 var candidates: [(folder: RunnerFolder, name: String, registered: GitHubRunner?)] = []
-                for runner in initialLocal where runner.isHosted && !runner.hasIndividualService {
-                    // A local name alone can belong to another repository that took it after a rename.
-                    if let registered = remote.first(where: runner.matches),
-                       try runner.belongs(to: repository, remote: remote, resolvedRepositories: resolvedRepositories) {
-                        candidates.append((runner.folder, runner.name, registered))
-                    } else if try runner.job?.repositoryID == repository.id || runner.folder.unregisteringRepository() == String(repository.id) {
-                        // GitHub removed the registration before the folder could be marked.
-                        candidates.append((runner.folder, runner.name, nil))
+                var individual = 0
+                var manual = 0
+                for runner in initialLocal {
+                    do {
+                        if runner.hasIndividualService || !runner.isHosted {
+                            guard retained.contains(repository.id),
+                                  try runner.belongs(to: repository, remote: remote, resolvedRepositories: resolvedRepositories) else { continue }
+                            if runner.hasIndividualService { individual += 1 }
+                            else if try runner.folder.incompleteInstallationOwner() != String(repository.id) { manual += 1 }
+                        } else if let registered = remote.first(where: runner.matches),
+                                  try runner.belongs(to: repository, remote: remote, resolvedRepositories: resolvedRepositories) {
+                            candidates.append((runner.folder, runner.name, registered))
+                        } else if try runner.job?.repositoryID == repository.id || runner.folder.unregisteringRepository() == String(repository.id) {
+                            // GitHub removed the registration before the folder could be marked.
+                            candidates.append((runner.folder, runner.name, nil))
+                        }
+                    } catch {
+                        problems.append(.failed("Could not inspect \(runner.name): \(error.localizedDescription)"))
+                        if let error = error as? GitHubError, case .response(status: 401, message: _) = error { authenticationError = error }
                     }
                 }
+                if individual > 0 { problems.append(.individualServices(count: individual)) }
+                if manual > 0 { problems.append(.unhostedRegistrations(count: manual)) }
                 // An installation that stopped before opting in to the host is also this repository's runner.
                 for folder in inventory.folders {
-                    guard try !folder.isHosted(), try !folder.hasIndividualService(), try !folder.isRemoved(),
-                          try folder.incompleteInstallationOwner() == String(repository.id) else { continue }
-                    if try folder.hasRegistration() {
-                        let registration = try folder.registration()
-                        let name = registration.agentName ?? folder.name
-                        candidates.append((folder, name, remote.first { $0.id == registration.agentId && $0.name == name }))
-                    } else if let registered = remote.first(where: { $0.name == folder.name }) {
-                        // The official runner registers remotely before saving its local .runner settings, so this
-                        // installation's registration cannot be online. Another Mac with the same name can own one that is.
-                        guard registered.status == "offline", !registered.busy else {
-                            remaining += 1
-                            problems.append(.failed("The incomplete runner \(registered.name) must be offline and idle before it can be removed. It was left unchanged."))
-                            continue
+                    do {
+                        guard try !folder.isHosted(), try !folder.hasIndividualService(), try !folder.isRemoved(),
+                              try folder.incompleteInstallationOwner() == String(repository.id) else { continue }
+                        if try folder.hasRegistration() {
+                            let registration = try folder.registration()
+                            let name = registration.agentName ?? folder.name
+                            candidates.append((folder, name, remote.first { $0.id == registration.agentId && $0.name == name }))
+                        } else if let registered = remote.first(where: { $0.name == folder.name }) {
+                            // The official runner registers remotely before saving its local .runner settings, so this
+                            // installation's registration cannot be online. Another Mac with the same name can own one that is.
+                            guard registered.status == "offline", !registered.busy else {
+                                remaining += 1
+                                problems.append(.failed("The incomplete runner \(registered.name) must be offline and idle before it can be removed. It was left unchanged."))
+                                continue
+                            }
+                            candidates.append((folder, folder.name, registered))
+                        } else {
+                            candidates.append((folder, folder.name, nil))
                         }
-                        candidates.append((folder, folder.name, registered))
-                    } else {
-                        candidates.append((folder, folder.name, nil))
+                    } catch {
+                        problems.append(.failed("Could not inspect \(folder.name): \(error.localizedDescription)"))
                     }
                 }
                 for candidate in candidates {
-                    let jobName = try candidate.folder.jobRegistration()?.name
+                    let jobName: String?
+                    do { jobName = try candidate.folder.jobRegistration()?.name }
+                    catch {
+                        remaining += 1
+                        problems.append(.failed("Could not inspect \(candidate.name): \(error.localizedDescription)"))
+                        continue
+                    }
                     if let jobName, remote.contains(where: { $0.name == jobName && $0.busy }) {
                         remaining += 1
                         busyCount += 1

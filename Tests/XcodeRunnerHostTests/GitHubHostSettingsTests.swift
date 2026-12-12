@@ -178,7 +178,7 @@ struct GitHubHostSettingsTests {
             refreshToken: nil, expiresAt: nil, refreshExpiresAt: nil
         )))
         let accessible = isStillAccessible
-            ? #"{"repositories":[{"id":1,"full_name":"owner/Renamed","private":false},{"id":2,"full_name":"owner/Previous"}]}"#
+            ? #"{"repositories":[{"id":1,"full_name":"owner/Renamed","private":true,"visibility":"private"},{"id":2,"full_name":"owner/Previous"}]}"#
             : #"{"repositories":[{"id":2,"full_name":"owner/Previous"}]}"#
         let listing: [GitHubTestTransport.Reply] = [
             .init(path: "/user/installations", body: #"{"installations":[{"id":10}]}"#),
@@ -186,7 +186,7 @@ struct GitHubHostSettingsTests {
         ]
         let transport = GitHubTestTransport(listing + listing + (isStillAccessible ? [
             .init(path: "/repos/owner/Renamed/actions/runners", body: #"{"runners":[{"id":1,"name":"existing","status":"online","busy":false,"labels":[]}]}"#),
-            .init(path: "/repos/owner/Renamed/actions/permissions/fork-pr-contributor-approval", body: #"{"approval_policy":"all_external_contributors"}"#),
+            .init(path: "/repos/owner/Renamed/actions/permissions/fork-pr-workflows-private-repos", body: #"{"run_workflows_from_fork_pull_requests":false}"#),
         ] : []))
         let client = await transport.client
         let pool = HostExecutionPool(directory: installation.poolDirectory)
@@ -234,15 +234,15 @@ struct GitHubHostSettingsTests {
         )))
         let transport = GitHubTestTransport([
             .init(path: "/user/installations", body: #"{"installations":[{"id":10}]}"#),
-            .init(path: "/user/installations/10/repositories", body: #"{"repositories":[{"id":1,"full_name":"owner/Project","private":false}]}"#),
+            .init(path: "/user/installations/10/repositories", body: #"{"repositories":[{"id":1,"full_name":"owner/Project","private":true,"visibility":"private"}]}"#),
             .init(path: "/user/installations", body: #"{"installations":[{"id":10}]}"#),
-            .init(path: "/user/installations/10/repositories", body: #"{"repositories":[{"id":1,"full_name":"owner/Project","private":false}]}"#),
+            .init(path: "/user/installations/10/repositories", body: #"{"repositories":[{"id":1,"full_name":"owner/Project","private":true,"visibility":"private"}]}"#),
             .init(path: "/repos/owner/Project/actions/runners", body: #"{"message":"Bad credentials"}"#, status: 401),
             .init(path: "/login/oauth/access_token", body: #"{"access_token":"fresh","refresh_token":"new-refresh","expires_in":28800,"refresh_token_expires_in":3600}"#),
             .init(path: "/user/installations", body: #"{"installations":[{"id":10}]}"#),
-            .init(path: "/user/installations/10/repositories", body: #"{"repositories":[{"id":1,"full_name":"owner/Project","private":false}]}"#),
+            .init(path: "/user/installations/10/repositories", body: #"{"repositories":[{"id":1,"full_name":"owner/Project","private":true,"visibility":"private"}]}"#),
             .init(path: "/repos/owner/Project/actions/runners", body: #"{"runners":[{"id":1,"name":"existing","status":"online","busy":false,"labels":[]}]}"#),
-            .init(path: "/repos/owner/Project/actions/permissions/fork-pr-contributor-approval", body: #"{"approval_policy":"all_external_contributors"}"#),
+            .init(path: "/repos/owner/Project/actions/permissions/fork-pr-workflows-private-repos", body: #"{"run_workflows_from_fork_pull_requests":false}"#),
         ])
         let client = await transport.client
         let pool = HostExecutionPool(directory: installation.poolDirectory)
@@ -283,7 +283,7 @@ struct GitHubHostSettingsTests {
                 body = #"{"installations":[{"id":10}]}"#
                 status = 200
             case "/user/installations/10/repositories":
-                body = #"{"repositories":[{"id":1,"full_name":"owner/Project","private":false}]}"#
+                body = #"{"repositories":[{"id":1,"full_name":"owner/Project","private":true,"visibility":"private"}]}"#
                 status = 200
             default:
                 body = #"{"message":"Bad credentials"}"#
@@ -307,7 +307,9 @@ struct GitHubHostSettingsTests {
         #expect(model.runnerStatuses.first?.errorMessage?.contains("Bad credentials") == true)
     }
 
-    @Test func deselectingARepositoryRemovesItsRunnersOnceSignedIn() async throws {
+    @Test(arguments: ["private", "public", "internal"])
+    func nativeRunnersRetireWhenDeselectedOrNoLongerPrivate(visibility: String) async throws {
+        let staysSelected = visibility != "private"
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let installation = HostInstallation(homeDirectory: root)
@@ -326,7 +328,7 @@ struct GitHubHostSettingsTests {
         )))
         let listing: [GitHubTestTransport.Reply] = [
             .init(path: "/user/installations", body: #"{"installations":[{"id":10}]}"#),
-            .init(path: "/user/installations/10/repositories", body: #"{"repositories":[{"id":1,"full_name":"owner/Unlinked"}]}"#),
+            .init(path: "/user/installations/10/repositories", body: #"{"repositories":[{"id":1,"full_name":"owner/Unlinked","private":\#(visibility != "public"),"visibility":"\#(visibility)"}]}"#),
         ]
         let runners = GitHubTestTransport.Reply(
             path: "/repos/owner/Unlinked/actions/runners",
@@ -334,7 +336,7 @@ struct GitHubHostSettingsTests {
         )
         let transport = GitHubTestTransport(listing + listing + [
             runners, runners, .init(path: "/repos/owner/Unlinked/actions/runners/7", body: "", status: 204),
-        ])
+        ] + (staysSelected ? listing + listing : []))
         let client = await transport.client
         let pool = HostExecutionPool(directory: installation.poolDirectory)
         try await pool.configure(maximumConcurrentJobs: 1)
@@ -344,17 +346,29 @@ struct GitHubHostSettingsTests {
         )
         model.storageIsReady = true
 
-        // Before the credentials are restored, removing the runners waits for sign-in.
-        #expect(try await model.updateRepositorySelection([])?.contains("Sign in") == true)
-        #expect(try !RunnerDirectory(url: directory).isRemoved())
-        #expect(try GitHubHostConfiguration.load(from: record).unlinkedRepositories == [repository])
+        if !staysSelected {
+            // Before the credentials are restored, removing the runners waits for sign-in.
+            #expect(try await model.updateRepositorySelection([])?.contains("Sign in") == true)
+            #expect(try !RunnerDirectory(url: directory).isRemoved())
+            #expect(try GitHubHostConfiguration.load(from: record).unlinkedRepositories == [repository])
+        }
 
         await model.restore()
         await model.synchronize()
         #expect(await transport.requests.last?.httpMethod == "DELETE")
         #expect(try RunnerDirectory(url: directory).isRemoved())
         #expect(model.runnerStatuses.isEmpty)
-        #expect(try GitHubHostConfiguration.load(from: record).unlinkedRepositories.isEmpty)
+        let saved = try GitHubHostConfiguration.load(from: record)
+        #expect(saved.unlinkedRepositories.isEmpty)
+        #expect(saved.repositories.map(\.id) == (staysSelected ? [repository.id] : []))
+        if staysSelected {
+            await model.synchronize()
+            #expect(model.runnerStatuses.isEmpty)
+            #expect(await transport.requests.last?.url?.path == "/user/installations/10/repositories")
+            try model.saveSelection([])
+            await model.synchronize()
+            #expect(try GitHubHostConfiguration.load(from: record).unlinkedRepositories.isEmpty)
+        }
     }
 
     @Test(arguments: [true, false])

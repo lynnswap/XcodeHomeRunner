@@ -404,10 +404,10 @@ final class GitHubHostSettings {
             case .reloadRepositories:
                 guard canReloadRepositories else { throw Self.busy }
                 await loadRepositories()
-            case .applySelection(let selectedIDs):
+            case .selectRepositoriesWithPrivateRunners(let selectedIDs):
                 do { try beginSelectionUpdate(selectedIDs) }
                 catch { throw HostSettingsError("Could not save the repository selection: \(error.localizedDescription)") }
-            case .retryRunnerRegistration:
+            case .retryPrivateRunnerRegistration:
                 try beginSelectionUpdate(nil)
             }
             return .github(report)
@@ -499,8 +499,17 @@ final class GitHubHostSettings {
                         excessCount: 0, problems: [.repositoryInaccessible], isUnlinked: true
                     )
                 }
-                let accessible = selected.compactMap { current[$0.id] }
-                let accessibleUnlinked = unlinked.compactMap { current[$0.id] }
+                // Public repositories remain available for Actions history, never for native provisioning.
+                let visible = selected.compactMap { current[$0.id] }
+                let accessible = visible.filter(\.allowsNativeRunner)
+                let unknown = visible.filter { !$0.allowsNativeRunner && !$0.requiresNativeRemoval }.map { repository in
+                    RepositoryRunnerStatus(
+                        repository: repository, desiredCount: 0, registeredCount: 0, onlineCount: 0, busyCount: 0,
+                        excessCount: 0, problems: [.failed("Could not verify repository visibility.")]
+                    )
+                }
+                // Retire native registrations after a visibility change without deselecting Actions history.
+                let accessibleUnlinked = unlinked.compactMap { current[$0.id] } + visible.filter(\.requiresNativeRemoval)
                 var macs: [(name: String?, statuses: [RepositoryRunnerStatus])] = []
                 var macName: String?
                 do {
@@ -519,16 +528,16 @@ final class GitHubHostSettings {
                     }
                 } catch let failure as RunnerProvisioningAuthenticationFailure {
                     // Keep the latest counts visible while the token is refreshed or the user signs in again.
-                    runnerStatuses = (RepositoryRunnerStatus.combining(macs + [(macName, failure.statuses)]) + inaccessible)
+                    runnerStatuses = (RepositoryRunnerStatus.combining(macs + [(macName, failure.statuses)]) + unknown + inaccessible)
                         .filter { !$0.hasFinishedRemoval }
                     throw failure.underlyingError
                 }
-                return RepositoryRunnerStatus.combining(macs) + inaccessible
+                return RepositoryRunnerStatus.combining(macs) + unknown + inaccessible
             }
             runnerStatuses = statuses.filter { !$0.hasFinishedRemoval }
             errorMessage = packageAccessError
             let finished = Set(statuses.filter(\.hasFinishedRemoval).map(\.id))
-            if !finished.isEmpty {
+            if configuration.unlinkedRepositories.contains(where: { finished.contains($0.id) }) {
                 var next = configuration
                 next.unlinkedRepositories.removeAll { finished.contains($0.id) }
                 try next.save(to: record)
@@ -543,12 +552,13 @@ final class GitHubHostSettings {
         _ provisioner: RunnerProvisioner, capacity: Int?, missingLimit: String,
         repositories: [GitHubRepository], unlinked: [GitHubRepository], token: String
     ) async throws -> [RepositoryRunnerStatus] {
+        let retained = savedRepositoryIDs.intersection(unlinked.map(\.id))
         guard let capacity else {
             let removals = unlinked.isEmpty
-                ? [] : try await provisioner.reconcile(repositories: [], unlinked: unlinked, capacity: 0, token: token)
+                ? [] : try await provisioner.reconcile(repositories: [], unlinked: unlinked, retained: retained, capacity: 0, token: token)
             return Self.unreconciled(repositories, unlinked: [], problem: .failed(missingLimit)) + removals
         }
-        return try await provisioner.reconcile(repositories: repositories, unlinked: unlinked, capacity: capacity, token: token)
+        return try await provisioner.reconcile(repositories: repositories, unlinked: unlinked, retained: retained, capacity: capacity, token: token)
     }
 
     /// Reconciles the runners of a Mac that this host manages, with that Mac's job limit.
@@ -595,7 +605,7 @@ final class GitHubHostSettings {
     func answer(_ request: RunnerRequest) async -> HostLinkReply {
         switch request {
         case .hostName, .inventory, .markLabelsApplied: break
-        case .prepareArchive, .install, .configureJobRunner, .markUnregistering, .retainRegistration, .markRemoved:
+        case .prepareArchive, .installPrivateRunner, .configureJobRunner, .markUnregistering, .retainRegistration, .markRemoved:
             guard storageIsReady, !isShuttingDown else {
                 return .refused("Runner changes wait until storage is ready and the runner host is running.")
             }
@@ -606,7 +616,7 @@ final class GitHubHostSettings {
                 case .hostName: return .hostName(try await mac.hostName())
                 case .inventory: return .runners(try await mac.runners())
                 case .prepareArchive(let download): return .archive(try await mac.prepareArchive(download))
-                case .install(let installation): try await mac.install(installation)
+                case .installPrivateRunner(let installation): try await mac.install(installation)
                 case let .markUnregistering(runner, repositoryID):
                     return try await mac.markUnregistering(runner, from: repositoryID) ? .completed : .finishingGitHubJob
                 case let .configureJobRunner(runner, repositoryID, labels, developerDirectory):
