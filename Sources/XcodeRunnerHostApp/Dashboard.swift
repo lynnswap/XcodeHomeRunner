@@ -330,6 +330,7 @@ final class Dashboard: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuIt
 
 enum DashboardPage: Hashable {
     case runs
+    case actions
     case settings(HostPane)
 }
 
@@ -367,6 +368,10 @@ final class DashboardWindowModel: PaneWindowModel {
                     subtitle: "All paired Macs", icon: .symbol("play.rectangle")
                 ),
                 SidebarRow(
+                    pane: DashboardPane(host: host.id, pane: .actions), title: "GitHub Actions",
+                    subtitle: "Workflow runs", icon: .symbol("arrow.triangle.branch")
+                ),
+                SidebarRow(
                     pane: DashboardPane(host: host.id, pane: .settings(.overview)), title: "Settings",
                     subtitle: answer?.report.stateTitle ?? connection.title, icon: HostPane.overview.icon,
                     status: answer.map { .init(symbol: $0.report.stateSymbol, color: $0.report.stateTint) }
@@ -397,6 +402,7 @@ final class DashboardWindowModel: PaneWindowModel {
         guard let host = pairing.dashboardHost else { return "Dashboard" }
         return switch shownPane {
         case .runs: "Runs"
+        case .actions: "GitHub Actions"
         case .settings(.overview): "Settings"
         case .settings(.mac): host.name
         case .settings(.managedMac(let id)): pairing.macsManaged(by: host.id).listedMacs.first { $0.id == id }?.name ?? "Mac"
@@ -423,6 +429,12 @@ final class DashboardSplitViewController: PaneSplitViewController {
             return NoMacsViewController(pairing: pairing, canPairHost: canPairHost) { [weak self] in self?.showMacOnDashboard(nil) }
         }
         switch model.shownPane {
+        case .actions:
+            let controller = NSHostingController(rootView: ActionsView(pairing: pairing, host: host) { [model] in
+                model.pane = .settings(.overview)
+            })
+            controller.sizingOptions = []
+            return controller
         case .runs:
             let controller = NSHostingController(rootView: RunsView(pairing: pairing, host: host))
             controller.sizingOptions = []

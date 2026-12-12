@@ -449,15 +449,18 @@ struct GitHubClient: Sendable {
     }
 
     private func pages<Element: Sendable>(
-        path: String, accessToken: String, decode: (Data) throws -> [Element]
+        path: String, accessToken: String, cachePolicy: URLRequest.CachePolicy = .useProtocolCachePolicy,
+        decode: (Data) throws -> [Element]
     ) async throws -> [Element] {
         var unused: [URL: Page<Element>] = [:]
-        return try await pages(path: path, accessToken: accessToken, source: nil, previous: [:], saving: &unused, decode: decode)
+        return try await pages(path: path, accessToken: accessToken, source: nil, previous: [:], saving: &unused,
+                               cachePolicy: cachePolicy, decode: decode)
     }
 
     private func pages<Element: Sendable>(
         path: String, accessToken: String, query: [URLQueryItem] = [], source: QueueSource?,
-        previous: [URL: Page<Element>], saving: inout [URL: Page<Element>], decode: (Data) throws -> [Element]
+        previous: [URL: Page<Element>], saving: inout [URL: Page<Element>],
+        cachePolicy: URLRequest.CachePolicy = .useProtocolCachePolicy, decode: (Data) throws -> [Element]
     ) async throws -> [Element] {
         var all: [Element] = []
         var page = 1
@@ -475,6 +478,7 @@ struct GitHubClient: Sendable {
                 (data, response) = try await source.quota.read(request, repository: source.repository,
                                                              timeline: source.timeline, transport: transport)
             } else {
+                request.cachePolicy = cachePolicy
                 (data, response) = try await self.request(request)
             }
             let next = response.value(forHTTPHeaderField: "Link").map { $0.contains("rel=\"next\"") }
@@ -500,6 +504,29 @@ struct GitHubClient: Sendable {
         request.httpMethod = method
         request.cachePolicy = cachePolicy
         return try JSONDecoder().decode(Result.self, from: await self.request(request).0)
+    }
+
+    func actionRuns(in repository: Int, accessToken: String) async throws -> [ActionRun] {
+        struct Listing: Decodable { let workflowRuns: [ActionRun] }
+        let url = URL(string: "https://api.github.com/")!.appending(path: "repositories/\(repository)/actions/runs")
+            .appending(queryItems: [.init(name: "per_page", value: "30")])
+        var request = apiRequest(url: url, accessToken: accessToken)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return try decoder.decode(Listing.self, from: await self.request(request).0).workflowRuns
+    }
+
+    func actionJobs(in repository: Int, run: Int64, attempt: Int?, accessToken: String) async throws -> [ActionJob] {
+        struct Listing: Decodable { let jobs: [ActionJob] }
+        let suffix = attempt.map { "/attempts/\($0)" } ?? ""
+        let path = "repositories/\(repository)/actions/runs/\(run)\(suffix)/jobs"
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return try await pages(path: path, accessToken: accessToken, cachePolicy: .reloadIgnoringLocalCacheData) {
+            try decoder.decode(Listing.self, from: $0).jobs
+        }
     }
 
     private func apiRequest(url: URL, accessToken: String?) -> URLRequest {

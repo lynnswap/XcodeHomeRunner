@@ -143,7 +143,15 @@ enum HostPreview {
             )))
         }
         let client = GitHubClient(transport: { request in
-            let body = request.url?.path == "/user/installations" ? #"{"installations":[{"id":1}]}"# : repositories
+            let body: String
+            switch request.url?.path {
+            case "/user/installations": body = #"{"installations":[{"id":1}]}"#
+            case let path? where path.hasSuffix("/actions/runs"):
+                body = #"{"workflow_runs":[{"id":10,"name":"Xcode CI","display_title":"Update test plan","run_number":58,"run_attempt":1,"event":"push","head_branch":"main","head_sha":"a9f5b46","status":"completed","conclusion":"failure","created_at":"2026-12-11T08:12:44Z","html_url":"https://github.com/example/App/actions/runs/10"}]}"#
+            case let path? where path.hasSuffix("/jobs"):
+                body = #"{"jobs":[{"id":1,"name":"Build","status":"completed","conclusion":"success"},{"id":2,"name":"Tests","status":"completed","conclusion":"failure","steps":[{"number":1,"name":"Check out sources","status":"completed","conclusion":"success"},{"number":2,"name":"Test Reader","status":"completed","conclusion":"failure"}],"html_url":"https://github.com/example/App/actions/runs/10/job/2"}]}"#
+            default: body = repositories
+            }
             return (Data(body.utf8), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
         })
         return GitHubHostSettings(

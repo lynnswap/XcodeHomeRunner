@@ -230,6 +230,12 @@ final class HostManagement {
                         do { delivery = .success(try await reply(answer.reply)) } catch { delivery = .failure(error) }
                         if answer.registrationsChanged { await settings.github.synchronize() }
                         try delivery.get()
+                    case .actions(let repository, let attempt):
+                        guard role == .dashboard, let settings = await self.settings else {
+                            try await reply(.refused("Only paired dashboards can view GitHub Actions."))
+                            return
+                        }
+                        try await reply(settings.github.actions(in: repository, attempt: attempt))
                     case .runs:
                         guard role == .dashboard, let settings = await self.settings else {
                             try await reply(.refused("Only paired dashboards can read run history."))

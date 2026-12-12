@@ -63,8 +63,12 @@ final class GitHubHostSettings {
     private var connectionTask: Task<Void, Never>?
     private var synchronizationTask: Task<Void, Never>?
     var selectedRepositoryIDs: Set<Int> = []
+    private var accountGeneration = 0
     private(set) var account: GitHubAccount? {
-        didSet { if oldValue?.id != account?.id { clearQueueReads() } }
+        didSet {
+            accountGeneration += 1
+            if oldValue?.id != account?.id { clearQueueReads() }
+        }
     }
     private(set) var repositories: [GitHubRepository] = []
     /// The installations of the app that GitHub listed with the repositories.
@@ -618,6 +622,36 @@ final class GitHubHostSettings {
         }
     }
 
+    func actions(in repository: Int, attempt: ActionAttempt?) async -> HostLinkReply {
+        guard management?.manager == nil, !isShuttingDown, account != nil else {
+            return .refused("Connect GitHub in Settings on the managing host.")
+        }
+        guard configuration.repositories.contains(where: { $0.id == repository }) else {
+            return .refused("The repository is no longer selected on the managing host.")
+        }
+        let generation = accountGeneration
+        func current() -> Bool {
+            management?.manager == nil && !isShuttingDown && accountGeneration == generation &&
+                configuration.repositories.contains { $0.id == repository }
+        }
+        do {
+            let result: HostLinkReply = try await authenticated { token in
+                guard current() else { throw GitHubError.authenticationChanged }
+                if let attempt {
+                    return .actionJobs(try await client.actionJobs(in: repository, run: attempt.run, attempt: attempt.number, accessToken: token))
+                }
+                return .actionRuns(try await client.actionRuns(in: repository, accessToken: token))
+            }
+            guard current() else { throw GitHubError.authenticationChanged }
+            return result
+        } catch GitHubError.response(let status, let reason) where status == 403 || status == 404 {
+            return .refused("GitHub returned \(status). \(reason) Check that the app can read Actions for this repository.")
+        } catch {
+            if current() { await clearInvalidAccount(after: error) }
+            return .refused(error.localizedDescription)
+        }
+    }
+
     private func authenticated<Value>(_ operation: @MainActor (String) async throws -> Value) async throws -> Value {
         try Task.checkCancellation()
         let token = try await authentication.accessToken()
@@ -630,7 +664,7 @@ final class GitHubHostSettings {
         }
     }
 
-    private func handleGitHubFailure(_ error: any Error, operation: String) async {
+    private func clearInvalidAccount(after error: any Error) async {
         if let error = error as? GitHubError {
             switch error {
             case .notSignedIn, .response(status: 401, message: _), .authorization:
@@ -639,6 +673,10 @@ final class GitHubHostSettings {
             default: break
             }
         }
+    }
+
+    private func handleGitHubFailure(_ error: any Error, operation: String) async {
+        await clearInvalidAccount(after: error)
         errorMessage = "Could not \(operation): \(error.localizedDescription)"
     }
 
