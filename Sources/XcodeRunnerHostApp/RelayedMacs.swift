@@ -125,7 +125,11 @@ final class RelayedMacs: MacList {
     func setPaused(_ isPaused: Bool, of id: HostPairing.ID) async {
         guard let settings = settings[id], let mac = listedMacs.first(where: { $0.id == id }) else { return }
         await settings.setPaused(isPaused, on: mac.name) { isPaused in
-            try await self.change(.setPaused(isPaused, mac: id), of: id)
+            if settings.publicVM != nil {
+                try await self.request(.setPaused(isPaused, mac: id))
+            } else {
+                settings.show(try await self.change(.setPaused(isPaused, mac: id), of: id))
+            }
         }
     }
 

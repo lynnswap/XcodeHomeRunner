@@ -70,6 +70,15 @@ private struct PublicRunnerSections: View {
                     ErrorText(message)
                 }
             }
+            if let paused = vm.details?.isPaused {
+                Toggle("Take new jobs", isOn: Binding(get: { !paused }, set: { model.setPaused(!$0) }))
+                    .disabled(model.isChangingPause || vm.state == .offline)
+                    .accessibilityIdentifier("take-new-jobs")
+                if paused {
+                    Text("Active jobs finish before the runner pauses.").font(.callout).foregroundStyle(.secondary)
+                }
+                if let error = model.pauseError { ErrorText(error) }
+            }
             LabeledContent("Repository") { Text(vm.repositoryTitle).textSelection(.enabled) }
             LabeledContent("Runner label") { Text(PublicRunnerStatus.label).textSelection(.enabled) }
             LabeledContent("Maximum concurrent jobs", value: PublicRunnerStatus.jobLimit.formatted())

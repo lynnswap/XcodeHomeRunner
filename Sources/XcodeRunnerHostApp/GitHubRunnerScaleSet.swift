@@ -336,6 +336,7 @@ package struct GitHubRunnerScaleSet: Sendable {
         hasCapacity: @escaping @MainActor @Sendable () -> Bool,
         jobCapacity: GitHubJobCapacity? = nil,
         isolatedGuest: Bool = false,
+        stopWhenIdle: @escaping @MainActor @Sendable () -> Bool = { false },
         workerIsRunning: @escaping @MainActor @Sendable () throws -> Bool,
         whileAuthorized: @escaping @MainActor @Sendable (GitHubRunnerAccess) async throws -> Void,
         begin: @escaping @MainActor @Sendable () throws -> Void, finish: @escaping @MainActor @Sendable () -> Void,
@@ -358,7 +359,8 @@ package struct GitHubRunnerScaleSet: Sendable {
                 if !hasStaleXcodeLabels { try await jobs.receive([], statistics: session.statistics, recovering: true) }
                 var last: Int?
                 var retryUntil: ContinuousClock.Instant?
-                while !jobs.ended {
+                let done = { @MainActor @Sendable in jobs.ended || (jobs.current == nil && stopWhenIdle()) }
+                while !done() {
                     try Task.checkCancellation()
                     do {
                         let capacity = { @MainActor @Sendable () -> GitHubJobTimeline.Capacity in
@@ -367,8 +369,8 @@ package struct GitHubRunnerScaleSet: Sendable {
                             if needsLabelRefresh { return .refreshingLabels }
                             return hasCapacity() ? .selected : .notSelected
                         }
-                        guard let result = try await next(after: last, capacity: capacity, trace: trace, ended: { jobs.ended }) else {
-                            if !jobs.ended {
+                        guard let result = try await next(after: last, capacity: capacity, trace: trace, ended: done) else {
+                            if !done() {
                                 if jobs.holdsSlot {
                                     if !jobs.started, try workerIsRunning() { jobs.workerStarted() }
                                     jobs.checkPickup()
@@ -380,6 +382,7 @@ package struct GitHubRunnerScaleSet: Sendable {
                             retryUntil = nil
                             continue
                         }
+                        if done() { break }
                         let message = result.message
                         let body = message.body ?? ""
                         let events = body.isEmpty ? [] : try JSONDecoder().decode([Offer].self, from: Data(body.utf8))

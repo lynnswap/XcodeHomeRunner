@@ -864,7 +864,8 @@ struct HostControl: AsyncParsableCommand {
     ) async throws -> ManagedMacsReport.Mac {
         let id = try await managedID(mac, on: host, over: bridge)
         guard case .macs(let report) = try await reply(to: .macs(request(id)), on: host, over: bridge),
-              let answered = report.macs.first(where: { $0.id == id }) else { throw unexpectedAnswer }
+              var answered = report.macs.first(where: { $0.id == id }) else { throw unexpectedAnswer }
+        answered.publicVM = report.runnerMacs?.first { $0.id == id }?.publicVM
         return answered
     }
 

@@ -25,6 +25,44 @@ final class PairedMacSettings {
     var report: HostSettingsReport? { readAt == nil ? nil : nativeReport }
     private(set) var publicVM: PublicRunnerStatus?
     @ObservationIgnored private var publicExpiry: Task<Void, Never>?
+    @ObservationIgnored private var pendingChange: (
+        change: PublicRunnerChange, session: UUID, repository: Int, reply: AsyncStream<PublicRunnerChange.Receipt>.Continuation
+    )?
+
+    var awaitingPublicChange: Bool { pendingChange != nil }
+
+    func requestPublicChange(_ operation: PublicRunnerChange.Operation) async throws {
+        guard let vm = publicVM, vm.state != .offline, vm.details?.isPaused != nil,
+              let session = vm.details?.hostSample.clock?.session else {
+            throw HostSettingsError("Connect an updated public runner before changing its settings.")
+        }
+        guard !awaitingPublicChange else { throw HostSettingsError("Another change is being saved on this runner.") }
+        let change = PublicRunnerChange(id: UUID(), operation: operation)
+        let (answers, reply) = AsyncStream<PublicRunnerChange.Receipt>.makeStream()
+        pendingChange = (change, session, vm.repositoryID, reply)
+        defer { reply.finish(); pendingChange = nil }
+        let receipt = try await HostLink.within(PairedMacs.settingsInterval * 6) {
+            var iterator = answers.makeAsyncIterator()
+            guard let answer = await iterator.next() else { throw CancellationError() }
+            return answer
+        }
+        if let error = receipt.error { throw HostSettingsError(error) }
+    }
+
+    func publicRunnerReply() -> HostLinkReply {
+        guard let pendingChange else { return .completed }
+        guard pendingChange.session == publicVM?.details?.hostSample.clock?.session,
+              pendingChange.repository == publicVM?.repositoryID else {
+            pendingChange.reply.yield(.init(id: pendingChange.change.id, error: "The public service restarted. Check its settings."))
+            return .completed
+        }
+        if let receipt = publicVM?.details?.receipt, receipt.id == pendingChange.change.id {
+            pendingChange.reply.yield(receipt)
+            return .completed
+        }
+        return .publicRunnerChange(pendingChange.change)
+    }
+
 
     /// When `report` was read.
     private(set) var readAt: Date?
@@ -184,9 +222,9 @@ final class PairedMacSettings {
 
     /// Pauses or resumes the Mac.
     ///
-    /// - Parameter send: Sends the change to the Mac named `macName` and returns the settings it answers with.
-    func setPaused(_ isPaused: Bool, on macName: String, send: (Bool) async throws -> HostSettingsReport) async {
-        guard report != nil, !isChangingPause else { return }
+    /// - Parameter send: Sends the change and displays the Mac’s updated settings.
+    func setPaused(_ isPaused: Bool, on macName: String, send: (Bool) async throws -> Void) async {
+        guard report != nil || publicVM != nil, !isChangingPause else { return }
         isChangingPause = true
         beginChange()
         defer {
@@ -194,7 +232,7 @@ final class PairedMacSettings {
             endChange()
         }
         do {
-            show(try await send(isPaused))
+            try await send(isPaused)
             pauseError = nil
         } catch {
             pauseError = Self.changeFailure(error, on: macName)
@@ -540,7 +578,7 @@ final class PairedMacs: MacList {
             return try await reply(.completed)
         case .publicRunnerReport(let id, let state, let details, let activity):
             recordVM(id, state, details: details, activity: activity)
-            return try await reply(.completed)
+            return try await reply(settings[pairing.id]?.publicRunnerReply() ?? .completed)
         default: break
         }
         if case let .runnerAdmission(repositoryID, access) = request {
@@ -1027,7 +1065,11 @@ final class PairedMacs: MacList {
     func setPaused(_ isPaused: Bool, of id: HostPairing.ID) async {
         guard let mac = mac(id), let settings = settings[id] else { return }
         await settings.setPaused(isPaused, on: mac.name) { isPaused in
-            try await self.requestSettings(.setPaused(isPaused), from: mac)
+            if settings.publicVM != nil {
+                try await settings.requestPublicChange(.setPaused(isPaused))
+            } else {
+                settings.show(try await self.requestSettings(.setPaused(isPaused), from: mac))
+            }
         }
     }
 

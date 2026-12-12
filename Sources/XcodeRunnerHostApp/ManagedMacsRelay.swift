@@ -130,6 +130,21 @@ struct RunnerSlots: Codable, Equatable, Sendable {
 
 }
 
+/// One edit travels back with the next authenticated VM report. Its receipt confirms the write on the runner.
+struct PublicRunnerChange: Codable, Sendable {
+    enum Operation: Codable, Sendable {
+        case setPaused(Bool)
+    }
+
+    struct Receipt: Codable, Equatable, Sendable {
+        let id: UUID
+        let error: String?
+    }
+
+    let id: UUID
+    let operation: Operation
+}
+
 /// A dedicated public service reports over its pairing. It has no native job slots or editable host settings.
 struct PublicRunnerStatus: Codable, Equatable, Sendable {
     static let label = "xcode-runnerkit-public"
@@ -146,6 +161,8 @@ struct PublicRunnerStatus: Codable, Equatable, Sendable {
         let volumeFreeBytes: Int64?
         let guest: Guest?
         let hostSample: RunnerMetricSample
+        var isPaused: Bool?
+        var receipt: PublicRunnerChange.Receipt?
     }
 
     /// Captured by the trusted guest during preflight, before a workflow enters the VM.
@@ -187,6 +204,8 @@ struct ManagedMacsReport: Codable, Equatable, Sendable {
         /// The settings that the host last read from the Mac.
         let settings: HostSettingsReport?
         let readAt: Date?
+        /// Included when the CLI prints one Mac outside the full inventory.
+        var publicVM: PublicRunnerStatus?
     }
 
     /// Names the host process that counts `revision`, which starts again when the host restarts.
@@ -311,7 +330,11 @@ final class ManagedMacsRelay {
                 try await relay(.saveRunnerLabels(labels), to: mac)
                 registrationsChanged = true
             case .setPaused(let isPaused, let mac):
-                try await relay(.setPaused(isPaused), to: mac)
+                if let settings = macs.settings(of: mac), settings.publicVM != nil {
+                    try await settings.requestPublicChange(.setPaused(isPaused))
+                } else {
+                    try await relay(.setPaused(isPaused), to: mac)
+                }
             case .restart(let mac):
                 try await relay(.restart, to: mac)
             case .remove(let mac):
