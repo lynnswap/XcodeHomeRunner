@@ -556,9 +556,20 @@ package struct GitHubRunnerScaleSet: Sendable {
             let assigned = events.filter { $0.messageType == "JobAssigned" && outstanding($0.runnerRequestId, job: $0.details?.jobId) }
                 .min { age($0.details) < age($1.details) }
             if current != nil {
-                if !started, let assigned, request == nil || request == assigned.runnerRequestId {
-                    request = assigned.runnerRequestId
-                    if activeJobID == nil { activeJobID = assigned.details?.jobId }
+                // A worker can start from aggregate demand before its assignment arrives. Once it starts,
+                // only a shared identifier ties delayed messages to this worker.
+                if let assigned {
+                    let sameWorker = runnerID != nil && assigned.runnerId == runnerID
+                    let sameRequest = request != nil && request != 0 && assigned.runnerRequestId == request
+                    let sameJob = activeJobID != nil && assigned.details?.jobId == activeJobID
+                    let needsIdentity = !started && (request == nil || request == 0) && activeJobID == nil
+                    if (needsIdentity || sameWorker || sameRequest || sameJob),
+                       assigned.runnerId == nil || runnerID == nil || sameWorker,
+                       activeJobID == nil || assigned.details?.jobId == nil || sameJob,
+                       request == nil || request == 0 || assigned.runnerRequestId == 0 || sameRequest {
+                        if request == nil || request == 0 { request = assigned.runnerRequestId }
+                        if activeJobID == nil { activeJobID = assigned.details?.jobId }
+                    }
                 }
                 if assigned != nil || (statistics?.totalAssignedJobs ?? 0) > 0 { wasAssigned = true }
                 func matches(_ event: Offer) -> Bool {
@@ -583,9 +594,8 @@ package struct GitHubRunnerScaleSet: Sendable {
                     if runnerID != nil && event.runnerId == runnerID { started = true }
                     if isolatedGuest { current?.cancel() }
                 }
-                let withdrawn = request == 0 && activeJobID != nil
-                    ? activeJobID.map(completedJobs.contains) == true
-                    : request.map(completed.contains) == true
+                let withdrawn = activeJobID.map(completedJobs.contains) == true
+                    || request.map { ($0 != 0 || activeJobID == nil) && completed.contains($0) } == true
                 if !started, withdrawn { current?.cancel() }
                 else if !started, !holdsSlot, statistics?.totalAssignedJobs == 0,
                         wasAssigned || statistics?.totalAvailableJobs == 0 { current?.cancel() }

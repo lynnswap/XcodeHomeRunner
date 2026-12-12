@@ -11,8 +11,6 @@ image=$(cd "$1" && pwd)
 tools=$2
 app=$(cd "$3" && pwd)
 runner=$4
-cli="$app/Contents/Helpers/xcode-runner"
-codesign --verify --strict "$app"
 # The checksum is from the actions/runner v2.339.0 release for macOS arm64.
 echo "663c02b9a236af59c56083952e19e0e8a92db6118f6dd6bb57f65bb40085d1a0  $runner" | shasum -a 256 -c -
 temporary=$(mktemp -d)
@@ -25,6 +23,9 @@ cleanup() {
     rm -rf "$temporary"
 }
 trap cleanup EXIT
+ditto "$app" "$temporary/XcodeHomeRunner.app"
+codesign --verify --strict "$temporary/XcodeHomeRunner.app"
+cli="$temporary/XcodeHomeRunner.app/Contents/Helpers/xcode-runner"
 openssl rand -hex 24 >"$temporary/password"
 cat >"$temporary/ask" <<'ASK'
 #!/bin/bash
@@ -46,7 +47,7 @@ guest() {
         -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$temporary/known_hosts" \
         -o NumberOfPasswordPrompts=1 -o ConnectTimeout=12 -o LogLevel=ERROR "builder@$address" "$@"
 }
-guest 'test "$(id -un)" = builder && test "$(sysctl -n kern.hv_vmm_present)" = 1 && test -d /Volumes/XHRTrustedTools/Xcode.app'
+guest 'test "$(id -un)" = builder && test "$(sysctl -n kern.hv_vmm_present)" = 1 && test -d /Volumes/XHRTrustedTools/Xcode.app' </dev/null
 for role in agent clock; do
     label=lynnpd.xhr.guest
     option=
@@ -67,9 +68,9 @@ guest 'mkdir actions-runner && tar -xzf - -C actions-runner' <"$runner"
 COPYFILE_DISABLE=1 tar -cf - -C "$temporary" agent.plist clock.plist \
     -C "$scripts" setup-public-guest.sh \
     -C "$scripts/../Tests/Fixtures" BuildProbe/Package.swift BuildProbe/Sources BuildProbe/Tests \
-    -C "$(dirname "$app")" XcodeHomeRunner.app | guest 'tar -xf -'
+    -C "$temporary" XcodeHomeRunner.app | guest 'tar -xf -'
 guest 'sudo -k -S -p "" /bin/bash setup-public-guest.sh' <"$temporary/password"
-guest 'rm -rf XcodeHomeRunner.app agent.plist clock.plist setup-public-guest.sh'
+guest 'rm -rf XcodeHomeRunner.app agent.plist clock.plist setup-public-guest.sh' </dev/null
 guest 'sudo -k -S -p "" /sbin/shutdown -h now' <"$temporary/password" || { code=$?; [[ $code == 255 ]] || exit "$code"; }
 # SSH can also return 255 if the connection drops before shutdown reaches the guest.
 for ((i=0;i<120;i++)); do

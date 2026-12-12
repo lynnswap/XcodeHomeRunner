@@ -283,7 +283,14 @@ struct GitHubClientTests {
         let (started, launch) = AsyncStream<Void>.makeStream()
         let sets = "/_apis/runtime/runnerscalesets"
         let job = UUID().uuidString
-        let assignment = #"[{"messageType":"JobAssigned","runnerRequestId":0,"jobId":"\#(job)"}]"#
+        let previous = UUID().uuidString
+        let assignment = #"""
+        [
+            {"messageType":"JobAssigned","runnerRequestId":0,"jobId":"\#(previous)"},
+            {"messageType":"JobCompleted","runnerRequestId":0,"jobId":"\#(previous)"},
+            {"messageType":"JobAssigned","runnerId":9,"runnerRequestId":0,"jobId":"\#(job)"}
+        ]
+        """#
         let assigned = String(decoding: try JSONEncoder().encode(assignment), as: UTF8.self)
         let event = cleanupFails ? #"[{"messageType":"JobCompleted","runnerId":9}]"#
             : #"[{"messageType":"JobStarted","runnerId":9,"runnerRequestId":77},{"messageType":"JobCompleted","runnerRequestId":0,"jobId":"\#(job)"}]"#
@@ -292,12 +299,12 @@ struct GitHubClientTests {
             .init(path: "/actions/runner-registration", body: #"{"url":"https://example.com","token":"admin"}"#),
             .init(path: sets, body: #"{"value":[{"id":1,"labels":[{"name":"fixture","type":"System"}]}]}"#),
             .init(path: sets + "/1/sessions",
-                  body: #"{"sessionId":"00000000-0000-0000-0000-000000000001","messageQueueUrl":"https://example.com/queue","messageQueueAccessToken":"queue","statistics":{"totalAssignedJobs":0}}"#),
-            .init(path: "/queue", body: #"{"messageId":2,"body":\#(assigned)}"#),
-            .init(path: "/queue/2", body: ""),
-            .init(path: "/queue", body: #"{"messageId":3,"body":\#(message)}"#, beforeReply: {
+                  body: #"{"sessionId":"00000000-0000-0000-0000-000000000001","messageQueueUrl":"https://example.com/queue","messageQueueAccessToken":"queue","statistics":{"totalAssignedJobs":1}}"#),
+            .init(path: "/queue", body: #"{"messageId":2,"body":\#(assigned)}"#, beforeReply: {
                 for await _ in started { break }
             }),
+            .init(path: "/queue/2", body: ""),
+            .init(path: "/queue", body: #"{"messageId":3,"body":\#(message)}"#),
             .init(path: "/queue/3", body: ""),
             .init(path: "/queue", body: "", status: 202, beforeReply: { try? await Task.sleep(for: .seconds(10)) }),
         ])
@@ -330,6 +337,7 @@ struct GitHubClientTests {
             #expect(error.message == "Failed to remove registration")
         }
         #expect(retired)
+        #expect(await transport.requests.contains { $0.url?.path == "/queue/3" })
     }
 
     @MainActor @Test func recordsAnOfferEvenWhenTheCapacityWatcherReissuesItsPoll() async throws {
