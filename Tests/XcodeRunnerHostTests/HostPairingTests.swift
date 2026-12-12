@@ -564,7 +564,8 @@ struct HostPairingTests {
         await host.managedMacs.shutDown()
     }
 
-    @Test func theManagingHostRegistersAndRemovesRunnersOnAPairedMac() async throws {
+    @Test(arguments: [false, true])
+    func theManagingHostRegistersAndRemovesRunnersOnAPairedMac(switchesToVM: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let repository = GitHubRepository(id: 1, fullName: "owner/Project", isPrivate: true, visibility: "private")
@@ -616,6 +617,10 @@ struct HostPairingTests {
             .init(path: "/actions/runner-registration", body: #"{"url":"https://actions.invalid/","token":"service-token"}"#),
             .init(path: "/_apis/runtime/runnerscalesets", body: #"{"value":[]}"#),
         ]
+        let publicListing: [GitHubTestTransport.Reply] = [
+            listing[0],
+            .init(path: "/user/installations/10/repositories", body: #"{"repositories":[{"id":1,"full_name":"owner/Project","private":false,"visibility":"public"}]}"#),
+        ]
         let transport = GitHubTestTransport(listing + [
             // Selecting the repository leaves this Mac's runner and registers one on the managed Mac.
         ] + listing + [
@@ -628,12 +633,12 @@ struct HostPairingTests {
             .init(path: "/repositories/1/actions/permissions/fork-pr-workflows-private-repos", body: #"{"run_workflows_from_fork_pull_requests":false}"#),
             .init(path: "/repositories/1/actions/runners/registration-token", body: #"{"token":"registration-token"}"#),
             bothRunners,
-        ] + listing + [
-            // Unlinking removes this Mac's runner while the managed Mac does not answer.
+        ] + (switchesToVM ? publicListing : listing) + [
+            // Unlinking or making the repository public retires the manager's runner first.
             bothRunners, bothRunners,
         ] + scaleSetLookup + [
             .init(path: "/repos/owner/Project/actions/runners/1", body: "", status: 204),
-        ] + listing + [
+        ] + (switchesToVM ? publicListing : []) + listing + [
             // The next synchronization reads the managed Mac again and removes its runner.
             runners([(2, newRunner)]), runners([(2, newRunner)]), runners([(2, newRunner)]), runners([(2, newRunner)]),
         ] + scaleSetLookup + [
@@ -671,8 +676,15 @@ struct HostPairingTests {
         #expect(try await managed.github.updateRepositorySelection([repository.id])?.contains("Manager registers this Mac's runners") == true)
 
         await managed.management.shutDown()
+        if switchesToVM {
+            macs.settings(of: mac.id)?.show(publicVM: .init(repositoryID: repository.id, repository: repository.fullName, state: .waitingForJob))
+            await manager.github.synchronize()
+            #expect(manager.github.runnerStatuses.first?.isUnlinked == true)
+            #expect(manager.github.runnerStatuses.first?.errorMessage?.contains("Managed") == true)
+        }
         let unlinkMessage = try await manager.github.updateRepositorySelection([])
-        #expect(unlinkMessage?.contains("Managed: The Mac could not be reached") == true)
+        let problem = switchesToVM ? "The public VM service" : "The Mac could not be reached"
+        #expect(unlinkMessage?.contains("Managed: \(problem)") == true)
         #expect(try RunnerDirectory(url: existing).isRemoved())
         #expect(try !RunnerDirectory(url: newRunnerFolder).isRemoved())
         let record = installation.hostRoot.appending(path: "github-host.json")
@@ -688,7 +700,7 @@ struct HostPairingTests {
         #expect(try RunnerDirectory(url: newRunnerFolder).isRemoved())
         #expect(manager.github.runnerStatuses.isEmpty)
         #expect(try GitHubHostConfiguration.load(from: record).unlinkedRepositories.isEmpty)
-        #expect(await transport.requests.count == 25 + 2 * scaleSetLookup.count)
+        #expect(await transport.requests.count == 25 + 2 * scaleSetLookup.count + (switchesToVM ? publicListing.count : 0))
 
         await managed.management.shutDown()
         await macs.shutDown()
