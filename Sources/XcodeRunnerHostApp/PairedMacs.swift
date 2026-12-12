@@ -129,7 +129,7 @@ final class PairedMacSettings {
 
     /// Shows newly read GitHub settings, with the saved selection in a selection that was not edited.
     fileprivate func show(_ github: GitHubReport) {
-        if selectedRepositoryIDs == self.github?.savedRepositoryIDs ?? [] { selectedRepositoryIDs = github.savedRepositoryIDs }
+        selectedRepositoryIDs = github.updating(selectedRepositoryIDs, from: self.github)
         self.github = github
     }
 
@@ -1176,8 +1176,8 @@ final class PairedMacs: MacList {
     func reloadRepositories(of id: HostPairing.ID) async { await changeGitHub(.reloadRepositories, of: id) }
 
     /// Sends explicit edits, or asks the host to retry registration against its current saved selection.
-    func applyRepositorySelection(_ selection: Set<Int>?, of id: HostPairing.ID) async {
-        await changeGitHub(selection.map(GitHubRequest.selectRepositoriesWithPrivateRunners) ?? .retryPrivateRunnerRegistration, of: id)
+    func applyRepositorySelection(_ selection: RepositoryEdits?, of id: HostPairing.ID) async {
+        await changeGitHub(selection.map(GitHubRequest.editRepositories) ?? .retryPrivateRunnerRegistration, of: id)
     }
 
     /// Opens the page that chooses the repositories of the host's GitHub App, in this Mac's browser.

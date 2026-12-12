@@ -12,17 +12,20 @@ final class OverviewModel: PaneSaving {
     }
 
     private let source: Source
+    let scope: RepositoryScope
     private let pairManagedMac: @MainActor () -> Void
-    init(settings: HostSettingsModel, addMac: @escaping @MainActor () -> Void) {
+    init(settings: HostSettingsModel, scope: RepositoryScope = .other, addMac: @escaping @MainActor () -> Void) {
         source = .thisMac(settings)
+        self.scope = scope
         pairManagedMac = addMac
     }
 
     /// - Parameters:
     ///   - host: A host that the dashboard shows.
     ///   - addMac: Pairs the host with a Mac for it to manage.
-    init(hosts: PairedMacs, host: PairedMac, addMac: @escaping @MainActor () -> Void) {
+    init(hosts: PairedMacs, host: PairedMac, scope: RepositoryScope = .other, addMac: @escaping @MainActor () -> Void) {
         source = .host(hosts, host)
+        self.scope = scope
         pairManagedMac = addMac
     }
 
@@ -59,8 +62,19 @@ final class OverviewModel: PaneSaving {
 
     // MARK: GitHub
 
-    /// The repository selection being edited.
+    var repositories: [GitHubRepository] { github?.repositories(in: scope) ?? [] }
+    private var visibleIDs: Set<Int> { Set(repositories.map(\.id)) }
+    var savedSelection: Set<Int> { github?.savedRepositoryIDs.intersection(visibleIDs) ?? [] }
+
     var selection: Set<Int> {
+        get { allSelectedIDs.intersection(visibleIDs) }
+        set {
+            let visible = visibleIDs
+            allSelectedIDs = allSelectedIDs.subtracting(visible).union(newValue.intersection(visible))
+        }
+    }
+
+    private var allSelectedIDs: Set<Int> {
         get {
             switch source {
             case .thisMac(let settings): settings.github.selectedRepositoryIDs
@@ -87,8 +101,8 @@ final class OverviewModel: PaneSaving {
     /// Whether the selection can be applied now: it differs from the saved one, or registering runners for the saved
     /// one failed, which applying it again retries.
     private var canApplySelection: Bool {
-        guard let github, !github.isBusy, !github.isLoadingRepositories else { return false }
-        return selection != github.savedRepositoryIDs || (github.supportsRegistrationRetry == true && github.hasRegistrationError)
+        guard let github, github.supportsRepositoryEdits == true, !github.isBusy, !github.isLoadingRepositories else { return false }
+        return selection != savedSelection || (scope != .publicRunners && github.supportsRegistrationRetry == true && github.hasRegistrationError)
     }
 
     /// Starts the sign-in, whose code the pane then shows.
@@ -163,7 +177,7 @@ final class OverviewModel: PaneSaving {
         return canApplySelection && !isWaitingForGitHub
     }
 
-    private var canSaveOptions: Bool { jobOptions != nil && draft?.jobOptions.isEmpty == false }
+    private var canSaveOptions: Bool { scope == .other && jobOptions != nil && draft?.jobOptions.isEmpty == false }
     var canSave: Bool { !isSaving && (canSaveOptions || canSaveSelection) }
 
     var isSavingJobOptions: Bool { draft?.save.pending.contains(.jobOptions) == true }
@@ -173,13 +187,15 @@ final class OverviewModel: PaneSaving {
     var hasEdits: Bool {
         if canSaveOptions { return true }
         guard let github, github.accountLogin != nil, github.managerName == nil else { return false }
-        return selection != github.savedRepositoryIDs
+        return selection != savedSelection
     }
 
     func revert() {
-        if let github { selection = github.savedRepositoryIDs }
-        draft?.jobOptions = [:]
-        draft?.jobOptionsError = nil
+        if github != nil { selection = savedSelection }
+        if scope == .other {
+            draft?.jobOptions = [:]
+            draft?.jobOptionsError = nil
+        }
     }
 
     func save() {
@@ -187,7 +203,13 @@ final class OverviewModel: PaneSaving {
         var fields: [HostSettingsDraft.Field] = []
         if canSaveOptions { fields.append(.jobOptions) }
         if canSaveSelection { fields.append(.repositories) }
-        let editedSelection = selection == github?.savedRepositoryIDs ? nil : selection
+        let editedSelection: RepositoryEdits?
+        if let login = github?.accountLogin, selection != savedSelection {
+            editedSelection = RepositoryEdits(scope: scope, login: login, added: selection.subtracting(savedSelection),
+                                             removed: savedSelection.subtracting(selection))
+        } else {
+            editedSelection = nil
+        }
         draft.save.start(fields) { [source] field in
             switch (source, field) {
             case (.thisMac(let settings), .jobOptions):
