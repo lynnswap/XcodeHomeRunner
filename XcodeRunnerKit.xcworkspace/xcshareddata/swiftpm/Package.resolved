@@ -1,5 +1,5 @@
 {
-  "originHash": "b326019cc57271d0e1beb598da1a4839ee695afe470f04951306c38fab3075b4",
+  "originHash": "0e0666859bf3c34b9518b5978a01c1d80ddbc255ef435785ab3a7e87af74b04b",
   "pins": [
     {
       "identity": "eventsource",
@@ -8,6 +8,15 @@
       "state": {
         "revision": "86b5096ac59ab46e66bd1f6377c604bc1dab0bc2",
         "version": "1.5.1"
+      }
+    },
+    {
+      "identity": "navigationstackcontroller",
+      "kind": "remoteSourceControl",
+      "location": "https://github.com/lynnswap/NavigationStackController.git",
+      "state": {
+        "revision": "5668c47c124e5abc55c4217fc69d79e4ce1c5c83",
+        "version": "0.2.1"
       }
     },
     {

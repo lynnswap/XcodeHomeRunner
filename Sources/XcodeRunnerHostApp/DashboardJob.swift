@@ -224,10 +224,9 @@ final class DashboardJob: Identifiable {
 
 struct NewRunView: View {
     let host: PairedMac
-    let submit: (RunPlan) -> Void
     @State var plan: RunPlan
+    let finish: (RunPlan?) -> Void
     @State private var error: String?
-    @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -270,12 +269,11 @@ struct NewRunView: View {
             if let error { Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.red) }
             HStack {
                 Spacer()
-                Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Cancel", role: .cancel) { finish(nil) }.keyboardShortcut(.cancelAction)
                 Button("Start \(plan.action.rawValue.capitalized)") {
                     do {
                         _ = try plan.invocation()
-                        submit(plan)
-                        dismiss()
+                        finish(plan)
                     } catch { self.error = error.localizedDescription }
                 }.keyboardShortcut(.defaultAction).disabled(plan.source == nil)
             }

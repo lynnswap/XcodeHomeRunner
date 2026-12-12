@@ -6,17 +6,9 @@ struct RunnersView: View {
     let host: PairedMac
     private var pairing: PairedMacs { model.pairing }
     @State private var notice: String?
-    @State private var refresh = 0
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                Text("Runners").font(.title2.bold())
-                Spacer()
-                Button("Refresh", systemImage: "arrow.clockwise") { refresh += 1 }
-                    .labelStyle(.iconOnly).help("Refresh runner capacity")
-            }.padding()
-            Divider()
             if let notice {
                 Label(notice, systemImage: "exclamationmark.triangle")
                     .frame(maxWidth: .infinity, alignment: .leading).padding()
@@ -58,8 +50,8 @@ struct RunnersView: View {
         .onDisappear {
             if model.runnerInventory?.host == host.id { model.runnerInventory = nil }
         }
-        .onChange(of: pairing.endpoint(for: host)) { refresh += 1 }
-        .task(id: refresh) {
+        .onChange(of: pairing.endpoint(for: host)) { model.refresh += 1 }
+        .task(id: model.refresh) {
             while !Task.isCancelled {
                 do {
                     let answer = try await pairing.dashboardReply(.macs(.listRunners), from: host)

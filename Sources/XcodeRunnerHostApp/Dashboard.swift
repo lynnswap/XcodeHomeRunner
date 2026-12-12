@@ -1,4 +1,5 @@
 import AppKit
+import NavigationStackController
 import Observation
 import ServiceManagement
 import SwiftUI
@@ -252,11 +253,12 @@ final class Dashboard: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuIt
         app.addItem(item("Quit XcodeHomeRunner", #selector(NSApplication.terminate(_:)), "q"))
 
         let file = add(NSMenu(title: "File"))
+        file.addItem(DashboardSplitViewController.newRunCommand())
         let addMac = item("Add Mac", nil)
         addMac.submenu = makeAddMacMenu()
         file.addItem(addMac)
         file.addItem(.separator())
-        file.addItem(item("Save", #selector(PaneSplitViewController.savePane(_:)), "s"))
+        file.addItem(PaneSplitViewController.saveCommand())
         file.addItem(item("Close", #selector(NSWindow.performClose(_:)), "w"))
 
         let edit = add(NSMenu(title: "Edit"))
@@ -268,11 +270,18 @@ final class Dashboard: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuIt
         edit.addItem(item("Paste", #selector(NSText.paste(_:)), "v"))
         edit.addItem(item("Delete", #selector(NSText.delete(_:))))
         edit.addItem(item("Select All", #selector(NSText.selectAll(_:)), "a"))
+        edit.addItem(.separator())
+        edit.addItem(DashboardSplitViewController.findCommand())
 
-        // AppKit names these two items for the current state of the sidebar and of the window.
         let view = add(NSMenu(title: "View"))
-        view.addItem(item("Show Sidebar", #selector(NSSplitViewController.toggleSidebar(_:)), "s", [.command, .control]))
+        view.addItem(DashboardSplitViewController.refreshCommand())
+        view.addItem(.separator())
+        view.addItem(PaneSplitViewController.sidebarCommand())
         view.addItem(item("Enter Full Screen", #selector(NSWindow.toggleFullScreen(_:)), "f", [.command, .control]))
+
+        let go = add(NSMenu(title: "Go"))
+        go.addItem(DashboardSplitViewController.backCommand())
+        go.addItem(DashboardSplitViewController.forwardCommand())
 
         let window = add(NSMenu(title: "Window"))
         window.addItem(item("Minimize", #selector(NSWindow.performMiniaturize(_:)), "m"))
@@ -345,6 +354,9 @@ private struct DashboardPane: Hashable {
 final class DashboardWindowModel: PaneWindowModel {
     let pairing: PairedMacs
     var pane: DashboardPage
+    var refresh = 0
+    // AppKit reattaches both hosting views during a transition. Only the settled page starts network requests.
+    fileprivate(set) var isNavigating = false
     var runnerInventory: (host: UUID, macs: [RunnerMacStatus])?
 
     func inventory(for host: UUID) -> [RunnerMacStatus]? {
@@ -372,15 +384,15 @@ final class DashboardWindowModel: PaneWindowModel {
             SidebarGroup(title: nil, rows: [
                 SidebarRow(
                     pane: DashboardPane(host: host.id, pane: .runs), title: "Runs",
-                    subtitle: "All paired Macs", icon: .symbol("play.rectangle")
+                    icon: .symbol("play.rectangle")
                 ),
                 SidebarRow(
                     pane: DashboardPane(host: host.id, pane: .actions), title: "GitHub Actions",
-                    subtitle: "Workflow runs", icon: .symbol("arrow.triangle.branch")
+                    icon: .symbol("arrow.triangle.branch")
                 ),
                 SidebarRow(
                     pane: DashboardPane(host: host.id, pane: .runners), title: "Runners",
-                    subtitle: "Slots and queues", icon: .symbol("server.rack")
+                    icon: .symbol("server.rack")
                 ),
                 SidebarRow(
                     pane: DashboardPane(host: host.id, pane: .settings(.overview)), title: "Settings",
@@ -424,7 +436,7 @@ final class DashboardWindowModel: PaneWindowModel {
 }
 
 @MainActor
-final class DashboardSplitViewController: PaneSplitViewController {
+final class DashboardSplitViewController: PaneSplitViewController, NavigationStackControllerDelegate, NSSearchFieldDelegate {
     private let model: DashboardWindowModel
     private var pairing: PairedMacs { model.pairing }
     private let canPairHost: @MainActor () -> Bool
@@ -437,25 +449,31 @@ final class DashboardSplitViewController: PaneSplitViewController {
 
     required init?(coder: NSCoder) { nil }
 
+    private var navigation: NavigationStackController?
+    private var runs: RunBrowser?
+    private var resetOnArrival = false
+    private var animate: Bool { !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
+
     override func makePaneViewController() -> NSViewController {
+        if let runSheet { dismiss(runSheet) }
+        navigation = nil
+        model.isNavigating = false
+        resetOnArrival = false
+        runs = nil
+        refresh.isEnabled = model.shownPane != .actions
+        defer { updateToolbar() }
         guard let host = pairing.dashboardHost else {
             return NoMacsViewController(pairing: pairing, canPairHost: canPairHost) { [weak self] in self?.showMacOnDashboard(nil) }
         }
         switch model.shownPane {
         case .runners:
-            let controller = NSHostingController(rootView: RunnersView(model: model, host: host))
-            controller.sizingOptions = []
-            return controller
+            return hosting(RunnersView(model: model, host: host))
         case .actions:
-            let controller = NSHostingController(rootView: ActionsView(pairing: pairing, host: host) { [model] in
-                model.pane = .settings(.overview)
-            })
-            controller.sizingOptions = []
-            return controller
+            return stack(root: actionsPage(host: host, selection: nil))
         case .runs:
-            let controller = NSHostingController(rootView: RunsView(pairing: pairing, host: host))
-            controller.sizingOptions = []
-            return controller
+            let browser = RunBrowser()
+            runs = browser
+            return stack(root: runsPage(host: host, browser: browser, selection: nil))
         case .settings(.overview):
             return OverviewViewController(model: OverviewModel(hosts: pairing, host: host) { [weak self] in self?.addRunner() })
         case .settings(.mac):
@@ -467,7 +485,220 @@ final class DashboardSplitViewController: PaneSplitViewController {
         }
     }
 
-    func showRuns() { model.pane = .runs }
+    private func hosting(_ view: some View) -> NSViewController {
+        let controller = NSHostingController(rootView: view)
+        controller.sizingOptions = []
+        return controller
+    }
+
+    private func stack(root: NSViewController) -> NavigationStackController {
+        let stack = NavigationStackController(rootViewController: root)
+        stack.delegate = self
+        navigation = stack
+        return stack
+    }
+
+    private func runsPage(host: PairedMac, browser: RunBrowser, selection: HostRun.ID?) -> NSViewController {
+        hosting(RunsView(model: model, host: host, browser: browser, selection: selection) { [weak self] run in
+            self?.showRun(run)
+        } present: { [weak self] plan in
+            self?.presentRun(plan)
+        })
+    }
+
+    private var runSheet: NSHostingController<NewRunView>? {
+        presentedViewControllers?.first { $0 is NSHostingController<NewRunView> } as? NSHostingController<NewRunView>
+    }
+
+    // Both pages are on screen during a swipe, so the window owns the one draft for either page.
+    private func presentRun(_ plan: RunPlan) {
+        guard let host = pairing.dashboardHost, let runs, runSheet == nil else { return }
+        let sheet = NSHostingController(rootView: NewRunView(host: host, plan: plan) { [weak self] plan in
+            guard let self, let sheet = runSheet else { return }
+            dismiss(sheet)
+            guard let plan, !pairing.isShuttingDown, pairing.dashboardHost?.id == host.id else { return }
+            pairing.dashboardJobs.submit(plan, to: host)
+            runs.search = ""
+            runs.filter = .all
+            resetHistory()
+            updateToolbar()
+            model.refresh += 1
+        })
+        presentAsSheet(sheet)
+    }
+
+    func showRun(_ run: HostRun) {
+        guard let host = pairing.dashboardHost, let runs else { return }
+        let detail = runsPage(host: host, browser: runs, selection: run.id)
+        detail.title = run.title
+        navigation?.pushViewController(detail, animated: animate)
+    }
+
+    private func actionsPage(host: PairedMac, selection: ActionsView.Selection?) -> NSViewController {
+        hosting(ActionsView(model: model, host: host, selection: selection) { [weak self] selection in
+            guard let self else { return }
+            let detail = actionsPage(host: host, selection: selection)
+            detail.title = "\(selection.run.name ?? "Workflow") #\(selection.run.runNumber)"
+            navigation?.pushViewController(detail, animated: animate)
+        } sourceChanged: { [weak self] source in
+            guard let self, model.shownPane == .actions, pairing.dashboardHost?.id == host.id else { return }
+            if selection != nil, source != nil {
+                updateToolbar()
+            } else {
+                resetHistory()
+            }
+        } setRefreshEnabled: { [weak self] enabled in
+            self?.refresh.isEnabled = enabled
+        })
+    }
+
+    private var actionDetail: ActionsView? {
+        (navigation?.topViewController as? NSHostingController<ActionsView>)?.rootView
+    }
+
+    private func resetHistory() {
+        guard let navigation, let root = navigation.viewControllers.first, navigation.canGoBack || navigation.canGoForward else { return }
+        if model.isNavigating {
+            resetOnArrival = true
+        } else {
+            navigation.setViewControllers([root], animated: false)
+        }
+    }
+
+    func navigationStackController(_ controller: NavigationStackController, willShow viewController: NSViewController,
+                                   operation: NavigationStackOperation, animated: Bool) {
+        guard controller === navigation else { return }
+        model.isNavigating = true
+        if model.shownPane == .actions { refresh.isEnabled = false }
+    }
+
+    func navigationStackController(_ controller: NavigationStackController, didShow viewController: NSViewController,
+                                   operation: NavigationStackOperation, animated: Bool) {
+        guard controller === navigation else { return }
+        model.isNavigating = false
+        if resetOnArrival {
+            resetOnArrival = false
+            resetHistory()
+        }
+        updateToolbar()
+    }
+
+    override var detailTitle: String? { navigation?.topViewController?.title }
+
+    override func viewWillAppear() {
+        super.viewWillAppear()
+        updateToolbar()
+    }
+
+    private func button(_ id: String, _ label: String, _ symbol: String, _ action: Selector, navigation: Bool = false) -> NSToolbarItem {
+        let item = NSToolbarItem(itemIdentifier: .init(id))
+        item.isNavigational = navigation
+        item.isBordered = true
+        item.label = label
+        item.toolTip = label
+        item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)
+        item.target = self
+        item.action = action
+        item.autovalidates = false
+        return item
+    }
+
+    private lazy var back = button("back", "Back", "chevron.backward", #selector(goBack), navigation: true)
+    private lazy var forward = button("forward", "Forward", "chevron.forward", #selector(goForward), navigation: true)
+    private lazy var refresh = button("refresh", "Refresh", "arrow.clockwise", #selector(refreshPage))
+    private lazy var newRun = button("newRun", "New Run…", "plus", #selector(startRun))
+    private lazy var search: NSSearchToolbarItem = {
+        let item = NSSearchToolbarItem(itemIdentifier: .init("search"))
+        item.label = "Search Runs"
+        item.searchField.placeholderString = "Search Runs"
+        item.searchField.delegate = self
+        return item
+    }()
+    private lazy var filter: NSMenuToolbarItem = {
+        let item = NSMenuToolbarItem(itemIdentifier: .init("filter"))
+        item.label = "Filter by Status"
+        item.isBordered = true
+        item.showsIndicator = false
+        let menu = NSMenu()
+        for filter in RunBrowser.Filter.allCases {
+            let option = menu.addItem(withTitle: filter.rawValue, action: #selector(filterRuns), keyEquivalent: "")
+            option.target = self
+            option.representedObject = filter
+        }
+        item.menu = menu
+        return item
+    }()
+
+    override var navigationItems: [NSToolbarItem] { [back, forward] }
+    override var actionItems: [NSToolbarItem] { [newRun, refresh, filter, search] }
+
+    private func updateToolbar() {
+        title = detailTitle ?? model.title
+        let host = pairing.dashboardHost
+        let subtitle = actionDetail?.detailSource?.repository.fullName ?? host?.name
+        viewIfLoaded?.window?.subtitle = navigation != nil || model.shownPane == .runners ? subtitle ?? "" : ""
+        back.isHidden = navigation == nil
+        forward.isHidden = navigation == nil
+        back.isEnabled = navigation?.canGoBack == true
+        forward.isEnabled = navigation?.canGoForward == true
+        refresh.isHidden = host == nil || (navigation == nil && model.shownPane != .runners)
+        newRun.isHidden = runs == nil
+        filter.isHidden = runs == nil || back.isEnabled
+        search.isHidden = filter.isHidden
+        let query = runs?.search ?? ""
+        if search.searchField.stringValue != query { search.searchField.stringValue = query }
+        let selected = runs?.filter ?? .all
+        filter.toolTip = "Filter by Status (\(selected.rawValue))"
+        filter.image = NSImage(systemSymbolName: selected == .all ? "line.3.horizontal.decrease.circle" : "line.3.horizontal.decrease.circle.fill",
+                               accessibilityDescription: filter.toolTip)
+        for item in filter.menu.items { item.state = (item.representedObject as? RunBrowser.Filter) == selected ? .on : .off }
+    }
+
+    func controlTextDidChange(_ obj: Notification) {
+        runs?.search = search.searchField.stringValue
+    }
+
+    @objc private func filterRuns(_ sender: NSMenuItem) {
+        guard let status = sender.representedObject as? RunBrowser.Filter else { return }
+        runs?.filter = status
+        updateToolbar()
+    }
+
+    @objc func goBack(_ sender: Any?) { navigation?.goBack(animated: animate) }
+    @objc func goForward(_ sender: Any?) { navigation?.goForward(animated: animate) }
+    @objc private func refreshPage(_ sender: Any?) {
+        guard refresh.isEnabled else { return }
+        if model.shownPane == .actions { refresh.isEnabled = false }
+        model.refresh += 1
+    }
+    @objc private func startRun(_ sender: Any?) { presentRun(RunPlan()) }
+    @objc private func findRuns(_ sender: Any?) { search.beginSearchInteraction() }
+
+    override func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        switch item.action {
+        case #selector(goBack): back.isEnabled
+        case #selector(goForward): forward.isEnabled
+        case #selector(refreshPage): !refresh.isHidden && refresh.isEnabled
+        case #selector(startRun): !newRun.isHidden && runSheet == nil
+        case #selector(findRuns): !search.isHidden
+        default: super.validateMenuItem(item)
+        }
+    }
+
+    static func newRunCommand() -> NSMenuItem { .init(title: "New Run…", action: #selector(startRun), keyEquivalent: "n") }
+    static func refreshCommand() -> NSMenuItem { .init(title: "Refresh", action: #selector(refreshPage), keyEquivalent: "r") }
+    static func findCommand() -> NSMenuItem { .init(title: "Find…", action: #selector(findRuns), keyEquivalent: "f") }
+    static func backCommand() -> NSMenuItem { .init(title: "Back", action: #selector(goBack), keyEquivalent: "[") }
+    static func forwardCommand() -> NSMenuItem { .init(title: "Forward", action: #selector(goForward), keyEquivalent: "]") }
+
+    override var windowCommands: [NSMenuItem] {
+        super.windowCommands + [Self.newRunCommand(), Self.refreshCommand(), Self.findCommand(), Self.backCommand(), Self.forwardCommand()]
+    }
+
+    func showRuns() {
+        model.pane = .runs
+        if runs != nil { resetHistory() }
+    }
 
     @objc func showMacOnDashboard(_ sender: Any?) {
         guard canPairHost(), !isAddingMac, pairing.macs.isEmpty else { return }
@@ -507,7 +738,7 @@ struct NoMacsView: View {
             if let recovery = pairing.legacyHostMessage { Text(recovery) }
             else if canPairHost() {
                 Text("On the host Mac, open XcodeHomeRunner → Settings → Dashboards and choose Allow Dashboard…")
-                Text("Within five minutes, choose Pair Host here. Check the code on both Macs, then open Runs → New Run.")
+                Text("Within five minutes, choose Pair Host here. Check the code on both Macs, then select Runs and click + in the toolbar.")
             }
             else { Text("Open Settings to manage the runners on this host.") }
             if let message = pairing.message { ErrorText(message) }

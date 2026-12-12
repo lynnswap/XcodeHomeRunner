@@ -60,21 +60,42 @@ private struct ActionStatus: View {
 }
 
 struct ActionsView: View {
-    let pairing: PairedMacs
+    struct Source: Equatable {
+        let login: String
+        let repository: GitHubRepository
+
+        func matches(_ other: Source?) -> Bool {
+            login == other?.login && repository.id == other?.repository.id
+        }
+    }
+
+    struct Selection {
+        let source: Source
+        let run: ActionRun
+    }
+
+    let model: DashboardWindowModel
     let host: PairedMac
-    let settings: () -> Void
-    @State private var selected: Int?
-    @State private var refresh = 0
-    @State private var runs: [ActionRun] = []
-    @State private var selectedRun: ActionRun?
-    @State private var jobs: [ActionJob] = []
-    @State private var loading = false
-    @State private var failure: String?
+    let selection: Selection?
+    let showRun: (Selection) -> Void
+    let sourceChanged: (Source?) -> Void
+    let setRefreshEnabled: (Bool) -> Void
+    private var pairing: PairedMacs { model.pairing }
+    @State private var selected: Source?
+    @State private var response: (query: Query, content: Content)?
+
+    private enum Content {
+        case runs([ActionRun])
+        case jobs(ActionRun, [ActionJob])
+        case failure(any Error)
+    }
 
     private var report: GitHubReport? { pairing.answer(of: host.id)?.github }
-    private var repositories: [GitHubRepository] {
-        guard let report, report.managerName == nil, report.accountLogin != nil else { return [] }
-        return report.selectableRepositories.filter { report.savedRepositoryIDs.contains($0.id) }
+    private var sources: [Source] {
+        guard let report, report.managerName == nil, let login = report.accountLogin else { return [] }
+        return report.selectableRepositories.compactMap {
+            report.savedRepositoryIDs.contains($0.id) ? Source(login: login, repository: $0) : nil
+        }
     }
 
     private struct Query: Equatable {
@@ -84,106 +105,126 @@ struct ActionsView: View {
         var refresh: Int
     }
 
+    var detailSource: Source? {
+        guard let selection else { return nil }
+        return sources.first { $0.matches(selection.source) }
+    }
+
+    private var source: Source? {
+        if selection != nil { return detailSource }
+        return sources.first { $0.matches(selected) } ?? sources.first
+    }
+
     private var query: Query {
-        Query(repository: repositories.first(where: { $0.id == selected })?.id, login: report?.accountLogin,
-              attempt: selectedRun.map { ActionAttempt(run: $0.id, number: $0.runAttempt) }, refresh: refresh)
+        let source = source
+        return Query(repository: source?.repository.id, login: source?.login,
+                     attempt: selection.map { ActionAttempt(run: $0.run.id, number: $0.run.runAttempt) }, refresh: model.refresh)
+    }
+
+    private func select(_ source: Source?) {
+        if source?.matches(selected) == true { return }
+        selected = source
+        sourceChanged(source)
     }
 
     var body: some View {
+        let request = model.isNavigating ? nil : query
         VStack(spacing: 0) {
-            HStack {
-                if selectedRun != nil {
-                    Button("Workflow Runs", systemImage: "chevron.left") { selectedRun = nil }
-                } else {
-                    Text("GitHub Actions").font(.title2.bold()).fixedSize()
+            if selection == nil, let source {
+                Picker("Repository", selection: Binding(get: { source.repository.id }, set: { id in
+                    select(sources.first { $0.repository.id == id })
+                })) {
+                    ForEach(sources, id: \.repository.id) { Text($0.repository.fullName).tag($0.repository.id) }
                 }
-                Spacer()
-                if !repositories.isEmpty {
-                    Picker("Repository", selection: $selected) {
-                        ForEach(repositories) { repository in Text(repository.fullName).tag(Optional(repository.id)) }
-                    }.labelsHidden().lineLimit(1).disabled(selectedRun != nil)
-                    Button("Refresh", systemImage: "arrow.clockwise") { refresh += 1 }
-                        .labelStyle(.iconOnly).disabled(query.repository == nil || loading).help("Refresh from GitHub")
-                }
-            }.padding()
-            Divider()
+                .lineLimit(1)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal).padding(.vertical, 8)
+                Divider()
+            }
             if report == nil {
                 ContentUnavailableView("Host unavailable", systemImage: "network.slash",
                                        description: Text("Waiting for \(host.name) to share its GitHub settings."))
             } else if let manager = report?.managerName {
                 ContentUnavailableView("GitHub is managed by \(manager)", systemImage: "desktopcomputer",
                                        description: Text("Pair your dashboard with \(manager) to view GitHub Actions."))
-            } else if report?.accountLogin == nil || repositories.isEmpty {
+            } else if sources.isEmpty {
                 ContentUnavailableView {
                     Label("Connect a repository", systemImage: "arrow.triangle.branch")
                 } description: {
                     Text("Connect GitHub in Settings and save the repositories you want to follow.")
-                } actions: { Button("Open Settings", action: settings) }
-            } else if query.repository == nil {
-                ContentUnavailableView("Select a repository", systemImage: "arrow.triangle.branch",
-                                       description: Text("Choose a repository to see its 30 most recent workflow runs."))
-            } else if let failure {
-                ContentUnavailableView {
-                    Label("Couldn’t load GitHub Actions", systemImage: "exclamationmark.triangle")
-                } description: { Text(failure) } actions: { Button("Try Again") { refresh += 1 } }
-            } else if loading {
-                ProgressView("Reading GitHub Actions…").frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if let run = selectedRun {
-                detail(run)
-            } else if runs.isEmpty {
-                ContentUnavailableView("No workflow runs", systemImage: "play.rectangle")
+                } actions: { Button("Open Settings") { model.pane = .settings(.overview) } }
+            } else if source == nil {
+                ContentUnavailableView("Repository unavailable", systemImage: "arrow.triangle.branch")
+            } else if let response, response.query == query {
+                switch response.content {
+                case .failure(let error):
+                    ContentUnavailableView {
+                        Label("Couldn’t load GitHub Actions", systemImage: "exclamationmark.triangle")
+                    } description: {
+                        if case HostLinkError.incompatible = error { Text("Update XcodeHomeRunner on both Macs to see GitHub Actions.") }
+                        else { Text(error.localizedDescription) }
+                    } actions: { Button("Try Again") { model.refresh += 1 } }
+                case .jobs(let run, let jobs):
+                    detail(run, jobs: jobs)
+                case .runs(let runs):
+                    if runs.isEmpty { ContentUnavailableView("No workflow runs", systemImage: "play.rectangle") }
+                    else { runList(runs) }
+                }
             } else {
-                List(runs) { run in
-                    Button { selectedRun = run } label: {
-                        HStack(spacing: 12) {
-                            ActionStatus(status: run.status ?? "unknown", conclusion: run.conclusion).labelStyle(.iconOnly).font(.title2)
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(run.displayTitle ?? run.name ?? "Workflow").font(.headline)
-                                Text("\(run.name ?? "Workflow") #\(run.runNumber) · \(run.event)")
-                                Text("\(run.headBranch ?? "Detached") · \(run.headSha.prefix(7))").foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            Text(run.createdAt, format: .relative(presentation: .numeric)).foregroundStyle(.secondary)
-                            Image(systemName: "chevron.right").foregroundStyle(.tertiary)
-                        }.lineLimit(1).padding(.vertical, 6).contentShape(Rectangle())
-                    }.buttonStyle(.plain)
-                }.listStyle(.inset)
+                ProgressView("Reading GitHub Actions…").frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .task { await pairing.watchSettings(of: host.id) }
-        .onChange(of: report?.accountLogin) {
-            selectedRun = nil
-            selected = repositories.first?.id
+        .task(id: request?.refresh) {
+            if request != nil { await pairing.watchSettings(of: host.id) }
         }
-        .onChange(of: repositories.map(\.id), initial: true) {
-            if query.repository == nil {
-                selectedRun = nil
-                selected = repositories.first?.id
-            }
+        .onChange(of: sources, initial: true) {
+            if selection == nil { select(source) }
+            else { sourceChanged(detailSource) }
         }
-        .task(id: query) { [query] in await load(query) }
+        .task(id: request) {
+            if let request { await load(request) }
+        }
+    }
+
+    private func runList(_ runs: [ActionRun]) -> some View {
+        List(runs) { run in
+            Button {
+                if let source { showRun(Selection(source: source, run: run)) }
+            } label: {
+                HStack(spacing: 12) {
+                    ActionStatus(status: run.status ?? "unknown", conclusion: run.conclusion).labelStyle(.iconOnly).font(.title2)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(run.displayTitle ?? run.name ?? "Workflow").font(.headline)
+                        Text("\(run.name ?? "Workflow") #\(run.runNumber) · \(run.event)")
+                        Text("\(run.headBranch ?? "Detached") · \(run.headSha.prefix(7))").foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Text(run.createdAt, format: .relative(presentation: .numeric)).foregroundStyle(.secondary)
+                    Image(systemName: "chevron.right").foregroundStyle(.tertiary)
+                }.lineLimit(1).padding(.vertical, 6).contentShape(Rectangle())
+            }.buttonStyle(.plain)
+        }.listStyle(.inset)
     }
 
     private func load(_ request: Query) async {
-        failure = nil
-        runs = []
-        jobs = []
-        guard let repository = request.repository, request.login != nil else { loading = false; return }
-        loading = true
-        defer { if !Task.isCancelled { loading = false } }
+        guard !Task.isCancelled else { return }
+        setRefreshEnabled(false)
+        guard let repository = request.repository, request.login != nil else { response = nil; return }
+        defer { if !Task.isCancelled { setRefreshEnabled(true) } }
         do {
             let answer = try await pairing.dashboardReply(.actions(repository: repository, attempt: request.attempt), from: host)
             guard !Task.isCancelled, query == request else { return }
-            switch answer {
-            case .actionRuns(let list): runs = list
-            case .actionJobs(let list): jobs = list
+            switch (answer, selection) {
+            case (.actionRuns(let list), nil):
+                response = (request, .runs(list))
+            case (.actionJobs(let list), let selection?):
+                response = (request, .jobs(selection.run, list))
             default: throw HostLinkError.unexpectedReply
             }
         } catch {
-            guard !Task.isCancelled else { return }
-            if case HostLinkError.incompatible = error { failure = "Update XcodeHomeRunner on both Macs to see GitHub Actions." }
-            else { failure = error.localizedDescription }
+            guard !Task.isCancelled, query == request else { return }
+            response = (request, .failure(error))
         }
     }
 
@@ -193,7 +234,7 @@ struct ActionsView: View {
         }
     }
 
-    private func detail(_ run: ActionRun) -> some View {
+    private func detail(_ run: ActionRun, jobs: [ActionJob]) -> some View {
         List {
             Section {
                 Text(run.displayTitle ?? run.name ?? "Workflow").font(.title3.bold())
