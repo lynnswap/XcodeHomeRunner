@@ -19,44 +19,127 @@ extension BuildActionCommand {
 }
 
 struct Build: BuildActionCommand {
-    static let configuration = CommandConfiguration(abstract: "Build an Xcode project, workspace, or package.")
+    static let configuration = CommandConfiguration(abstract: "Build an Xcode project, workspace, or package.", discussion: BuildOptions.usage)
     static let action = XcodeBuildAction.build
     @OptionGroup var options: BuildOptions
 }
 
 struct BuildForTesting: BuildActionCommand {
-    static let configuration = CommandConfiguration(commandName: "build-for-testing", abstract: "Build test products for later execution.")
+    static let configuration = CommandConfiguration(commandName: "build-for-testing", abstract: "Build test products for later execution.", discussion: BuildOptions.usage)
     static let action = XcodeBuildAction.buildForTesting
     @OptionGroup var options: BuildOptions
 }
 
 struct Test: BuildActionCommand {
-    static let configuration = CommandConfiguration(abstract: "Build and run tests.")
+    static let configuration = CommandConfiguration(abstract: "Build and run tests.", discussion: BuildOptions.usage)
     static let action = XcodeBuildAction.test
     @OptionGroup var options: BuildOptions
 }
 
 struct TestWithoutBuilding: BuildActionCommand {
-    static let configuration = CommandConfiguration(commandName: "test-without-building", abstract: "Run tests from an existing DerivedData directory.")
+    static let configuration = CommandConfiguration(commandName: "test-without-building", abstract: "Run tests locally from an existing DerivedData directory.", discussion: BuildOptions.usage)
     static let action = XcodeBuildAction.testWithoutBuilding
     @OptionGroup var options: BuildOptions
 }
 
 struct BuildOptions: ParsableArguments {
-    @Option var workspace: String?
-    @Option var project: String?
-    @Option var package: String?
-    @Option var scheme: String
-    @Option(help: "xcodebuild destination specifier (default: platform=macOS). Not used with Simulator options.")
-    var destination: String?
+    static let usage = """
+        Supply one workspace, project or package and a scheme. The action can come first or last. \
+        Use a relative path for a remote checkout.
+
+        xcode-runner -workspace App.xcworkspace -scheme App test
+        xcode-runner test --package . -scheme Lib -only-testing:LibTests
+        xcode-runner -project App.xcodeproj -scheme App build CODE_SIGNING_ALLOWED=NO
+
+        Use -destination, -configuration and -testPlan as in xcodebuild. Pass other options after --. \
+        Use --local for a custom DerivedData path or build service.
+        """
+
+    /// Keep option values together while moving the action and separating runner options from Xcode arguments.
+    static func commandArguments(_ input: [String]) throws -> [String] {
+        guard let first = input.first else { return input }
+        if first == "-version" { return ["--version"] }
+        if first.hasPrefix("--generate-completion-script") || first == "--experimental-dump-help" || first == "--help-hidden" {
+            return input
+        }
+        guard XcodeBuildAction(rawValue: first) != nil || first.hasPrefix("-") || first.contains("=") else { return input }
+        let aliases = [
+            "-workspace": "--workspace", "-project": "--project", "-package": "--package",
+            "-only-testing": "--only-testing", "-skip-testing": "--skip-testing",
+            "-scheme": "--scheme", "-destination": "--destination", "-derivedDataPath": "--derived-data", "-xcconfig": "--xcconfig",
+        ]
+        let xcodeOptions: Set<String> = [
+            "-configuration", "-sdk", "-arch", "-toolchain", "-jobs", "-destination-timeout",
+            "-testPlan", "-only-test-configuration", "-skip-test-configuration",
+            "-parallel-testing-enabled", "-parallel-testing-worker-count", "-maximum-parallel-testing-workers",
+            "-enableCodeCoverage", "-enableAddressSanitizer", "-enableThreadSanitizer", "-enableUndefinedBehaviorSanitizer",
+            "-test-iterations", "-scmProvider",
+        ]
+        let xcodeFlags: Set<String> = [
+            "-quiet", "-verbose", "-parallelizeTargets", "-skipMacroValidation", "-skipPackagePluginValidation",
+            "-disableAutomaticPackageResolution", "-onlyUsePackageVersionsFromResolvedFile", "-skipPackageUpdates",
+            "-allowProvisioningUpdates", "-hideShellScriptEnvironment", "-retry-tests-on-failure",
+        ]
+        let runnerFlags: Set<String> = [
+            "--local", "--fresh-simulator", "--cache-diagnostics", "--map-source-directory", "--no-map-source-directory",
+        ]
+        var action: XcodeBuildAction?
+        var runner: [String] = []
+        var xcode: [String] = []
+        var arguments = input[...]
+        while let word = arguments.popFirst() {
+            if word == "--" {
+                xcode += arguments
+                break
+            }
+            if let next = XcodeBuildAction(rawValue: word) {
+                guard action == nil else { throw ValidationError("Choose one build or test action per run.") }
+                action = next
+            } else if word == "-help" || word == "-h" || word == "--help" || word == "--version" {
+                return (action.map { [$0.rawValue] } ?? []) + [word == "-help" ? "--help" : word]
+            } else if aliases[word] != nil || xcodeOptions.contains(word) {
+                guard let value = arguments.popFirst(), !value.hasPrefix("-") else {
+                    throw ValidationError("Missing value for \(word).")
+                }
+                if let option = aliases[word] { runner += [option, value] }
+                else { xcode += [word, value] }
+            } else if word.hasPrefix("--") {
+                runner.append(word)
+                if !word.contains("="), !runnerFlags.contains(word), let value = arguments.popFirst() {
+                    runner.append(value)
+                }
+            } else if word.hasPrefix("-only-testing:") || word.hasPrefix("-skip-testing:") || xcodeFlags.contains(word)
+                        || (!word.hasPrefix("-") && word.contains("=")) {
+                xcode.append(word)
+            } else if word == "-resultBundlePath" {
+                throw ValidationError("Use --output-directory to choose where each run saves its log and Results.xcresult.")
+            } else if word.hasPrefix("-") {
+                throw ValidationError("Unknown option '\(word)'. To pass it to xcodebuild, put it after --.")
+            } else {
+                throw ValidationError("Unexpected argument '\(word)'. Choose build, test, build-for-testing or test-without-building.")
+            }
+        }
+        return [(action ?? .build).rawValue] + runner + (xcode.isEmpty ? [] : ["--"] + xcode)
+    }
+
+    @Option(help: "Workspace to build (-workspace).") var workspace: String?
+    @Option(help: "Project to build (-project).") var project: String?
+    @Option(help: "Swift package directory, such as the current directory (.).") var package: String?
+    @Option(help: "Build configuration file relative to the checkout invocation directory (-xcconfig).")
+    var xcconfig: String?
+    @Option(help: "Include tests by identifier or @file (-only-testing).") var onlyTesting: [String] = []
+    @Option(help: "Exclude tests by identifier or @file (-skip-testing).") var skipTesting: [String] = []
+    @Option(help: "Shared Xcode scheme (-scheme).") var scheme: String
+    @Option(name: .customLong("destination"), help: "Xcode destination (-destination). Repeat for multiple devices on one runner. Defaults to platform=macOS.")
+    var destinations: [String] = []
     @Flag(help: "Run on this Mac even when using the CLI inside XcodeHomeRunner.app.")
     var local = false
     @Option(help: .hidden) var reservedSlot: Int32?
-    @Option var outputDirectory: String?
+    @Option(help: "Parent folder for logs and result bundles.") var outputDirectory: String?
     @Option(help: "Include a path relative to the current directory in the remote checkout, even if Git ignores it. May be repeated.")
     var includePath: [String] = []
-    @Option var derivedData: String?
-    @Option var developerDirectory: String?
+    @Option(help: "Reuse a local DerivedData folder (-derivedDataPath).") var derivedData: String?
+    @Option(help: "Xcode Contents/Developer directory on the executing Mac.") var developerDirectory: String?
     @Option(help: "Custom build service executable. Overrides the host's saved selection.")
     var buildServicePath: String?
     @Option(help: "Shared compiler CAS directory; DerivedData remains isolated.")
@@ -83,6 +166,11 @@ struct BuildOptions: ParsableArguments {
     var testSourceRootVariable: String?
     @Argument(parsing: .remaining, help: "Additional xcodebuild arguments after --.")
     var additionalArguments: [String] = []
+
+    // The SDK supplies the first destination. Keep the others with the arguments used for workload selection.
+    private var xcodeArguments: [String] {
+        destinations.dropFirst().flatMap { ["-destination", $0] } + additionalArguments
+    }
 
     func run(_ action: XcodeBuildAction) async throws {
         let requestedAt = Date()
@@ -160,7 +248,16 @@ struct BuildOptions: ParsableArguments {
         let pinsXcode = ProcessInfo.processInfo.environment["XCODE_RUNNER_GITHUB_XCODE_PINNED"] == "1"
         let explicitXcode = request.environment["DEVELOPER_DIR"]
         request.buildSettings = try Self.assignments(settings)
-        request.arguments = additionalArguments
+        // xcodebuild starts beside the project. Resolve the path here, after any checkout transfer.
+        if let xcconfig { request.arguments = ["-xcconfig", Self.url(xcconfig).path(percentEncoded: false)] }
+        for (option, filters) in [("-only-testing", onlyTesting), ("-skip-testing", skipTesting)] {
+            for filter in filters {
+                let value = filter.hasPrefix("@") && filter.count > 1
+                    ? "@" + Self.url(String(filter.dropFirst())).path(percentEncoded: false) : filter
+                request.arguments += [option, value]
+            }
+        }
+        request.arguments += xcodeArguments
         if let host, host.jobOptions.hasEnabledEntries {
             // The live pairing owns these defaults. Disk state alone cannot establish who manages a runner.
             let app = ProcessInfo.processInfo.environment["XCODE_RUNNER_HOST_EXECUTABLE"].map { URL(filePath: $0) }
@@ -214,7 +311,7 @@ struct BuildOptions: ParsableArguments {
         }
         runner.buildServiceExecutableURL = buildServicePath.map(Self.url) ?? host?.buildServiceExecutableURL
         let requestedPool = poolDirectory.map(Self.url)
-        let workload = simulatorRuntime == nil ? RunnerWorkload(destination: destination ?? "platform=macOS", additionalArguments: request.arguments) : .simulator
+        let workload = simulatorRuntime == nil ? RunnerWorkload(destination: destinations.first ?? "platform=macOS", additionalArguments: request.arguments) : .simulator
         if let host, let job = ProcessInfo.processInfo.environment["XCODE_RUNNER_GITHUB_JOB"],
            requestedPool == nil || requestedPool?.resolvingSymlinksInPath().standardizedFileURL.pathComponents == host.poolDirectory.resolvingSymlinksInPath().standardizedFileURL.pathComponents,
            let reserved = try HostExecutionPool(directory: host.poolDirectory).workloadForGitHubJob(job) {
@@ -329,6 +426,9 @@ struct BuildOptions: ParsableArguments {
         guard !source.hasPrefix("/") else {
             throw ValidationError("For a remote operation, name the workspace, project, or package relative to the current directory.")
         }
+        guard xcconfig?.hasPrefix("/") != true, !(onlyTesting + skipTesting).contains(where: { $0.hasPrefix("@/") }) else {
+            throw ValidationError("For a remote operation, use paths relative to the current directory for -xcconfig and @test files.")
+        }
         _ = try requestedDestination()
         guard let app = HostApp.executable() else {
             throw ValidationError("Remote builds need the xcode-runner inside XcodeHomeRunner.app, at Contents/Helpers/xcode-runner.")
@@ -352,7 +452,10 @@ struct BuildOptions: ParsableArguments {
         add("project", project)
         add("package", package)
         add("scheme", scheme)
-        add("destination", destination)
+        add("xcconfig", xcconfig)
+        for filter in onlyTesting { add("only-testing", filter) }
+        for filter in skipTesting { add("skip-testing", filter) }
+        add("destination", destinations.first)
         add("developer-directory", developerDirectory)
         if cacheDiagnostics { arguments.append("--cache-diagnostics") }
         if let mapSourceDirectory {
@@ -365,7 +468,7 @@ struct BuildOptions: ParsableArguments {
         for setting in settings { add("setting", setting) }
         for value in environment { add("environment", value) }
         add("test-source-root-variable", testSourceRootVariable)
-        if !additionalArguments.isEmpty { arguments += ["--"] + additionalArguments }
+        if !xcodeArguments.isEmpty { arguments += ["--"] + xcodeArguments }
         return arguments
     }
 
@@ -381,9 +484,9 @@ struct BuildOptions: ParsableArguments {
             if freshSimulator {
                 throw ValidationError("Specify --simulator-runtime and --simulator-device-type with --fresh-simulator.")
             }
-            return .specifier(destination ?? "platform=macOS")
+            return .specifier(destinations.first ?? "platform=macOS")
         }
-        guard destination == nil else {
+        guard destinations.isEmpty else {
             throw ValidationError("Specify either --destination or the Simulator options, not both.")
         }
         var configuration = SimulatorConfiguration(runtimeIdentifier: simulatorRuntime, deviceTypeIdentifier: simulatorDeviceType)

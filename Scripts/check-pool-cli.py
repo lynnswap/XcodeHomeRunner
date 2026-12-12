@@ -208,6 +208,7 @@ exec "$(xcrun --find clang)" "$@"
 
         root_help = command("--help").stdout
         assert all(action in root_help for action in (*ACTIONS, "pool"))
+        assert "workflow" in command("--help-hidden").stdout
         command("pool", "--help")
         command("pool", "status", "--help")
         command("pool", "configure", "--help")
@@ -271,12 +272,19 @@ exec "$(xcrun --find clang)" "$@"
                 else:
                     assert (root / "FixtureDerivedData/Build/Products").is_dir()
 
+        filtered = command("-package", package, "-scheme", "BuildProbe", "-destination", "platform=macOS",
+                           "-configuration", "Debug", "CLI_PROBE_SETTING=accepted", "test",
+                           "-only-testing:BuildProbeTests/controlledPayload()", "--output-directory", root / "Filtered",
+                           timeout=300)
+        assert "BuildProbe payload ready" in filtered.stdout and "countsAndCallsClangTarget() started" not in filtered.stdout
+        assert "Choose one" in command("build", "-scheme", "test", "test", success=False).stderr
+
         # xcrun and xcodebuild follow DEVELOPER_DIR, so a fake Xcode can fail Simulator deletion.
         fake_tools = root / "FakeXcode.app/Contents/Developer/usr/bin"
         fake_tools.mkdir(parents=True)
         for name, body in {
             "xcrun": 'tool="$1"; shift; exec "$(dirname "$0")/$tool" "$@"',
-            "xcodebuild": "echo fake-test-failure; exit 65",
+            "xcodebuild": 'printf "%s\\\\n" "$@"; echo fake-test-failure; exit 65',
             "simctl": '''device="$(dirname "$0")/device-present"
 case "$1" in
 create) touch "$device"; echo 11111111-2222-3333-4444-555555555555;;
@@ -289,6 +297,15 @@ esac''',
         }.items():
             (fake_tools / name).write_text("#!/bin/sh\n" + body + "\n")
             (fake_tools / name).chmod(0o755)
+        multiple = command("-scheme", "test", "-package", package, "-xcconfig", "Config/Debug.xcconfig",
+                           "-destination", "id=first", "-skip-testing", "@Tests.txt",
+                           "-destination", "id=second", "test", "--developer-directory", fake_tools.parents[1],
+                           "--output-directory", root / "Filtered", "--", "-only-testing", "@Include.txt", success=False)
+        assert multiple.returncode == 65 and multiple.stdout.count("-destination\n") == 2, multiple.stdout
+        assert "id=first" in multiple.stdout and "id=second" in multiple.stdout
+        assert str(Path.cwd() / "Config/Debug.xcconfig") in multiple.stdout.splitlines(), multiple.stdout
+        assert "@" + str(Path.cwd() / "Tests.txt") in multiple.stdout.splitlines(), multiple.stdout
+        assert "@Include.txt" in multiple.stdout.splitlines(), multiple.stdout
         cleanup_pool = root / "CleanupFailurePool"
         command("pool", "configure", "--pool-directory", cleanup_pool, "--maximum-concurrent-jobs", "1")
         result = command("test", "--package", package, "--scheme", "BuildProbe",

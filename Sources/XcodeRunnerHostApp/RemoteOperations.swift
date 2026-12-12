@@ -1556,6 +1556,8 @@ extension RemoteOperations {
 extension XcodeInvocation {
     private var options: ArraySlice<String> { arguments.prefix { $0 != "--" } }
 
+    private var additionalArguments: [String] { Array(arguments.dropFirst(options.count + 1)) }
+
     fileprivate var projectArgument: String {
         options.first { $0.hasPrefix("--workspace=") || $0.hasPrefix("--project=") || $0.hasPrefix("--package=") } ?? ""
     }
@@ -1563,7 +1565,7 @@ extension XcodeInvocation {
     var workload: RunnerWorkload {
         if options.contains(where: { $0.hasPrefix("--simulator-runtime=") }) { return .simulator }
         let destination = options.last { $0.hasPrefix("--destination=") }.map { String($0.dropFirst("--destination=".count)) }
-        return RunnerWorkload(destination: destination ?? "platform=macOS", additionalArguments: Array(arguments.dropFirst(options.count + 1)))
+        return RunnerWorkload(destination: destination ?? "platform=macOS", additionalArguments: additionalArguments)
     }
 
     /// The dashboard joins each option to its value, except for empty values, which ArgumentParser reads separately.
@@ -1634,26 +1636,6 @@ extension XcodeInvocation {
                 }
                 guard allowRuntimeDownload else { throw HostAvailability.needsRuntimeDownload }
             }
-            return
-        }
-        guard let specifier = value("--destination=") else { return }
-        var fields: [String: String] = [:]
-        for pair in specifier.split(separator: ",") {
-            let parts = pair.split(separator: "=", maxSplits: 1)
-            if parts.count == 2 { fields[parts[0].trimmingCharacters(in: .whitespaces)] = parts[1].trimmingCharacters(in: .whitespaces) }
-        }
-        let platforms = ["macOS": "macosx", "iOS": "iphoneos", "iOS Simulator": "iphonesimulator",
-                         "tvOS": "appletvos", "tvOS Simulator": "appletvsimulator", "watchOS": "watchos",
-                         "watchOS Simulator": "watchsimulator", "visionOS": "xros", "visionOS Simulator": "xrsimulator"]
-        if let generic = fields["generic/platform"], let sdk = platforms[generic] {
-            _ = try await xcrun(["--sdk", sdk, "--show-sdk-path"])
-            return
-        }
-        if fields["platform"] == "macOS", fields["id"] == nil, fields["OS"] == nil,
-           fields["name"] == nil || fields["name"] == "My Mac" {
-            #if arch(arm64)
-            if fields["arch"] == nil || fields["arch"] == "arm64" { return }
-            #endif
         }
         struct Device: Decodable {
             let identifier: String
@@ -1662,15 +1644,79 @@ extension XcodeInvocation {
             let available: Bool
             let operatingSystemVersion: String?
             let architecture: String?
+
+            func supports(_ arch: String, canRunIntel: Bool, simulators: [String: Set<String>]) -> Bool {
+                if platform.hasSuffix("simulator") {
+                    // xcdevice lists one architecture. The runtime may support more. Leave unknowns to Xcode.
+                    if arch == "x86_64" && !canRunIntel { return false }
+                    return simulators[identifier]?.contains(arch) ?? true
+                }
+                if architecture == arch { return true }
+                if arch == "arm64", architecture?.split(separator: ".").first == "arm64e" { return true }
+                return platform == "com.apple.platform.macosx" && arch == "x86_64" && canRunIntel
+            }
         }
-        let devices = try JSONDecoder().decode([Device].self, from: try await xcrun(["xcdevice", "list", "--timeout", "1"]))
-        let platform = fields["platform"].flatMap { platforms[$0] }
-        guard devices.contains(where: { device in
-            device.available && platform.map { device.platform == "com.apple.platform." + $0 } != false
-                && fields["id"].map { device.identifier.caseInsensitiveCompare($0) == .orderedSame } != false
-                && fields["name"].map { device.name == $0 || ($0 == "My Mac" && device.platform == "com.apple.platform.macosx") } != false
-                && fields["arch"].map { device.architecture == $0 } != false
-                && fields["OS"].map { $0 == "latest" || device.operatingSystemVersion?.split(separator: " ").first.map(String.init) == $0 } != false
-        }) else { throw RemoteOperationFailure("No available destination matching \(specifier).") }
+        var simulatorArchitectures: [String: Set<String>]?
+        var canRunIntel: Bool?
+        var devices: [Device]?
+        let primary = value("--destination=").map { [$0] } ?? []
+        for specifier in primary + RunnerWorkload.forwardedDestinations(in: additionalArguments) {
+            var fields: [String: String] = [:]
+            for pair in specifier.split(separator: ",") {
+                let parts = pair.split(separator: "=", maxSplits: 1)
+                if parts.count == 2 { fields[parts[0].trimmingCharacters(in: .whitespaces)] = parts[1].trimmingCharacters(in: .whitespaces) }
+            }
+            let platforms = ["macOS": "macosx", "iOS": "iphoneos", "iOS Simulator": "iphonesimulator",
+                             "tvOS": "appletvos", "tvOS Simulator": "appletvsimulator", "watchOS": "watchos",
+                             "watchOS Simulator": "watchsimulator", "visionOS": "xros", "visionOS Simulator": "xrsimulator"]
+            if let generic = fields["generic/platform"], let sdk = platforms[generic] {
+                _ = try await xcrun(["--sdk", sdk, "--show-sdk-path"])
+                continue
+            }
+            if fields["platform"] == "macOS", fields["id"] == nil, fields["OS"] == nil,
+               fields["name"] == nil || fields["name"] == "My Mac" {
+                #if arch(arm64)
+                if fields["arch"] == nil || fields["arch"] == "arm64" { continue }
+                #endif
+            }
+            if fields["arch"] == "x86_64", canRunIntel == nil {
+                let probe = try await Subprocess.run(.path("/usr/bin/arch"), arguments: ["-x86_64", "/usr/bin/true"],
+                                                     output: .discarded, error: .discarded)
+                canRunIntel = probe.terminationStatus.isSuccess
+            }
+            if devices == nil {
+                devices = try JSONDecoder().decode([Device].self, from: try await xcrun(["xcdevice", "list", "--timeout", "1"]))
+            }
+            let platform = fields["platform"].flatMap { platforms[$0] }
+            if fields["arch"] != nil, platform?.hasSuffix("simulator") != false, simulatorArchitectures == nil,
+               devices?.contains(where: { $0.platform.hasSuffix("simulator") }) == true {
+                struct Inventory: Decodable {
+                    struct Runtime: Decodable {
+                        let identifier: String
+                        let supportedArchitectures: [String]?
+                        let isAvailable: Bool
+                    }
+                    struct Simulator: Decodable { let udid: String }
+                    let runtimes: [Runtime]
+                    let devices: [String: [Simulator]]
+                }
+                let inventory = try JSONDecoder().decode(Inventory.self, from: try await xcrun(["simctl", "list", "--json"]))
+                var architectures: [String: Set<String>] = [:]
+                for runtime in inventory.runtimes where runtime.isAvailable {
+                    guard let supported = runtime.supportedArchitectures else { continue }
+                    for device in inventory.devices[runtime.identifier] ?? [] {
+                        architectures[device.udid, default: []].formUnion(supported)
+                    }
+                }
+                simulatorArchitectures = architectures
+            }
+            guard let devices, devices.contains(where: { device in
+                device.available && platform.map { device.platform == "com.apple.platform." + $0 } != false
+                    && fields["id"].map { device.identifier.caseInsensitiveCompare($0) == .orderedSame } != false
+                    && fields["name"].map { device.name == $0 || ($0 == "My Mac" && device.platform == "com.apple.platform.macosx") } != false
+                    && fields["arch"].map { device.supports($0, canRunIntel: canRunIntel == true, simulators: simulatorArchitectures ?? [:]) } != false
+                    && fields["OS"].map { $0 == "latest" || device.operatingSystemVersion?.split(separator: " ").first.map(String.init) == $0 } != false
+            }) else { throw RemoteOperationFailure("No available destination matching \(specifier).") }
+        }
     }
 }

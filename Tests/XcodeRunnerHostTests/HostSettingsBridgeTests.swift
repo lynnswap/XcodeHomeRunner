@@ -274,6 +274,10 @@ struct HostSettingsBridgeTests {
             "xcrun": """
                 if test "$1" = xcodebuild; then shift; exec "$DEVELOPER_DIR/usr/bin/xcodebuild" "$@"; fi
                 if test "$*" = '--find xcodebuild'; then echo "$DEVELOPER_DIR/usr/bin/xcodebuild"; exit 0; fi
+                if test "$*" = 'xcdevice list --timeout 1'; then
+                    echo '[{"identifier":"mac","platform":"com.apple.platform.macosx","name":"My Mac","available":true,"architecture":"arm64e"},{"identifier":"sim","platform":"com.apple.platform.iphonesimulator","name":"Phone","available":true,"architecture":"x86_64"},{"identifier":"device","platform":"com.apple.platform.iphoneos","name":"Device","available":true,"architecture":"arm64e.x1"}]'
+                    exit 0
+                fi
                 if test "$*" = 'simctl runtime match list -j'; then cat "$DEVELOPER_DIR/matches.json"; exit; fi
                 case "$*" in 'simctl list runtimes --json'|'simctl list --json') ;; *) exit 1;; esac
                 if test -f "$DEVELOPER_DIR/installed"; then
@@ -290,10 +294,10 @@ struct HostSettingsBridgeTests {
         let identifier = "com.apple.CoreSimulator.SimRuntime.iOS-26-5"
         let installed: [String: Any] = [
             "identifier": identifier, "name": "iOS 26.5", "version": "26.5", "buildversion": "23F77",
-            "isAvailable": true, "supportedDeviceTypes": [["identifier": "phone"]],
+            "isAvailable": true, "supportedDeviceTypes": [["identifier": "phone"]], "supportedArchitectures": ["arm64", "x86_64"],
         ]
         let other = installed.merging(["buildversion": "23F10", "supportedDeviceTypes": [["identifier": "other"]]]) { _, new in new }
-        try JSONSerialization.data(withJSONObject: ["runtimes": [other, installed], "devicetypes": []])
+        try JSONSerialization.data(withJSONObject: ["runtimes": [other, installed], "devicetypes": [], "devices": [identifier: [["udid": "sim"]]]])
             .write(to: developer.appending(path: "inventory.json"))
         _ = try managed.installation.saveDeveloperDirectory(developer)
         let pane = MacPaneModel(macs: host.managedMacs, id: mac.id, removed: {})
@@ -311,6 +315,12 @@ struct HostSettingsBridgeTests {
         guard case .list(let inventory) = try await runtimes(.list(available: false)) else { throw HostLinkError.unexpectedReply }
         #expect(inventory.mac == "Managed")
         #expect(inventory.installed.map(\.buildVersion) == ["23F10", "23F77"])
+        let destinations = XcodeInvocation(.test, arguments: [
+            "--destination=platform=macOS", "--", "-destination", "platform=macOS,id=mac,arch=arm64",
+            "-destination", "platform=iOS Simulator,id=sim,arch=arm64",
+            "-destination", "platform=iOS,id=device,arch=arm64",
+        ])
+        try await destinations.checkDestination(savedXcode: developer, allowRuntimeDownload: false)
         let matches = developer.appending(path: "matches.json")
         try Data(#"{"iphoneos26.5":{"chosenRuntimeBuild":"23F77"}}"#.utf8).write(to: matches)
         let test = XcodeInvocation(.test, arguments: ["--simulator-runtime=\(identifier)", "--simulator-device-type=phone"])

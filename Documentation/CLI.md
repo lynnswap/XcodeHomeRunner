@@ -4,15 +4,17 @@
 
 On the dashboard Mac, use the CLI bundled with the app. The examples below assume XcodeHomeRunner.app is in `/Applications` and you have [paired a host](NativeHost.md#show-a-host-on-another-mac).
 
-For a macOS test, set **macOS builds and tests** to at least 1 on a runner and choose **Save**. From your checkout, pass the relative path to your workspace, project or package.
+For a macOS test, set **macOS builds and tests** to at least 1 on a runner and choose **Save**. From your checkout, pass the relative path to your workspace, project or package. Use paths relative to that same directory for `-xcconfig` and test lists such as `-only-testing @Tests.txt`. Paths after `--` go directly to Xcode and resolve beside the project.
 
 ```sh
 runner=/Applications/XcodeHomeRunner.app/Contents/Helpers/xcode-runner
-"$runner" test --workspace App.xcworkspace --scheme App --destination 'platform=macOS' \
-  -- '-only-testing:AppTests/ParserTests'
+"$runner" -workspace App.xcworkspace -scheme App -destination 'platform=macOS' \
+  test -only-testing:AppTests/ParserTests
 ```
 
-Use `--project App.xcodeproj` for a project or `--package .` for a package. Omit the filter after `--` to run the scheme’s tests. For a build, use `build` and omit the test filter. The host waits for a free slot on a Mac with a matching Xcode and destination. The CLI streams output and returns the command’s exit status. Control-C cancels the job.
+Choose one source with `-workspace App.xcworkspace`, `-project App.xcodeproj` or `--package .`. The action can come first or last and defaults to `build`. Pass `-configuration Debug`, `-testPlan Smoke`, `-only-testing:AppTests`, `-skip-testing:AppTests/SlowTests` and build settings such as `CODE_SIGNING_ALLOWED=NO` directly. Put other Xcode options after `--`. Existing commands such as `xcode-runner test --package . --scheme App -- -only-testing:AppTests` still work.
+
+The host waits for a free slot on a Mac with a matching Xcode and destination. The CLI streams output and returns the command’s exit status. Control-C cancels the job.
 
 The dashboard receives `xcodebuild.log` and any `Results.xcresult` in `XcodeRunnerOutput`. Set `--output-directory` to choose another location. A submitted job stays attached to the CLI connection. Closing the dashboard window leaves the CLI running.
 

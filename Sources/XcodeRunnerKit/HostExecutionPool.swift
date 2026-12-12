@@ -13,13 +13,17 @@ package enum RunnerWorkload: String, CaseIterable, Sendable {
     }
 
     package init(destination: String, additionalArguments: [String]) {
-        let forwarded = additionalArguments.indices.compactMap { index -> String? in
+        let destinations = [destination] + Self.forwardedDestinations(in: additionalArguments)
+        self = destinations.allSatisfy(Self.isMacDestination) ? .macOS : .simulator
+    }
+
+    package static func forwardedDestinations(in additionalArguments: [String]) -> [String] {
+        additionalArguments.indices.compactMap { index -> String? in
             let argument = additionalArguments[index]
             if argument.hasPrefix("-destination=") { return String(argument.dropFirst("-destination=".count)) }
             guard argument == "-destination", index + 1 < additionalArguments.count else { return nil }
             return additionalArguments[index + 1]
         }
-        self = ([destination] + forwarded).allSatisfy(Self.isMacDestination) ? .macOS : .simulator
     }
 
     private static func isMacDestination(_ destination: String) -> Bool {

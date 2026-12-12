@@ -2282,6 +2282,10 @@ struct HostPairingTests {
         func operation(_ selection: String...) -> XcodeInvocation {
             XcodeInvocation(.test, arguments: selection + ["--destination=id=\(UUID().uuidString)"])
         }
+        let multiple = XcodeInvocation(.test, arguments: ["--destination=platform=macOS", "--", "-destination", "id=\(UUID().uuidString)"])
+        await #expect(throws: RemoteOperationFailure.self) {
+            try await multiple.checkDestination(savedXcode: nil, allowRuntimeDownload: false)
+        }
         try await operation("--developer-directory", "").checkDestination(savedXcode: nil, allowRuntimeDownload: false)
         await #expect(throws: RemoteOperationFailure.self) {
             try await operation("--environment=DEVELOPER_DIR=").checkDestination(savedXcode: nil, allowRuntimeDownload: false)
