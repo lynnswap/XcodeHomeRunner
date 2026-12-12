@@ -120,11 +120,19 @@ final class MacPaneModel: PaneSaving {
 
     /// One-second samples from the selected runner. Settings reports supply the graph while this read is unavailable.
     private var liveActivity: RunnerMetricHistory?
-    var resourceHistory: RunnerMetricHistory { thisMac?.resourceHistory ?? liveActivity ?? paired?.resourceHistory ?? RunnerMetricHistory() }
+    var resourceHistory: RunnerMetricHistory {
+        if let thisMac { return thisMac.resourceHistory }
+        if let liveActivity, liveActivity.samples.last?.clock?.session == paired?.resourceHistory.samples.last?.clock?.session {
+            return liveActivity
+        }
+        return paired?.resourceHistory ?? RunnerMetricHistory()
+    }
 
     func watchActivity() async {
         liveActivity = nil
-        guard case .listed(let macs, let id) = source, report?.supportsActivityHistory == true else { return }
+        guard case .listed(let macs, let id) = source else { return }
+        let isPublic = publicVM?.details != nil
+        guard isPublic || report?.supportsActivityHistory == true else { return }
         while !Task.isCancelled {
             do {
                 let clock = liveActivity?.samples.last?.clock
@@ -139,7 +147,7 @@ final class MacPaneModel: PaneSaving {
                 guard !Task.isCancelled else { return }
                 liveActivity = nil
             }
-            do { try await Task.sleep(for: RunnerMetricSampler.interval) } catch { return }
+            do { try await Task.sleep(for: isPublic ? PairedMacs.settingsInterval : RunnerMetricSampler.interval) } catch { return }
         }
     }
 

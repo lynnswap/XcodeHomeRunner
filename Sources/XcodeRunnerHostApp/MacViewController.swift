@@ -31,19 +31,7 @@ struct MacPaneView: View {
         } else {
             Form {
                 if let vm = model.publicVM {
-                    Section("Public Runner") {
-                        LabeledContent("Status", value: vm.state.rawValue)
-                        if let connection = model.connection {
-                            if vm.state == .offline, connection.status != .notFound {
-                                MacConnectionRows(connection: connection)
-                            } else if let message = connection.message {
-                                ErrorText(message)
-                            }
-                        }
-                        LabeledContent("Repository") { Text(vm.repositoryTitle).textSelection(.enabled) }
-                        LabeledContent("Environment", value: "Single-use macOS VM")
-                        LabeledContent("Runner label") { Text(PublicRunnerStatus.label).textSelection(.enabled) }
-                    }
+                    PublicRunnerSections(model: model, vm: vm)
                 } else {
                     if model.report?.resourceSample != nil {
                         RunnerResourceGraphs(history: model.resourceHistory)
@@ -59,6 +47,59 @@ struct MacPaneView: View {
                 if model.canRemove, let mac = model.listedMac { RemovalSection(model: model, mac: mac) }
             }
             .formStyle(.grouped)
+        }
+    }
+}
+
+@MainActor
+private struct PublicRunnerSections: View {
+    let model: MacPaneModel
+    let vm: PublicRunnerStatus
+
+    var body: some View {
+        if let details = vm.details, vm.state != .offline {
+            RunnerResourceGraphs(history: model.resourceHistory, title: "Host Activity")
+                .task(id: details.hostSample.clock?.session) { await model.watchActivity() }
+        }
+        Section("Public Runner") {
+            LabeledContent("Status", value: vm.state.rawValue)
+            if let connection = model.connection {
+                if vm.state == .offline, connection.status != .notFound {
+                    MacConnectionRows(connection: connection)
+                } else if let message = connection.message {
+                    ErrorText(message)
+                }
+            }
+            LabeledContent("Repository") { Text(vm.repositoryTitle).textSelection(.enabled) }
+            LabeledContent("Runner label") { Text(PublicRunnerStatus.label).textSelection(.enabled) }
+            LabeledContent("Maximum concurrent jobs", value: PublicRunnerStatus.jobLimit.formatted())
+            if let details = vm.details, vm.state != .offline, let bytes = details.volumeFreeBytes {
+                LabeledContent("Host storage available") { Text(bytes, format: .byteCount(style: .decimal)) }
+            }
+        }
+        if let details = vm.details {
+            Section {
+                if let guest = details.guest {
+                    if let os = guest.macOS { LabeledContent("macOS", value: os) }
+                    if let version = guest.xcode { LabeledContent("Xcode", value: version) }
+                }
+                LabeledContent("Virtual CPUs", value: details.cpuCount.formatted())
+                LabeledContent("Allocated memory") { Text(Int64(clamping: details.memoryBytes), format: .byteCount(style: .binary)) }
+                LabeledContent("Network", value: "GitHub HTTPS proxy")
+                if let guest = details.guest {
+                    LabeledContent("Preflight cache hits", value: guest.preflight.summary)
+                }
+            } header: {
+                Text("Single-use macOS VM")
+            } footer: {
+                if vm.state == .offline {
+                    Text("Last reported \(details.hostSample.time, format: .dateTime).")
+                } else if details.guest != nil {
+                    Text("The cache hit rate comes from the build that checks the VM before it accepts a job.")
+                }
+            }
+        } else {
+            Section("Environment") { Text("Single-use macOS VM") }
         }
     }
 }

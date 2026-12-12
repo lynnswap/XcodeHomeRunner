@@ -11,6 +11,8 @@ enum VMTask: Codable {
 
 struct VMReport: Codable {
     var usage: CompilationCacheUsage?
+    var macOS: String?
+    var xcode: String?
     var error: String?
     var exitStatus: Int32?
 }
@@ -69,7 +71,7 @@ struct VMWire: Sendable {
 
 @MainActor final class VMListener: NSObject, @MainActor VZVirtioSocketListenerDelegate {
     private let listener = VZVirtioSocketListener()
-    private(set) var preflight: CompilationCacheUsage?
+    private(set) var guest: PublicRunnerStatus.Guest?
     private var clock: VZVirtioSocketConnection?
     private var control: VZVirtioSocketConnection?
 
@@ -142,7 +144,7 @@ struct VMWire: Sendable {
         let report = try await wire.receive(VMReport.self, timeout: .seconds(600))
         if let failure = report.error { throw HostSettingsError("Guest preflight failed: \(failure)") }
         guard let usage = report.usage else { throw HostSettingsError("Missing guest cache diagnostics.") }
-        preflight = usage
+        guest = .init(macOS: report.macOS, xcode: report.xcode, preflight: usage)
         print("VM ready. Preflight cache hits \(usage.summary)")
         return wire
     }

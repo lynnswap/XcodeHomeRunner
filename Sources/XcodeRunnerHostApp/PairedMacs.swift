@@ -55,11 +55,15 @@ final class PairedMacSettings {
         !writes.isEmpty || isSavingJobOptions || isChangingPause || isRestarting || isChangingGitHub
     }
 
-    func show(publicVM: PublicRunnerStatus?, expiresAfter lifetime: Duration? = nil) {
+    func show(publicVM: PublicRunnerStatus?, activity: [RunnerMetricSample] = [], expiresAfter lifetime: Duration? = nil) {
         publicExpiry?.cancel()
         self.publicVM = publicVM
         readAt = nil
-        guard publicVM != nil else { return }
+        guard let publicVM else { return }
+        if let sample = publicVM.details?.hostSample {
+            for entry in activity { resourceHistory.append(entry) }
+            resourceHistory.append(sample)
+        }
         // A native status read already in flight predates this service report.
         changeCount += 1
         jobOptionsSyncError = nil
@@ -523,13 +527,21 @@ final class PairedMacs: MacList {
         guard let owner = managingHost, owner.management.manager == nil, mac(pairing.id)?.pairing == pairing else {
             return try await reply(.refused("This Mac is no longer managed by this host."))
         }
-        if case let .publicRunner(repositoryID, state) = request {
-            let repository = owner.github.selectableRepositories.first { $0.id == repositoryID }
+        func recordVM(_ id: Int, _ state: RunnerServiceState, details: PublicRunnerStatus.Details? = nil, activity: [RunnerMetricSample] = []) {
+            let repository = owner.github.selectableRepositories.first { $0.id == id }
             settings[pairing.id]?.show(
-                publicVM: PublicRunnerStatus(repositoryID: repositoryID, repository: repository?.fullName, state: state),
-                expiresAfter: Self.settingsInterval * 6
+                publicVM: PublicRunnerStatus(repositoryID: id, repository: repository?.fullName, state: state, details: details),
+                activity: activity, expiresAfter: Self.settingsInterval * 6
             )
+        }
+        switch request {
+        case .publicRunner(let id, let state):
+            recordVM(id, state)
             return try await reply(.completed)
+        case .publicRunnerReport(let id, let state, let details, let activity):
+            recordVM(id, state, details: details, activity: activity)
+            return try await reply(.completed)
+        default: break
         }
         if case let .runnerAdmission(repositoryID, access) = request {
             do { try await reply(try await owner.github.authorizeRunner(repositoryID: repositoryID, access: access)) }
@@ -1193,7 +1205,10 @@ final class PairedMacs: MacList {
     }
 
     func readActivity(of id: HostPairing.ID, after clock: RunnerMetricSample.SampleClock?) async throws -> [RunnerMetricSample] {
-        try await readActivity(of: nil, through: id, after: clock)
+        if let settings = settings[id], settings.publicVM != nil {
+            return settings.resourceHistory.samples(after: clock)
+        }
+        return try await readActivity(of: nil, through: id, after: clock)
     }
 
     func readActivity(
@@ -1339,7 +1354,7 @@ extension HostLinkRequest {
         switch self {
         case .runs, .settings(.read), .github(.read):
             HostLink.requestTimeout
-        case .actions, .settings, .syncJobOptions, .github, .runnerAdmission, .publicRunner, .fetchPackage, .packageData, .packageEnd:
+        case .actions, .settings, .syncJobOptions, .github, .runnerAdmission, .publicRunner, .publicRunnerReport, .fetchPackage, .packageData, .packageEnd:
             PairedMacs.changeTimeout
         case .macs(let request):
             // The host reads or changes one of its Macs before it answers, within its own time limits.

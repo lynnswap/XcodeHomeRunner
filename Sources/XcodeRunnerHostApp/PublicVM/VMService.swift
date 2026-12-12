@@ -21,7 +21,7 @@ extension VMImage {
             throw HostSettingsError("Pair this Mac with a managing host first.")
         }
         let pool = HostExecutionPool(directory: root.appending(path: "Pool"))
-        _ = try await pool.configure(maximumConcurrentJobs: 1)
+        _ = try await pool.configure(maximumConcurrentJobs: PublicRunnerStatus.jobLimit)
         let timeline = GitHubJobTimeline(logsDirectory: installation.logsDirectory)
         let name = "xhr-public-\(manager.id.uuidString.lowercased())"
         let request: @MainActor @Sendable (GitHubRunnerAccess) async throws -> HostLinkReply = { access in
@@ -37,14 +37,41 @@ extension VMImage {
         // Status is independent of admission. Losing a dashboard update must not abort a running job.
         var state: RunnerServiceState = .preparingVM
         weak var worker: VMListener?
-        let updates = Task {
+        var sampler = RunnerMetricSampler()
+        var history = RunnerMetricHistory()
+        history.append(sampler.sample())
+        let sampling = Task {
             while !Task.isCancelled {
+                do { try await Task.sleep(for: RunnerMetricSampler.interval) } catch { return }
+                history.append(sampler.sample())
+            }
+        }
+        let updates = Task {
+            var delivered: RunnerMetricSample.SampleClock?
+            while !Task.isCancelled, let sample = history.samples.last {
                 let current = state == .startingJob && worker?.workerStarted == true ? .running : state
-                _ = try? await manager.sendToManager(.publicRunner(repositoryID: repositoryID, state: current))
+                let free = try? root.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity
+                let details = PublicRunnerStatus.Details(
+                    cpuCount: cpuCount, memoryBytes: memoryBytes, volumeFreeBytes: free.map(Int64.init),
+                    guest: state == .preparingVM ? nil : worker?.guest, hostSample: sample
+                )
+                do {
+                    let reply = try await manager.sendToManager(.publicRunnerReport(
+                        repositoryID: repositoryID, state: current, details: details, activity: history.samples(after: delivered)
+                    ))
+                    if case .completed = reply { delivered = sample.clock }
+                } catch HostLinkError.incompatible(.older) {
+                    _ = try? await manager.sendToManager(.publicRunner(repositoryID: repositoryID, state: current))
+                } catch {
+                    // The next heartbeat includes undelivered samples still in the two-minute history.
+                }
                 do { try await Task.sleep(for: PairedMacs.settingsInterval) } catch { return }
             }
         }
-        defer { updates.cancel() }
+        defer {
+            updates.cancel()
+            sampling.cancel()
+        }
 
         var activeSet: GitHubRunnerScaleSet?
         try await Self.withCleanup {
