@@ -64,6 +64,10 @@ struct OverviewView: View {
             }
         }
         .formStyle(.grouped)
+        .onChange(of: model.github?.accountLogin) {
+            query = ""
+            selectedOnly = false
+        }
         .task { await model.watch() }
     }
 
@@ -138,7 +142,7 @@ struct OverviewView: View {
         let statuses = Dictionary(github.runnerStatuses.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let choices = github.repositories(in: model.scope)
         let selection = model.selection
-        let filtered = choices.filter {
+        let filtered = !isSignedIn ? choices : choices.filter {
             (!selectedOnly || selection.contains($0.id)) && (query.isEmpty || $0.fullName.localizedStandardContains(query))
         }
         return Section {
