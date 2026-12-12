@@ -401,19 +401,20 @@ final class DashboardWindowModel: PaneWindowModel {
                         ?? .init(symbol: connection.systemImage, color: connection.tint)
                 ),
             ]),
-            SidebarGroup(title: "Runner Settings", rows: [
-                SidebarRow(pane: DashboardPane(host: host.id, pane: .settings(.mac)), title: host.name,
-                           subtitle: live?.first?.slots.activity ?? answer?.report.runnerActivityTitle ?? connection.title, icon: HostPane.mac.icon),
-            ] + managed.listedMacs.map { mac in
-                let status = answer == nil ? nil : managed.status(of: mac.id)
-                return SidebarRow(
-                    pane: DashboardPane(host: host.id, pane: .settings(.managedMac(mac.id))), title: mac.name,
-                    subtitle: live?.first(where: { $0.id == mac.id })?.slots.activity
-                        ?? (answer == nil ? connection.title : managed.runnerActivityTitle(of: mac)), icon: HostPane.mac.icon,
-                    status: status.map { .init(symbol: $0.systemImage, color: $0.tint) }
-                )
-            }),
-        ]
+        ] + SidebarGroup.runners(
+            host: SidebarRow(pane: DashboardPane(host: host.id, pane: .settings(.mac)), title: host.name,
+                             subtitle: live?.first?.slots.activity ?? answer?.report.runnerActivityTitle ?? connection.title,
+                             icon: HostPane.mac.icon),
+            managed: managed
+        ) { mac in
+            let status = answer == nil ? nil : managed.status(of: mac.id)
+            let activity = live?.first(where: { $0.id == mac.id })?.slots.activity ?? managed.runnerActivityTitle(of: mac)
+            return SidebarRow(
+                pane: DashboardPane(host: host.id, pane: .settings(.managedMac(mac.id))), title: mac.name,
+                subtitle: answer == nil ? connection.title : activity, icon: HostPane.mac.icon,
+                status: status.map { .init(symbol: $0.systemImage, color: $0.tint) }
+            )
+        }
     }
 
     var selectedPane: AnyHashable? { pairing.dashboardHost.map { AnyHashable(DashboardPane(host: $0.id, pane: shownPane)) } }

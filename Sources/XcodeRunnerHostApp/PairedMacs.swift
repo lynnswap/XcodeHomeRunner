@@ -21,6 +21,9 @@ struct PairedMac: Codable, Equatable, Identifiable, Sendable {
 final class PairedMacSettings {
     private(set) var resourceHistory = RunnerMetricHistory()
     private(set) var report: HostSettingsReport?
+    private(set) var publicVM: PublicRunnerStatus?
+    @ObservationIgnored private var publicExpiry: Task<Void, Never>?
+
     /// When `report` was read.
     private(set) var readAt: Date?
     let runnerDraft = RunnerSettingsDraft()
@@ -50,6 +53,23 @@ final class PairedMacSettings {
         !writes.isEmpty || isSavingJobOptions || isChangingPause || isRestarting || isChangingGitHub
     }
 
+    func show(publicVM: PublicRunnerStatus?, expiresAfter lifetime: Duration? = nil) {
+        publicExpiry?.cancel()
+        self.publicVM = publicVM
+        guard publicVM != nil else { return }
+        report = nil
+        readAt = nil
+        jobOptionsSyncError = nil
+        // Only the manager times out the service. Dashboards receive its decision with the inventory.
+        if let lifetime {
+            publicExpiry = Task { [weak self] in
+                do { try await Task.sleep(for: lifetime) } catch { return }
+                guard !Task.isCancelled else { return }
+                self?.publicVM?.state = .offline
+            }
+        }
+    }
+
     /// Shows newly read GitHub settings, with the saved selection in a selection that was not edited.
     fileprivate func show(_ github: GitHubReport) {
         if selectedRepositoryIDs == self.github?.savedRepositoryIDs ?? [] { selectedRepositoryIDs = github.savedRepositoryIDs }
@@ -60,6 +80,7 @@ final class PairedMacSettings {
     ///
     /// - Parameter readAt: When the report was read, if another Mac read it.
     func show(_ report: HostSettingsReport, readAt: Date = .now) {
+        if publicVM != nil { show(publicVM: nil) }
         if let sample = report.resourceSample { resourceHistory.append(sample) }
         if report.hasLoadedPoolStatus, report.poolError == nil { runnerDraft.pool.update(from: report.poolStatus?.configuration) }
         runnerDraft.updateStorage(from: self.report?.savedStorageDirectory, to: report.savedStorageDirectory)
@@ -385,11 +406,13 @@ final class PairedMacs: MacList {
 
     func mac(_ id: HostPairing.ID) -> PairedMac? { macs.first { $0.id == id } }
     func status(of id: HostPairing.ID) -> Status {
+        if let vm = settings[id]?.publicVM { return vm.state == .offline ? .notFound : .online }
         if browsingError != nil { return .checking }
         return statuses[id] ?? .notFound
     }
     func settings(of id: HostPairing.ID) -> PairedMacSettings? { settings[id] }
     var pairedWith: MacReference { .thisMac }
+    var nativeMacs: [PairedMac] { macs.filter { settings[$0.id]?.publicVM == nil } }
     var listedMacs: [ListedMac] { macs.map(\.listed) }
     var waitingMacs: [WaitingMac] {
         pairableMacs.map { mac in
@@ -494,6 +517,14 @@ final class PairedMacs: MacList {
         }
         guard let owner = managingHost, owner.management.manager == nil, mac(pairing.id)?.pairing == pairing else {
             return try await reply(.refused("This Mac is no longer managed by this host."))
+        }
+        if case let .publicRunner(repositoryID, state) = request {
+            let repository = owner.github.selectableRepositories.first { $0.id == repositoryID }
+            settings[pairing.id]?.show(
+                publicVM: PublicRunnerStatus(repositoryID: repositoryID, repository: repository?.fullName, state: state),
+                expiresAfter: Self.settingsInterval * 6
+            )
+            return try await reply(.completed)
         }
         if case let .runnerAdmission(repositoryID, access) = request {
             do { try await reply(try await owner.github.authorizeRunner(repositoryID: repositoryID, access: access)) }
@@ -1241,7 +1272,7 @@ final class PairedMacs: MacList {
 
     /// Poll slots directly so a concurrent dashboard status check cannot substitute an older pool snapshot.
     func readRunnerSlots() async -> [RunnerMacStatus] {
-        let listed = macs
+        let listed = nativeMacs
         return await withTaskGroup(of: RunnerMacStatus.self) { group in
             for mac in listed {
                 let endpoint = endpoints[mac.id]
@@ -1263,7 +1294,10 @@ final class PairedMacs: MacList {
             for await report in group {
                 if let id = report.id { reports[id] = report }
             }
-            return macs.compactMap { reports[$0.id] }
+            return macs.map { mac in
+                if settings[mac.id]?.publicVM == nil, let report = reports[mac.id] { return report }
+                return runnerStatus(of: mac.listed)
+            }
         }
     }
 
@@ -1302,7 +1336,7 @@ extension HostLinkRequest {
         switch self {
         case .runs, .settings(.read), .github(.read):
             HostLink.requestTimeout
-        case .actions, .settings, .syncJobOptions, .github, .runnerAdmission, .fetchPackage, .packageData, .packageEnd:
+        case .actions, .settings, .syncJobOptions, .github, .runnerAdmission, .publicRunner, .fetchPackage, .packageData, .packageEnd:
             PairedMacs.changeTimeout
         case .macs(let request):
             // The host reads or changes one of its Macs before it answers, within its own time limits.

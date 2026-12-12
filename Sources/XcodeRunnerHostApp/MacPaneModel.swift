@@ -97,6 +97,8 @@ final class MacPaneModel: PaneSaving {
     /// Whether the Mac left its list, so that the pane has nothing to show.
     var isRemoved: Bool { thisMac == nil && relayAnswers && listedMac == nil }
 
+    var publicVM: PublicRunnerStatus? { relayAnswers ? paired?.publicVM : nil }
+
     /// The connection to a paired Mac, or to the host that a dashboard reaches the Mac through while that host does
     /// not answer.
     var connection: MacConnection? {
@@ -268,6 +270,7 @@ final class MacPaneModel: PaneSaving {
         return RunnerSetting.allCases.filter { fields.contains($0) && !isSaving($0) }
     }
 
+    var showsSave: Bool { report != nil }
     var canSave: Bool { !fieldsToSave.isEmpty }
 
     var hasEdits: Bool {
@@ -304,7 +307,7 @@ final class MacPaneModel: PaneSaving {
     // MARK: Removal
 
     /// Whether the pairing with the Mac can be ended here.
-    var canRemove: Bool { listedMac != nil && relayAnswers }
+    var canRemove: Bool { listedMac != nil && relayAnswers && (publicVM == nil || publicVM?.state == .offline) }
 
     /// What ending the pairing changes, for the question that confirms it.
     var removalConsequence: String {

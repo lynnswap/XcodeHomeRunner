@@ -49,11 +49,11 @@ final class HostWindowModel: PaneWindowModel {
             SidebarGroup(title: nil, rows: [
                 row(.overview, subtitle: report.stateTitle, status: .init(symbol: report.stateSymbol, color: report.stateTint)),
             ]),
-            SidebarGroup(title: "Runners", rows: [row(.mac, subtitle: report.runnerActivityTitle)] + settings.managedMacs.macs.map {
-                let status = settings.managedMacs.status(of: $0.id)
-                return row(.managedMac($0.id), subtitle: settings.managedMacs.runnerActivityTitle(of: $0.listed), status: .init(symbol: status.systemImage, color: status.tint))
-            }),
-        ]
+        ] + SidebarGroup.runners(host: row(.mac, subtitle: report.runnerActivityTitle), managed: settings.managedMacs) { mac in
+            let status = settings.managedMacs.status(of: mac.id)
+            return row(.managedMac(mac.id), subtitle: settings.managedMacs.runnerActivityTitle(of: mac),
+                       status: .init(symbol: status.systemImage, color: status.tint))
+        }
     }
 
     var selectedPane: AnyHashable? { pane }

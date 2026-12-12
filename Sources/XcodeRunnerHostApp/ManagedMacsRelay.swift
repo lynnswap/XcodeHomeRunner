@@ -130,10 +130,29 @@ struct RunnerSlots: Codable, Equatable, Sendable {
 
 }
 
+/// A dedicated public service reports over its pairing. It has no native job slots or editable host settings.
+struct PublicRunnerStatus: Codable, Equatable, Sendable {
+    static let label = "xcode-runnerkit-public"
+
+    let repositoryID: Int
+    let repository: String?
+    var state: RunnerServiceState
+
+    var repositoryTitle: String { repository ?? "Repository \(repositoryID)" }
+}
+
+extension RunnerServiceState {
+    static let preparingVM = Self(rawValue: "Preparing VM")
+    static let waitingForJob = Self(rawValue: "Waiting for a job")
+    static let startingJob = Self(rawValue: "Starting job")
+    static let offline = Self(rawValue: "Offline")
+}
+
 struct RunnerMacStatus: Codable, Equatable, Identifiable, Sendable {
     var id: HostPairing.ID? = nil
     let name: String
     let slots: RunnerSlots
+    var publicVM: PublicRunnerStatus?
 }
 
 /// The Macs that a host manages, as its own window lists them and as it sends them to a dashboard.
@@ -153,7 +172,7 @@ struct ManagedMacsReport: Codable, Equatable, Sendable {
     /// a read can be older than the answer to a change that was sent before it.
     let revision: Int
     let macs: [Mac]
-    /// Execution candidates, starting with the host itself. Older hosts only reported their pairings.
+    /// Native capacity and public VM status, starting with the host. Older hosts only reported their pairings.
     var runnerMacs: [RunnerMacStatus]?
     let message: String?
     /// Whether the host can pair with another Mac. A host that another Mac manages cannot.
@@ -247,8 +266,9 @@ final class ManagedMacsRelay {
             case .listRunners:
                 async let peers = macs.readRunnerSlots()
                 let own = RunnerMacStatus(name: host.management.name, slots: await host.readRunnerSlots())
+                let slots = await peers
                 var inventory = report(for: dashboard, on: host)
-                inventory.runnerMacs = [own] + (await peers)
+                inventory.runnerMacs = [own] + slots
                 return (.macs(inventory), false)
             case .read(let refreshing):
                 if let refreshing { await macs.refresh(refreshing) }

@@ -118,7 +118,7 @@ struct HostControl: AsyncParsableCommand {
 
         struct Status: AsyncParsableCommand {
             static let configuration = CommandConfiguration(
-                abstract: "Print paired Macs in macs and all execution candidates, including the host, in runnerMacs."
+                abstract: "Print paired Macs in macs and native capacity and public VM status in runnerMacs."
             )
 
             func run() async throws { try HostControl.write(try await HostControl.macs(.read(refreshing: nil), on: HostControl.destination())) }
@@ -612,6 +612,7 @@ struct HostControl: AsyncParsableCommand {
 
         static func summary(_ mac: RunnerMacStatus) -> String {
             let slots = mac.slots
+            if let vm = mac.publicVM { return "\(mac.name)  Public VM · \(vm.repositoryTitle) · \(vm.state.rawValue)" }
             var rows = ["\(mac.name)  \(slots.summary)"]
             if let workloads = slots.workloads {
                 for work in workloads { rows.append("  \(work.name)  \(work.summary)") }
