@@ -2,6 +2,7 @@
 from collections import deque
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import signal
@@ -109,6 +110,14 @@ def run(engine, checkout, output, file, event, repository, sha, ref, base, prese
                         identity = (job_id, name, json.dumps(record.get('matrix', {}), sort_keys=True))
                         job_result = jobs.setdefault(identity, {'id': job_id, 'name': name, 'status': 'incomplete'})
                         if record.get('raw_output') and body:
+                            # Only raw step output contains Xcode's per-build cache summary.
+                            for note in re.finditer(r'^note: ([0-9]{1,18}) hits? / ([0-9]{1,18}) cacheable tasks? \([0-9]+%\)\r?$', body, re.MULTILINE):
+                                hits, tasks = map(int, note.groups())
+                                if 0 <= hits <= tasks and tasks > 0:
+                                    cache = job_result.setdefault('compilationCache', {'hits': 0, 'cacheableTasks': 0})
+                                    if cache['cacheableTasks'] + tasks <= sys.maxsize:
+                                        cache['hits'] += hits
+                                        cache['cacheableTasks'] += tasks
                             step = record.get('step')
                             previous, lines = recent.setdefault(identity, (step, deque(maxlen=3)))
                             if previous != step:

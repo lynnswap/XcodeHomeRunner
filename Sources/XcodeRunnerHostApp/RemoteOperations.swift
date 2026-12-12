@@ -665,16 +665,14 @@ final class RemoteOperations {
         throw HostAvailability.unavailable("No eligible workflow runner.")
     }
 
-    /// Runs the command in the checkout and sends its output, its exit status, and its log and result bundles.
-    // This optional metadata must not delay the exit event until result validation succeeds.
-    private nonisolated static func workflowWasSkipped(in output: URL) throws -> Bool? {
+    /// Optional metadata for the manager. A missing or malformed summary must not suppress the exit event.
+    private nonisolated static func workflowSummary(in output: URL) throws -> WorkflowSummary? {
         let jobs = try FileManager.default.contentsOfDirectory(at: output, includingPropertiesForKeys: nil)
         guard jobs.count == 1, let job = jobs.first else { return nil }
         try RemoteOperation.requireResultType(.typeDirectory, at: job)
         let summary = job.appending(component: "summary.json")
         try RemoteOperation.requireResultType(.typeRegular, at: summary)
-        struct Outcome: Decodable { let status: String }
-        return try JSONDecoder().decode(Outcome.self, from: Data(contentsOf: summary)).status == "skipped"
+        return try JSONDecoder().decode(WorkflowSummary.self, from: Data(contentsOf: summary))
     }
 
     @concurrent private nonisolated static func execute(
@@ -690,7 +688,7 @@ final class RemoteOperations {
         let directory = operation.directory.isEmpty ? checkout : checkout.appending(path: operation.directory)
         // The archive has no folders without files, and the dashboard's current directory can be one.
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let command: ExecutionResult<Void, SequenceOutput, CombinedErrorOutput>
+        let command: ExecutionResult<CompilationCacheUsage?, SequenceOutput, CombinedErrorOutput>
         let send: @Sendable (RemoteOperationEvent) async throws -> Void = { event in
             do { try await reply(.operation(event)) }
             catch { throw DashboardLeft(reason: error) }
@@ -709,9 +707,13 @@ final class RemoteOperations {
                 // Direct builds and JSON workflows have never printed the runner announcement.
                 let silent = slot == nil || operation.workflow?.output == .json
                 try await send(.output(silent ? Data() : Data("Running on \(runner)\n".utf8), startedOn: runner))
+                var notes = CompilationCacheNotes()
                 for try await buffer in execution.standardOutput {
-                    try await send(.output(buffer.withUnsafeBytes { Data($0) }))
+                    let data = buffer.withUnsafeBytes { Data($0) }
+                    if operation.workflow == nil { notes.append(data) }
+                    try await send(.output(data))
                 }
+                return notes.finish()
             }
             try Task.checkCancellation()
         } catch let error as SubprocessError {
@@ -722,8 +724,9 @@ final class RemoteOperations {
         case .exited(let code): code
         case .signaled(let signal): 128 + signal
         }
-        let skipped = operation.workflow != nil && status == 0 ? try? workflowWasSkipped(in: output) : nil
-        try await send(.exited(status, workflowSkipped: skipped))
+        let summary = operation.workflow == nil ? nil : try? workflowSummary(in: output)
+        try await send(.exited(status, workflowSkipped: summary.map { $0.status == "skipped" },
+                               compilationCache: summary?.cacheTotal ?? command.closureResult))
         // The tool keeps each operation's log and result bundles in a folder that it names, beside its build products.
         var results: [String] = []
         for job in try FileManager.default.contentsOfDirectory(atPath: output.path(percentEncoded: false)) {

@@ -997,7 +997,7 @@ enum RemoteOperationClient {
                     if workflow?.output == .json {
                         diagnostic = (diagnostic + bytes).suffix(2048)
                     } else { try output(bytes) }
-                case .operation(.exited(let code, _)):
+                case .operation(.exited(let code, _, _)):
                     await progress?.resultStage(.receiving)
                     let remaining = rewriter.finish()
                     if workflow?.output == .json { diagnostic = (diagnostic + remaining).suffix(2048) }
@@ -1315,6 +1315,7 @@ struct WorkflowSummary: Codable {
         var step: String?
         var logLine: Int?
         var message: String?
+        var compilationCache: CompilationCacheUsage?
     }
     let status: String
     let runner: String
@@ -1324,6 +1325,11 @@ struct WorkflowSummary: Codable {
     var log: String?
     var summary: String?
     var artifacts: String?
+    var compilationCache: CompilationCacheUsage?
+
+    var cacheTotal: CompilationCacheUsage? {
+        compilationCache ?? CompilationCacheUsage.total(jobs.compactMap(\.compilationCache))
+    }
 
     static func report(in folder: URL, format: WorkflowOutput, exitCode: Int32) throws -> Data {
         let file = folder.appending(path: "summary.json")
@@ -1334,6 +1340,7 @@ struct WorkflowSummary: Codable {
         var report = try JSONDecoder().decode(Self.self, from: Data(contentsOf: file))
         let count = report.jobs.count
         report.jobCount = count
+        report.compilationCache = report.cacheTotal
         let failures = report.jobs.filter { $0.status == "failure" }
         report.jobs = Array((failures + report.jobs.filter { $0.status != "failure" }).prefix(12))
         report.summary = file.path
@@ -1346,10 +1353,12 @@ struct WorkflowSummary: Codable {
             return try encoder.encode(report) + Data([10])
         }
         var lines = ["Workflow \(report.status) on \(report.runner) (\(count) jobs)."]
+        if let cache = report.compilationCache { lines.append("Compilation cache: " + cache.summary) }
         if let message = report.message { lines.append(message) }
         for job in report.jobs {
             let status = job.allowedFailure == true ? "allowed failure" : job.status
             lines.append("\(job.name): \(status)" + (job.step.map { " — " + $0 } ?? ""))
+            if let cache = job.compilationCache { lines.append("Compilation cache for \(job.name): " + cache.summary) }
             if let message = job.message { lines.append(message) }
             if let line = job.logLine { lines.append("Details: " + log.path + ":\(line)") }
         }

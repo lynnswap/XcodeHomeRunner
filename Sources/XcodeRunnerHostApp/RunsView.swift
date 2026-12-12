@@ -196,6 +196,14 @@ struct RunsView: View {
                     .font(.callout).foregroundStyle(.secondary)
             }
             Spacer(minLength: 4)
+            if let cache = run.compilationCache {
+                VStack(alignment: .trailing, spacing: 4) {
+                    Text(cache.percent).fontWeight(.medium).monospacedDigit()
+                    Text("Cache hits").foregroundStyle(.secondary)
+                }
+                .font(.callout).help("\(cache.hits) hits in \(cache.cacheableTasks) cacheable tasks")
+                .accessibilityElement(children: .combine)
+            }
             VStack(alignment: .trailing, spacing: 4) {
                 Text(run.outcome.capitalized).fontWeight(.medium)
                 Text(run.requestedAt, format: .relative(presentation: .numeric)).foregroundStyle(.secondary)
@@ -217,6 +225,11 @@ struct RunsView: View {
                 }
                 LabeledContent("Submitted by", value: run.dashboard)
                 if let runner = run.runner { LabeledContent("Runner", value: runner) }
+                if let cache = run.compilationCache {
+                    LabeledContent("Compilation cache hits", value: cache.summary).monospacedDigit()
+                } else if run.finishedAt != nil {
+                    LabeledContent("Compilation cache hits", value: "Not reported")
+                }
                 if let code = run.exitCode { LabeledContent("Exit code", value: String(code)) }
                 if run.cleanupWarning == true {
                     Label("Check the submitting Mac for a cleanup warning.", systemImage: "exclamationmark.triangle")

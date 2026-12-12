@@ -24,6 +24,7 @@ struct HostRun: Codable, Identifiable, Sendable {
     var exitCode: Int32?
     var cleanupWarning: Bool?
     var workflowSkipped: Bool?
+    var compilationCache: CompilationCacheUsage?
 
     var skipped: Bool { state == .succeeded && workflowSkipped == true }
     var outcome: String { skipped ? "skipped" : state.rawValue }
@@ -146,7 +147,8 @@ final class RunHistory {
             run.runner = name
             run.state = .running
             run.startedAt = .now
-        case .operation(.exited(let code, let skipped)):
+        case .operation(.exited(let code, let skipped, let cache)):
+            run.compilationCache = cache
             run.workflowSkipped = skipped
             run.exitCode = code
             run.state = .collecting

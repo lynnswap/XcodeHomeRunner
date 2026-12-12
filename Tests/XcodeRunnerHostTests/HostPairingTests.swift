@@ -1285,6 +1285,8 @@ struct HostPairingTests {
         fi
         echo "arguments: $*"
         echo "cache namespace: $XCODE_RUNNER_DASHBOARD_CACHE_NAMESPACE"
+        echo "Cache hit"
+        echo "note: 243 hits / 268 cacheable tasks (91%)"
         echo "checkout root: $XCODE_RUNNER_DASHBOARD_CHECKOUT"
         echo "host storage: $XCODE_RUNNER_HOST_STORAGE_DIRECTORY"
         echo "directory: $PWD"
@@ -1545,6 +1547,17 @@ struct HostPairingTests {
         #expect(failure?.localizedDescription.contains("--include-path does not exist") == true)
     }
 
+    @Test func cacheNotesCountOnlyCompleteXcodeSummaries() {
+        var notes = CompilationCacheNotes()
+        notes.append(Data("Cache hit\nremark: replay cache miss\nnote: 0 hits / 0 cacheable tasks (0%)\n".utf8))
+        #expect(notes.finish() == nil)
+        notes.append(Data("note: 0 hits / 8 cacheable tasks (0%)\r\n".utf8))
+        #expect(notes.finish() == .init(hits: 0, cacheableTasks: 8))
+        notes.append(Data("note: 1 hit / 1 cache".utf8))
+        notes.append(Data("able task (100%)".utf8))
+        #expect(notes.finish() == .init(hits: 1, cacheableTasks: 9))
+    }
+
     @Test func compactWorkflowOutputKeepsTheFailedStepInALargeMatrix() async throws {
         let folder = URL.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -1552,7 +1565,10 @@ struct HostPairingTests {
         let successes = (1...20).map { WorkflowSummary.Job(name: "Build \($0)", status: "success") }
         let failure = WorkflowSummary.Job(name: "Test", status: "failure", step: "Run tests", logLine: 50)
         let allowed = WorkflowSummary.Job(name: "Experiment", status: "failure", allowedFailure: true)
-        let full = WorkflowSummary(status: "failed", runner: "Runner", jobs: successes + [failure, allowed])
+        var jobs = successes + [failure, allowed]
+        jobs[0].compilationCache = .init(hits: 1, cacheableTasks: 1)
+        jobs[19].compilationCache = .init(hits: 0, cacheableTasks: 9)
+        let full = WorkflowSummary(status: "failed", runner: "Runner", jobs: jobs)
         try JSONEncoder().encode(full).write(to: folder.appending(path: "summary.json"))
         let json = try WorkflowSummary.report(in: folder, format: .json, exitCode: 1)
         let report = try JSONDecoder().decode(WorkflowSummary.self, from: json)
@@ -1560,7 +1576,8 @@ struct HostPairingTests {
         #expect(result.issues == ["Test · Run tests"])
         let skipped = WorkflowSummary(status: "skipped", runner: "Runner", jobs: [.init(name: "Test", status: "skipped")])
         try JSONEncoder().encode(skipped).write(to: folder.appending(path: "summary.json"))
-        #expect(try await ResultFolderView.contents(of: folder, failed: false).workflow == "skipped")
+        #expect(try await ResultFolderView.contents(of: folder, failed: false).workflow?.status == "skipped")
+        #expect(report.compilationCache == .init(hits: 1, cacheableTasks: 10))
         #expect(report.jobCount == 22)
         #expect(report.jobs.count == 12)
         #expect(report.jobs.first?.step == "Run tests")
@@ -1747,6 +1764,8 @@ struct HostPairingTests {
         if 'XCODE_RUNNER_PLAN' in os.environ:
             assert key not in os.environ
         else:
+            for note in ['note: 0 hits / 3 cacheable tasks (0%)', 'note: 2 hits / 2 cacheable tasks (100%)']:
+                print(json.dumps({'jobID': 'check', 'job': os.environ[key], 'raw_output': True, 'msg': note}))
             print(json.dumps({'jobID': 'check', 'job': os.environ[key], 'jobResult': 'success'}))
         """.utf8).write(to: engine)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: engine.path)
@@ -1761,6 +1780,8 @@ struct HostPairingTests {
             try #require(status == 0)
             let report = try JSONDecoder().decode(WorkflowSummary.self, from: Data(output.text.utf8))
             #expect(report.runner == shown.name)
+            #expect(report.jobs.first?.compilationCache == .init(hits: 2, cacheableTasks: 5))
+            #expect(await host.operations.history.report().runs.first?.compilationCache == report.compilationCache)
             return try #require(report.jobs.first).name
         }
 
@@ -2380,9 +2401,11 @@ struct HostPairingTests {
             $0.dashboard == "Dashboard" && $0.state == .failed && $0.exitCode == 3 && $0.startedAt != nil && $0.finishedAt != nil
         })
         #expect(report.runs.first?.target == "App")
+        #expect(report.runs.allSatisfy { $0.compilationCache == .init(hits: 243, cacheableTasks: 268) })
         #expect(await worker.operations.history.report().runs.isEmpty)
         let restored = await RunHistory(root: host.installation.hostRoot).report()
         #expect(restored.runs.map(\.id) == report.runs.map(\.id))
+        #expect(restored.runs.first?.compilationCache?.hits == 243)
         #expect(!String(decoding: try JSONEncoder().encode(report), as: UTF8.self).contains("host storage:"))
         await host.operations.timeline.flush()
         let timeline = try String(contentsOf: logs.appending(path: "github-job-timeline.jsonl"), encoding: .utf8)
@@ -2647,7 +2670,7 @@ struct HostPairingTests {
             while true {
                 switch try await link.receive() {
                 case .operation(.output): continue
-                case .operation(.exited(3, _)):
+                case .operation(.exited(3, _, _)):
                     let pid = try #require(Int32(String(contentsOf: detachedPID, encoding: .utf8)))
                     if invalidResults {
                         guard case .refused(let reason) = try await link.receive(), reason.contains("Invalid.xcresult") else {

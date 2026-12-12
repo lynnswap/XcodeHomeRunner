@@ -158,9 +158,13 @@ let package = Package(name: "FixtureDependency",
                     test_mode="source")
     workflow_opted_out = run("workflow-unmapped", work / "Remote" / "clone6" / "6" / "WorkflowCheckout", "101", "workflow",
                              test_mode="source")
-    runs = [actions, dashboard, direct, reverse, outside, workflow, relocated, opted_out, workflow_opted_out]
-    assert actions["missNotes"] > 0 and direct["missNotes"] > 0, runs
-    assert all(r["hitNotes"] > 0 and r["missNotes"] == 0 for r in (dashboard, reverse, outside, workflow, relocated)), runs
+    private = run("private-direct", work / "Remote" / "private" / "1" / "Checkout", "remote-abc", "direct")
+    private_moved = run("private-moved", work / "Remote" / "private" / "2" / "Checkout", "remote-abc", "direct")
+    private_workflow = run("private-workflow", work / "Remote" / "private" / "3" / "Checkout", "remote-abc", "workflow")
+    runs = [actions, dashboard, direct, reverse, outside, workflow, relocated, opted_out, workflow_opted_out,
+            private, private_moved, private_workflow]
+    assert actions["missNotes"] > 0 and direct["missNotes"] > 0 and private["missNotes"] > 0, runs
+    assert all(r["hitNotes"] > 0 and r["missNotes"] == 0 for r in (dashboard, reverse, outside, workflow, relocated, private_moved, private_workflow)), runs
     assert opted_out["missNotes"] > 0, runs
     return runs
 

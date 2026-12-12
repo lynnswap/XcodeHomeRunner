@@ -388,12 +388,20 @@ struct ResultFolderView: View {
     var refresh = 0
     @State private var files: [URL] = []
     @State private var issues: [String] = []
-    @State private var workflow: String?
+    @State private var workflow: WorkflowSummary?
     @State private var failure: String?
 
     var body: some View {
         if let failure { Text(failure) }
-        if let workflow { LabeledContent("Workflow", value: workflow.capitalized) }
+        if let workflow {
+            LabeledContent("Workflow", value: workflow.status.capitalized)
+            ForEach(workflow.jobs.indices, id: \.self) { index in
+                let job = workflow.jobs[index]
+                if let cache = job.compilationCache {
+                    LabeledContent("\(job.name) cache hits", value: cache.summary).monospacedDigit()
+                }
+            }
+        }
         ForEach(issues.indices, id: \.self) { index in
             Label(issues[index], systemImage: "xmark.circle").foregroundStyle(.red)
         }
@@ -422,16 +430,16 @@ struct ResultFolderView: View {
             }
     }
 
-    @concurrent nonisolated static func contents(of folder: URL, failed: Bool) async throws -> (files: [URL], issues: [String], workflow: String?) {
+    @concurrent nonisolated static func contents(of folder: URL, failed: Bool) async throws -> (files: [URL], issues: [String], workflow: WorkflowSummary?) {
         let files = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
             .filter { ["log", "xcresult"].contains($0.pathExtension) || ["summary.json", "artifacts"].contains($0.lastPathComponent) }
             .sorted { $0.lastPathComponent < $1.lastPathComponent }
         var issues: [String] = []
-        var workflow: String?
+        var workflow: WorkflowSummary?
         do {
             if let summary = files.first(where: { $0.lastPathComponent == "summary.json" }) {
                 let report = try JSONDecoder().decode(WorkflowSummary.self, from: Data(contentsOf: summary))
-                workflow = report.status
+                workflow = report
                 if let message = report.message { issues.append(message) }
                 for job in report.jobs where job.status == "failure" && job.allowedFailure != true {
                     issues.append([job.name, job.step, job.message].compactMap { $0 }.joined(separator: " · "))
