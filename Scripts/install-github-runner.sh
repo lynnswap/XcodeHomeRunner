@@ -69,16 +69,12 @@ def read(path):
         raise SystemExit("Timed out reading fork workflow settings on github.com.")
     return json.loads(data)
 
-if read("")["private"]:
-    policy = read("/actions/permissions/fork-pr-workflows-private-repos")
-    approved = (policy["run_workflows_from_fork_pull_requests"] is False
-                or policy["require_approval_for_fork_pr_workflows"] is True)
-else:
-    policy = read("/actions/permissions/fork-pr-contributor-approval")
-    approved = policy["approval_policy"] == "all_external_contributors"
-if not approved:
-    raise SystemExit("In GitHub Settings > Actions > General, require approval for all external fork workflows "
-                     "or disable fork workflows for a private repository.")
+info = read("")
+if info.get("private") is not True or info.get("visibility") != "private":
+    raise SystemExit("Native runners require a verified private repository. Use an isolated VM for public repositories.")
+policy = read("/actions/permissions/fork-pr-workflows-private-repos")
+if policy["run_workflows_from_fork_pull_requests"] is not False and policy.get("require_approval_for_fork_pr_workflows") is not True:
+    raise SystemExit("In GitHub Settings > Actions > General, disable fork workflows or require approval for them.")
 POLICY
     fi
     configuration_arguments=(--unattended)

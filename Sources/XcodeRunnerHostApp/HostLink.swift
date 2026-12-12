@@ -81,14 +81,14 @@ enum GitHubRequest: Codable, Sendable {
     case signOut
     case disconnectAccount(String)
     case reloadRepositories
-    /// Saves the selection. The host then registers and removes runners, which later reads report.
-    case applySelection(Set<Int>)
+    /// Use a distinct request so earlier hosts cannot register native runners for public selections.
+    case selectRepositoriesWithPrivateRunners(Set<Int>)
     /// Reconciles the host's current saved selection without writing repositories from a dashboard's last read.
-    case retryRunnerRegistration
+    case retryPrivateRunnerRegistration
 
     var updatesRunnerRegistrations: Bool {
         switch self {
-        case .applySelection, .retryRunnerRegistration: true
+        case .selectRepositoriesWithPrivateRunners, .retryPrivateRunnerRegistration: true
         default: false
         }
     }
@@ -100,7 +100,7 @@ enum RunnerRequest: Codable, Sendable {
     case hostName
     case inventory
     case prepareArchive(GitHubRunnerDownload)
-    case install(RunnerProvisioner.InstallationRequest)
+    case installPrivateRunner(RunnerProvisioner.InstallationRequest)
     case configureJobRunner(runner: String, repositoryID: Int, labels: [String], developerDirectory: String?)
     case retainRegistration(runner: String)
     case markUnregistering(runner: String, repositoryID: Int)
@@ -480,7 +480,7 @@ enum HostLink {
     /// - A new value in a reply or a report is optional.
     /// - A state that a report names is a type that keeps a raw value it does not know, as `HostState` does. Enums
     ///   that reports carry gain no cases.
-    static let version = 31
+    static let version = 32
     /// The oldest version whose messages this version reads. A Mac that runs an earlier one is shown as running
     /// another version, and the Macs do not pair. Versions before 7 answered only their own version.
     ///
@@ -654,9 +654,9 @@ enum HostLink {
                         try await connection.send(Versioned(HostLinkReply.unsupported, version: version))
                         continue
                     }
-                    // An earlier manager can still administer this Mac but did not check GitHub before issuing a token.
-                    if message.version < 9, case .runners(.install) = request {
-                        let refusal = HostLinkReply.refused("Update the managing Mac to verify fork workflow approval before registering runners.")
+                    // An earlier manager can still administer this Mac but could issue a token for a public repository.
+                    if message.version < 32, case .runners(.installPrivateRunner) = request {
+                        let refusal = HostLinkReply.refused("Update the managing Mac to verify repository visibility and fork approval before registering runners.")
                         try await connection.send(Versioned(refusal, version: version))
                         continue
                     }

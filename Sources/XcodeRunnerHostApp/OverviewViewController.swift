@@ -139,6 +139,13 @@ struct OverviewView: View {
                     }
                 )) {
                     Text(repository.fullName)
+                    if repository.visibility == "internal" {
+                        Text("Internal · Native execution disabled")
+                    } else if repository.isPrivate == false && repository.visibility == nil {
+                        Text("Public · Older hosts can run jobs directly. Update the host before using runners.")
+                    } else if repository.requiresNativeRemoval {
+                        Text("Public · Isolated VM required")
+                    }
                     if let status = statuses[repository.id] { registrationStatus(status) }
                 }
                 .disabled(model.isSavingRepositories || github.isBusy || !isSignedIn)
@@ -202,7 +209,7 @@ struct OverviewView: View {
     /// Pending changes and errors that affect this repository's selection.
     @ViewBuilder
     private func registrationStatus(_ status: RepositoryRunnerReport) -> some View {
-        if status.isUnlinked { Text("Removing…").font(.callout).foregroundStyle(.secondary) }
+        if status.isUnlinked && status.registeredCount > 0 { Text("Removing…").font(.callout).foregroundStyle(.secondary) }
         if let error = status.errorMessage { ErrorText(error) }
     }
 

@@ -258,7 +258,7 @@ struct RunnerProvisionerTests {
         #expect(status.busyCount == 1)
         #expect(status.errorMessage == nil)
         #expect(await client.installations.count == 2)
-        #expect(await client.tokenRequests == 1)
+        #expect(await client.tokenRequests == 2)
         let repeated = try await provisioner.reconcile(repositories: [firstRepository], capacity: 3, token: "access-token")
         #expect(repeated.first?.registeredCount == 3)
         #expect(await client.installations.count == 2)
@@ -292,7 +292,7 @@ struct RunnerProvisionerTests {
         #expect(await client.installations.count == 4)
         #expect(await client.archiveRequests == 1)
         #expect(await client.archivePreparations == 1)
-        #expect(await client.tokenRequests == 2)
+        #expect(await client.tokenRequests == 4)
     }
 
     @Test func malformedUnselectedRegistrationIsReportedWithoutBlockingSelectedRepositories() async throws {
@@ -1031,6 +1031,25 @@ struct RunnerProvisionerTests {
         let statuses = try await provisioner.reconcile(repositories: [firstRepository], capacity: 1, token: "access-token")
         #expect(statuses.first?.registeredCount == 1)
         #expect(statuses.first?.errorMessage?.contains("individual service") == true)
+        try await client.addRunner(repository: firstRepository, identifier: 9, name: "manual", hosted: false)
+        var unrelated = secondRepository
+        unrelated.isPrivate = false
+        _ = try await provisioner.reconcile(repositories: [], unlinked: [unrelated], capacity: 0, token: "access-token")
+        #expect(await !client.runnerListRequests.contains(unrelated.id))
+        var published = firstRepository
+        published.isPrivate = false
+        let cleanup = try await provisioner.reconcile(repositories: [], unlinked: [published], retained: [published.id], capacity: 0, token: "access-token")
+        #expect(cleanup.first?.errorMessage?.contains("individual service") == true)
+        #expect(cleanup.first?.errorMessage?.contains("have not opted in") == true)
+        let invalid = root.appending(path: "Library/XcodeRunnerKit/runners/manual/.xcode-runner-installation")
+        try Data([0xFF]).write(to: invalid)
+        try await client.addRunner(repository: firstRepository, identifier: 2, name: "managed")
+        let partial = try await provisioner.reconcile(repositories: [], unlinked: [published], retained: [published.id], capacity: 0, token: "access-token")
+        #expect(partial.first?.errorMessage?.contains("Could not inspect manual") == true)
+        #expect(await client.removals.contains(2))
+        try FileManager.default.removeItem(at: invalid)
+        let deselected = try await provisioner.reconcile(repositories: [], unlinked: [published], capacity: 0, token: "access-token")
+        #expect(deselected.first?.hasFinishedRemoval == true)
         #expect(FileManager.default.fileExists(atPath: root.appending(path: "Library/XcodeRunnerKit/runners/individual/.service").path(percentEncoded: false)))
     }
 

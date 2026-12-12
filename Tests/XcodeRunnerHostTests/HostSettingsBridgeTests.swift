@@ -24,7 +24,7 @@ struct HostSettingsBridgeTests {
         }
         #expect(before.selectedRepositoryIDs == [1, 2])
         #expect(before.choices.map(\.fullName) == ["owner/First", "owner/Second"])
-        guard case .repositories(let updated, let error) = try await bridge.request(.updateRepositories([1])) else {
+        guard case .repositories(let updated, let error) = try await bridge.request(.selectRepositoriesWithPrivateRunners([1])) else {
             throw HostLinkError.unexpectedReply
         }
         #expect(updated.selectedRepositoryIDs == [1])
@@ -32,7 +32,7 @@ struct HostSettingsBridgeTests {
         #expect(try GitHubHostConfiguration.load(from: record).repositories == [first])
         #expect(github.selectedRepositoryIDs.isEmpty)
 
-        guard case .rejectedSelection(let unchanged, _) = try await bridge.request(.updateRepositories([1, 999])) else {
+        guard case .rejectedSelection(let unchanged, _) = try await bridge.request(.selectRepositoriesWithPrivateRunners([1, 999])) else {
             throw HostLinkError.unexpectedReply
         }
         #expect(unchanged.selectedRepositoryIDs == [1])

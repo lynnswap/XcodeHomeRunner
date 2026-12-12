@@ -120,7 +120,7 @@ final class HostSettingsRequestHandler: NSObject, HostSettingsBridgeProtocol {
             return try await change(.setPaused(isPaused))
         case .getRepositories:
             return (.repositories(github.repositorySettings), nil)
-        case .updateRepositories(let repositoryIDs):
+        case .selectRepositoriesWithPrivateRunners(let repositoryIDs):
             do {
                 let synchronizationError = try await github.updateRepositorySelection(Set(repositoryIDs))
                 return (.repositories(github.repositorySettings, synchronizationError: synchronizationError), nil)
