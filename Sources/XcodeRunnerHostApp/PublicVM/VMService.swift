@@ -118,6 +118,7 @@ extension VMImage {
             sampling.cancel()
         }
 
+        let startedPaused = controls.isPaused
         var activeSet: GitHubRunnerScaleSet?
         try await Self.withCleanup {
             while !Task.isCancelled {
@@ -174,7 +175,14 @@ extension VMImage {
                 }
             }
         } cleanup: {
-            try await activeSet?.removeScaleSet()
+            if let activeSet {
+                try await activeSet.removeScaleSet()
+            } else if startedPaused {
+                // A previous process may have exited before deleting the set. Never open a session to remove it.
+                let grant = try await renew()
+                try await GitHubRunnerScaleSet.remove(name: name, repository: grant.repository,
+                    registrationToken: grant.registrationToken, transport: { try await URLSession.shared.data(for: $0) })
+            }
         }
     }
 
