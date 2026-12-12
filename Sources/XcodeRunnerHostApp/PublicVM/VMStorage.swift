@@ -6,6 +6,11 @@ import XcodeRunnerHostSupport
 /// The service command identifies the installation. The selected disks can move independently of it.
 @MainActor @Observable
 final class VMStorage {
+    @concurrent static func availableBytes(in folder: URL) async -> Int64? {
+        let free = try? folder.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity
+        return free.map(Int64.init)
+    }
+
     static func lock(_ root: URL) throws -> FileHandle {
         let fd = open(root.appending(path: "VM.lock").path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0o600)
         guard fd >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
@@ -64,10 +69,21 @@ final class VMStorage {
         var pending: Location?
         var failure: String?
         var copyInode: UInt64?
+        var vmCount: Int?
     }
 
     private let file: URL
     private var selection: Selection
+    var vmCount: Int { selection.vmCount ?? 1 }
+    func setVMCount(_ count: Int) throws {
+        guard PublicRunnerStatus.supportedVMCounts.contains(count) else {
+            throw HostSettingsError("Choose one or two VMs.")
+        }
+        var next = selection
+        next.vmCount = count
+        try save(next)
+    }
+
     var directory: URL { selection.active.directory }
     var pending: URL? { selection.pending?.directory }
     private(set) var isCopying = false
@@ -101,7 +117,7 @@ final class VMStorage {
         guard !FileManager.default.fileExists(atPath: url.path) else {
             throw HostSettingsError("Choose a new folder. The runner keeps existing files intact.")
         }
-        try save(Selection(active: selection.active, pending: destination))
+        try save(Selection(active: selection.active, pending: destination, vmCount: selection.vmCount))
     }
 
     private func checkDestination(_ destination: Location) throws {
@@ -120,7 +136,9 @@ final class VMStorage {
 
     /// Called once every listener has closed its session and discarded its overlays.
     @discardableResult
-    func moveIfNeeded<Result>(verify: (URL, FileHandle) async throws -> Result) async -> Result? {
+    func moveIfNeeded<Result>(
+        prepare: () throws -> Void = {}, verify: (URL, FileHandle) async throws -> Result
+    ) async -> Result? {
         guard let target = selection.pending, !isCopying else { return nil }
         isCopying = true
         defer { isCopying = false }
@@ -140,6 +158,7 @@ final class VMStorage {
         }
         do {
             try checkActive()
+            try prepare()
             try target.check(new: true)
             try checkDestination(target)
             if selection.copyInode == nil, mkdir(destination.path, 0o700) != 0 {
@@ -160,7 +179,7 @@ final class VMStorage {
             try checkCopy()
             if selection.copyInode != nil {
                 // Verification can leave its own disposable disks behind after an interrupted boot.
-                try Self.discardGuest(in: destination)
+                try Self.discardGuest(at: destination.appending(path: ".xhr-transient-vm"))
                 // Only this volume and APFS file ID belong to the interrupted request.
                 for name in Self.template {
                     if unlinkat(fd, name, 0) != 0, errno != ENOENT { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
@@ -174,7 +193,7 @@ final class VMStorage {
             let verified = try await verify(destination, lock)
             try Task.checkCancellation()
             try checkCopy()
-            try save(Selection(active: Location(destination)))
+            try save(Selection(active: Location(destination), vmCount: selection.vmCount))
             return verified
         } catch {
             var message = "Could not move VM storage to \(destination.path). \(error.localizedDescription)"
@@ -194,7 +213,7 @@ final class VMStorage {
                 // No lock was acquired. Only an empty directory is safe to remove.
                 message += " Could not remove the new folder: \(String(cString: strerror(errno)))"
             }
-            let previous = Selection(active: selection.active, failure: message)
+            let previous = Selection(active: selection.active, failure: message, vmCount: selection.vmCount)
             do { try save(previous) }
             catch {
                 selection = previous
@@ -204,8 +223,8 @@ final class VMStorage {
         }
     }
 
-    static func discardGuest(in directory: URL) throws {
-        do { try FileManager.default.removeItem(at: directory.appending(path: ".xhr-transient-vm")) }
+    static func discardGuest(at directory: URL) throws {
+        do { try FileManager.default.removeItem(at: directory) }
         catch CocoaError.fileNoSuchFile {}
     }
 

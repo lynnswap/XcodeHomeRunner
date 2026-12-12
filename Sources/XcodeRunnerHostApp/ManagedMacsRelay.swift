@@ -141,6 +141,7 @@ struct PublicRunnerChange: Codable, Sendable {
     enum Operation: Codable, Sendable {
         case setPaused(Bool)
         case saveStorage(directory: String)
+        case setVMCount(Int)
     }
 
     struct Receipt: Codable, Equatable, Sendable {
@@ -155,7 +156,7 @@ struct PublicRunnerChange: Codable, Sendable {
 /// A dedicated public service reports over its pairing. It has no native job slots or editable host settings.
 struct PublicRunnerStatus: Codable, Equatable, Sendable {
     static let label = "xcode-runnerkit-public"
-    static let jobLimit = 1
+    static let supportedVMCounts = 1...2
 
     let repositoryID: Int
     let repository: String?
@@ -171,6 +172,16 @@ struct PublicRunnerStatus: Codable, Equatable, Sendable {
         var isPaused: Bool?
         var receipt: PublicRunnerChange.Receipt?
         var storage: Storage?
+        var vmCount: Int?
+        var slots: [Slot]?
+    }
+
+    struct Slot: Codable, Equatable, Sendable, Identifiable {
+        let number: Int
+        let state: RunnerServiceState
+        let guest: Guest?
+        let error: String?
+        var id: Int { number }
     }
 
     struct Storage: Codable, Equatable, Sendable {

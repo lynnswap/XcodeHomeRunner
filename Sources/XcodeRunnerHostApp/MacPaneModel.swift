@@ -265,6 +265,21 @@ final class MacPaneModel: PaneSaving {
 
     // MARK: Saving
 
+    private(set) var changingVMCount = false
+    private var vmCountFailure: (target: PublicRunnerChange.Target, message: String)?
+    var vmCountError: String? { publicVM?.target == vmCountFailure?.target ? vmCountFailure?.message : nil }
+
+    func setVMCount(_ count: Int, target: PublicRunnerChange.Target) {
+        guard case .listed(let macs, let id) = source, publicVM?.target == target, !changingVMCount else { return }
+        changingVMCount = true
+        vmCountFailure = nil
+        Task {
+            defer { changingVMCount = false }
+            do { try await macs.changePublic(.setVMCount(count), target: target, of: id) }
+            catch { vmCountFailure = (target, error.localizedDescription) }
+        }
+    }
+
     var savingPublicStorage: Bool { paired?.savingPublicStorage == true }
     var storageSaveError: String? { hasEdits && publicVM?.details?.storage?.pending == nil ? paired?.storageFailure : nil }
 
@@ -281,7 +296,7 @@ final class MacPaneModel: PaneSaving {
 
     var canEditPublicStorage: Bool {
         guard let vm = publicVM, let storage = vm.details?.storage else { return false }
-        return vm.target != nil && vm.state != .offline && storage.pending == nil && !savingPublicStorage && !isChangingPause
+        return vm.target != nil && vm.state != .offline && storage.pending == nil && !savingPublicStorage && !isChangingPause && !changingVMCount
     }
 
     var saveProgress: (completed: Int, total: Int)? { savingPublicStorage ? (0, 1) : draft?.save.progress }

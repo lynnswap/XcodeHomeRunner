@@ -38,6 +38,9 @@ final class PairedMacSettings {
         guard publicVM?.target == target, publicVM?.state != .offline else {
             throw HostSettingsError("The public runner changed or went offline. Check its settings before trying again.")
         }
+        if case .setVMCount = operation, publicVM?.details?.vmCount == nil {
+            throw HostSettingsError("Update the public runner before changing its VM count.")
+        }
         if case .saveStorage = operation, publicVM?.details?.storage == nil {
             throw HostSettingsError("Update the public runner before changing its storage.")
         }
