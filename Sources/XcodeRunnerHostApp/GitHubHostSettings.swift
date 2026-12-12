@@ -764,7 +764,7 @@ extension GitHubHostSettings {
     /// A deselected repository cannot grant a new listener. The manager can still remove this pairing's set.
     func retirePublicRunner(repositoryID: Int, pairing: UUID, slot: Int) async throws {
         guard PublicRunnerStatus.supportedVMCounts.contains(slot), management?.manager == nil,
-              let repository = repositories.first(where: { $0.id == repositoryID && RepositoryScope($0) == .publicRunners }) else {
+              let repository = repositories.first(where: { $0.id == repositoryID }) else {
             throw HostSettingsError("The public repository is no longer available for runner cleanup.")
         }
         let name = PublicRunnerStatus.listenerName(pairing: pairing, slot: slot)

@@ -1217,6 +1217,8 @@ struct HostPairingTests {
         try restored.restoreRegistrations(in: root, pairing: pairing)
         #expect(restored.registered == [1])
         controls.updateRepositories([])
+        restored.problems[2] = "Approval missing"
+        #expect(restored.report == nil)
         restored.problems[1] = "Permission denied"
         #expect(restored.report?.error?.contains("Permission denied") == true)
         var removed = false

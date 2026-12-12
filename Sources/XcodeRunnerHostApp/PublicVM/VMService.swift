@@ -163,7 +163,7 @@ final class PublicRunnerControls {
     var report: PublicRunnerStatus.Slot? {
         let current = state == .startingJob && worker?.workerStarted == true ? .running : state
         let busy = current == .running || current == .startingJob
-        let cleanup = problems.filter { !controls.repositoryIDs.contains($0.key) }
+        let cleanup = problems.filter { registered.contains($0.key) && !controls.repositoryIDs.contains($0.key) }
             .map { "Repository \($0.key) cleanup: \($0.value)" }.sorted()
         if (number > controls.vmCount || controls.repositoryIDs.isEmpty) && !busy && failure == nil && cleanup.isEmpty { return nil }
         let unavailable = !busy && !controls.repositoryIDs.isEmpty && controls.repositoryIDs.allSatisfy { problems[$0] != nil }
@@ -402,8 +402,8 @@ extension VMImage {
             }
         }
 
-        @MainActor @Sendable func retryRetirements(_ slot: PublicVMSlot, selection: Set<Int>) async {
-            while !Task.isCancelled && !slot.draining && !slot.consumed && selection == controls.repositoryIDs {
+        @MainActor @Sendable func retryRetirements(_ slot: PublicVMSlot, selection: Set<Int>, wire: VMWire) async {
+            while !Task.isCancelled && !slot.draining && !slot.consumed && wire.isWaiting && selection == controls.repositoryIDs {
                 guard !slot.registered.isSubset(of: selection) else { return }
                 await reconcile(slot)
                 do { try await Task.sleep(for: .seconds(1)) } catch { return }
@@ -418,9 +418,9 @@ extension VMImage {
                         try await Task.sleep(for: .seconds(1))
                         continue
                     }
+                    await reconcile(slot)
+                    guard selected == controls.repositoryIDs else { continue }
                     if slot.draining || selected.isEmpty {
-                        await reconcile(slot)
-                        guard selected == controls.repositoryIDs else { continue }
                         if slot.failure != nil {
                             try storage.checkActive()
                             try image.discardInterruptedGuest(slot: slot.number)
@@ -449,7 +449,7 @@ extension VMImage {
                             // The selection can change while macOS boots. Retire the latest difference
                             // alongside listeners, including when a healthy listener waits indefinitely.
                             if !slot.registered.isSubset(of: selection) {
-                                group.addTask { await retryRetirements(slot, selection: selection) }
+                                group.addTask { await retryRetirements(slot, selection: selection, wire: wire) }
                             }
                             for id in selection {
                                 group.addTask {
