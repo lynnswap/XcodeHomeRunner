@@ -22,6 +22,19 @@ Put XcodeHomeRunner.app in `/Applications` on your dashboard Mac and open it. Bo
 
 A dashboard pairs with one host. To change hosts, disconnect the current one first. [Run a build or test](CLI.md#run-a-build-or-test) from your project checkout.
 
+## Start a run from the dashboard
+
+1. Open **Runs → New Run** and choose **Build**, **Test** or **Workflow**.
+2. Choose a workspace, project, `Package.swift` or workflow YAML file in a Git checkout on this Mac. Confirm the shared scheme and destination, or choose a workflow event.
+3. Start the run. The dashboard sends uncommitted changes and unignored new files along with tracked sources. Closing the window keeps the job running. Quitting the app stops active dashboard jobs. It gives unfinished result transfers up to a minute and waits for downloaded archives to finish unpacking.
+
+Open a run to follow its progress. On the Mac that started a dashboard job, choose **Stop** to cancel it or **Run Again…** to review the options and submit the current contents of the checkout. Once the command exits, **Cancel Transfer…** discards an incomplete download after confirmation. Other paired Macs can see the status and timing. Logs, test results and workflow artifacts stay on the submitting Mac.
+
+A workflow in which every job was skipped appears as **Skipped** when the runner and managing host both report workflow outcomes. Check the local workflow summary for results from older hosts.
+
+The dashboard saves files under `XcodeRunnerOutput` at the checkout root. The CLI uses the output folder you specify. Both index returned files in the submitting Mac’s caches. If the cache is cleared, use Finder to open the original output.
+
+
 ## Pair other Macs
 
 Install the app and its host service on each additional runner. In the runner’s **Settings → Roles**, turn off **Host**. Within five minutes, choose **Add Mac…** in the managing host’s settings, select the runner and click **Continue**. If the codes match, choose **Pair** on the managing host and **Allow** on the runner.

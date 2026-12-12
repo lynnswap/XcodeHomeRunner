@@ -586,7 +586,7 @@ struct HostControl: AsyncParsableCommand {
             for run in report.runs {
                 let runner = run.runner.map { " → " + $0 } ?? ""
                 let exit = run.exitCode.map { " (exit \($0))" } ?? ""
-                print("\(run.requestedAt.ISO8601Format())  \(run.state.rawValue)\(exit)  \(run.project)  \(run.title)  \(run.dashboard)\(runner)")
+                print("\(run.requestedAt.ISO8601Format())  \(run.outcome)\(exit)  \(run.project)  \(run.title)  \(run.dashboard)\(runner)")
             }
         }
     }

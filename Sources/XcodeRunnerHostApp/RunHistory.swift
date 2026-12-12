@@ -23,6 +23,10 @@ struct HostRun: Codable, Identifiable, Sendable {
     var finishedAt: Date?
     var exitCode: Int32?
     var cleanupWarning: Bool?
+    var workflowSkipped: Bool?
+
+    var skipped: Bool { state == .succeeded && workflowSkipped == true }
+    var outcome: String { skipped ? "skipped" : state.rawValue }
 
     var title: String { [action.capitalized, target].compactMap { $0 }.joined(separator: " · ") }
 
@@ -142,7 +146,8 @@ final class RunHistory {
             run.runner = name
             run.state = .running
             run.startedAt = .now
-        case .operation(.exited(let code)):
+        case .operation(.exited(let code, let skipped)):
+            run.workflowSkipped = skipped
             run.exitCode = code
             run.state = .collecting
         case .operation(.finished(let warning)):
