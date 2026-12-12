@@ -1163,6 +1163,7 @@ struct HostPairingTests {
             try Data(name.utf8).write(to: source.appending(path: name))
         }
         let storage = try VMStorage(initial: source, record: record)
+        #expect(!files.fileExists(atPath: record.path))
         #expect(throws: (any Error).self) { try storage.request(root.path) }
         let alias = root.appending(path: "Template alias")
         try files.createSymbolicLink(at: alias, withDestinationURL: source)

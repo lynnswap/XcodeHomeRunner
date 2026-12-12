@@ -79,7 +79,7 @@ final class VMStorage {
             selection = try JSONDecoder().decode(Selection.self, from: Data(contentsOf: record))
         } catch CocoaError.fileReadNoSuchFile {
             selection = try Selection(active: Location(initial))
-            try JSONEncoder().encode(selection).write(to: record, options: .atomic)
+            // Only a saved setting pins the initial image across service launches.
         }
     }
 
@@ -123,6 +123,7 @@ final class VMStorage {
         guard let target = selection.pending, !isCopying else { return }
         isCopying = true
         defer { isCopying = false }
+        var madeDirectory = false
         var imageLock: FileHandle?
         defer { withExtendedLifetime(imageLock) {} }
         var created: FileHandle?
@@ -143,6 +144,7 @@ final class VMStorage {
             if selection.copyInode == nil, mkdir(destination.path, 0o700) != 0 {
                 throw POSIXError(.init(rawValue: errno) ?? .EIO)
             }
+            madeDirectory = selection.copyInode == nil
             let fd = open(destination.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
             guard fd >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
             let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
@@ -184,6 +186,9 @@ final class VMStorage {
                 } catch {
                     message += " Removing the incomplete copy failed: \(error.localizedDescription)"
                 }
+            } else if madeDirectory, rmdir(destination.path) != 0 {
+                // No lock was acquired. Only an empty directory is safe to remove.
+                message += " Could not remove the new folder: \(String(cString: strerror(errno)))"
             }
             let previous = Selection(active: selection.active, failure: message)
             do { try save(previous) }
