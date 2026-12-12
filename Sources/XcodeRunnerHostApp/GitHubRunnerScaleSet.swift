@@ -607,9 +607,13 @@ package struct GitHubRunnerScaleSet: Sendable {
                     if namesWorker(event) {
                         workerJob.observe(event)
                         started = true
-                    } else if event.runnerId == nil,
-                              (request != nil && request != 0 && request == event.runnerRequestId)
-                               || (pendingJobID != nil && pendingJobID == event.details?.jobId) {
+                    } else if event.runnerId == nil, runnerID != nil, workerJob.job == nil, workerJob.request == nil {
+                        // Some scale-set messages carry only the request. A matching start confirms pickup
+                        // in this single-worker session. An offer or completion alone cannot do that.
+                        let sameRequest = request != nil && request != 0 && request == event.runnerRequestId
+                        let sameJob = pendingJobID != nil && pendingJobID == event.details?.jobId
+                        guard sameRequest || sameJob else { continue }
+                        workerJob.observe(event)
                         started = true
                     }
                 }

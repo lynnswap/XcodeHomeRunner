@@ -279,30 +279,43 @@ struct GitHubClientTests {
         #expect(await transport.requests.last?.httpMethod == "DELETE")
     }
 
-    @MainActor @Test(arguments: [false, true]) func gitHubCompletionRetiresAnUnresponsiveGuest(cleanupFails: Bool) async throws {
+    enum GuestCompletion: CaseIterable { case recovered, differentPickup, requestOnly }
+
+    @MainActor @Test(arguments: GuestCompletion.allCases) func gitHubCompletionRetiresAnUnresponsiveGuest(_ scenario: GuestCompletion) async throws {
+        let cleanupFails = scenario == .differentPickup
         let (started, launch) = AsyncStream<Void>.makeStream()
         let sets = "/_apis/runtime/runnerscalesets"
         let job = UUID().uuidString
         let previous = UUID().uuidString
         let offered = #"[{"messageType":"JobAssigned","runnerRequestId":7,"jobId":"\#(previous)"}]"#
         let initial = String(decoding: try JSONEncoder().encode(offered), as: UTF8.self)
-        let assignment = cleanupFails ? #"[{"messageType":"JobCompleted","runnerRequestId":7,"jobId":"\#(previous)"}]"# : #"""
-        [
-            {"messageType":"JobAssigned","runnerRequestId":0,"jobId":"\#(previous)"},
-            {"messageType":"JobCompleted","runnerRequestId":0,"jobId":"\#(previous)"},
-            {"messageType":"JobAssigned","runnerId":9,"runnerRequestId":0,"jobId":"\#(job)"}
-        ]
-        """#
+        let assignment: String
+        let event: String
+        switch scenario {
+        case .differentPickup:
+            assignment = #"[{"messageType":"JobCompleted","runnerRequestId":7,"jobId":"\#(previous)"}]"#
+            event = #"[{"messageType":"JobCompleted","runnerId":9}]"#
+        case .requestOnly:
+            assignment = #"[{"messageType":"JobStarted","runnerRequestId":7}]"#
+            event = #"[{"messageType":"JobCompleted","runnerRequestId":7}]"#
+        case .recovered:
+            assignment = #"""
+            [
+                {"messageType":"JobAssigned","runnerRequestId":0,"jobId":"\#(previous)"},
+                {"messageType":"JobCompleted","runnerRequestId":0,"jobId":"\#(previous)"},
+                {"messageType":"JobAssigned","runnerId":9,"runnerRequestId":0,"jobId":"\#(job)"}
+            ]
+            """#
+            event = #"[{"messageType":"JobStarted","runnerId":9,"runnerRequestId":77},{"messageType":"JobCompleted","runnerRequestId":0,"jobId":"\#(job)"}]"#
+        }
         let assigned = String(decoding: try JSONEncoder().encode(assignment), as: UTF8.self)
-        let event = cleanupFails ? #"[{"messageType":"JobCompleted","runnerId":9}]"#
-            : #"[{"messageType":"JobStarted","runnerId":9,"runnerRequestId":77},{"messageType":"JobCompleted","runnerRequestId":0,"jobId":"\#(job)"}]"#
         let message = String(decoding: try JSONEncoder().encode(event), as: UTF8.self)
         let transport = GitHubTestTransport([
             .init(path: "/actions/runner-registration", body: #"{"url":"https://example.com","token":"admin"}"#),
             .init(path: sets, body: #"{"value":[{"id":1,"labels":[{"name":"fixture","type":"System"}]}]}"#),
             .init(path: sets + "/1/sessions",
-                  body: #"{"sessionId":"00000000-0000-0000-0000-000000000001","messageQueueUrl":"https://example.com/queue","messageQueueAccessToken":"queue","statistics":{"totalAssignedJobs":\#(cleanupFails ? 0 : 1)}}"#),
-        ] + (cleanupFails ? [
+                  body: #"{"sessionId":"00000000-0000-0000-0000-000000000001","messageQueueUrl":"https://example.com/queue","messageQueueAccessToken":"queue","statistics":{"totalAssignedJobs":\#(scenario == .recovered ? 1 : 0)}}"#),
+        ] + (scenario != .recovered ? [
             .init(path: "/queue", body: #"{"messageId":1,"body":\#(initial)}"#),
             .init(path: "/queue/1", body: ""),
         ] : []) + [
