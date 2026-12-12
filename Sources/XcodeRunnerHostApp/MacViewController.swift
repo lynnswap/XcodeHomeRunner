@@ -33,6 +33,9 @@ struct MacPaneView: View {
                 if let vm = model.publicVM {
                     Section("Public Runner") {
                         LabeledContent("Status", value: vm.state.rawValue)
+                        if vm.state == .offline, let connection = model.connection, connection.status != .notFound {
+                            MacConnectionRows(connection: connection)
+                        }
                         LabeledContent("Repository") { Text(vm.repositoryTitle).textSelection(.enabled) }
                         LabeledContent("Environment", value: "Single-use macOS VM")
                         LabeledContent("Runner label") { Text(PublicRunnerStatus.label).textSelection(.enabled) }

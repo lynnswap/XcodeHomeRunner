@@ -1221,6 +1221,15 @@ struct HostPairingTests {
         #expect(model.sidebarGroups.last?.title == "Public Runners")
         #expect(model.sidebarGroups.last?.rows.first?.subtitle == "Offline")
 
+        let unavailable = try await listener(key: mac.pairing.symmetricKey, identity: mac.id.uuidString) { _, reply, _ in
+            try await reply(.refused("Native service unavailable"))
+        }
+        defer { unavailable.task.cancel() }
+        await host.managedMacs.checkStatus(of: mac.id, at: unavailable.endpoint)
+        await dashboard.checkStatus(of: shown.id, at: hostEndpoint)
+        #expect(pane.publicVM?.state == .offline)
+        #expect(pane.connection?.status == .unreachable("Native service unavailable"))
+
         // A restarted manager has no service report until the first heartbeat or native read.
         managed.show(restarted)
         #expect(managed.runnerGroup(for: mac.id) == .unknown)
