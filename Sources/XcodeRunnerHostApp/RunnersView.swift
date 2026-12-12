@@ -48,9 +48,10 @@ struct RunnersView: View {
                     guard case .macs(let report) = answer, let macs = report.runnerMacs else {
                         throw HostSettingsError("Update XcodeHomeRunner on the host to read runner availability.")
                     }
-                    pairing.macsManaged(by: host.id).show(report)
-                    model.runnerInventory = (host.id, macs)
-                    notice = report.message
+                    if pairing.macsManaged(by: host.id).show(report) {
+                        model.runnerInventory = (host.id, macs)
+                        notice = report.message
+                    }
                 } catch {
                     guard !Task.isCancelled else { return }
                     model.runnerInventory = nil

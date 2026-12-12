@@ -12,6 +12,7 @@ final class RelayedMacs: MacList {
     @ObservationIgnored private weak var hosts: PairedMacs?
     private let host: HostPairing.ID
     private var report: ManagedMacsReport?
+    var runnerMacs: [RunnerMacStatus]? { report?.runnerMacs }
     private var settings: [HostPairing.ID: PairedMacSettings] = [:]
     /// Why the host refused the last change, or why it did not confirm it.
     private var requestError: String?
@@ -57,8 +58,8 @@ final class RelayedMacs: MacList {
 
     /// Shows what the host answered, unless a report that the host made later is already shown. Answers can arrive in
     /// another order, and the earlier one can list a Mac that was removed since, or settings from before a change.
-    func show(_ report: ManagedMacsReport) {
-        if let shown, shown.session == report.session, report.revision <= shown.revision { return }
+    @discardableResult func show(_ report: ManagedMacsReport) -> Bool {
+        if let shown, shown.session == report.session, report.revision <= shown.revision { return false }
         shown = (report.session, report.revision)
         var next: [HostPairing.ID: PairedMacSettings] = [:]
         for mac in report.macs {
@@ -70,6 +71,7 @@ final class RelayedMacs: MacList {
         }
         settings = next
         self.report = report
+        return true
     }
 
     func watchSettings(of id: HostPairing.ID) async {

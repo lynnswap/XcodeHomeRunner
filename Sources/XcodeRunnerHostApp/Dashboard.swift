@@ -360,7 +360,12 @@ final class DashboardWindowModel: PaneWindowModel {
     var runnerInventory: (host: UUID, macs: [RunnerMacStatus])?
 
     func inventory(for host: UUID) -> [RunnerMacStatus]? {
-        pane == .runners && runnerInventory?.host == host ? runnerInventory?.macs : nil
+        guard pane == .runners, let runnerInventory, runnerInventory.host == host else { return nil }
+        // Only native capacity is polled separately. Membership and VM status follow the latest accepted report.
+        return pairing.macsManaged(by: host).runnerMacs?.map { mac in
+            guard mac.publicVM == nil else { return mac }
+            return runnerInventory.macs.first { $0.id == mac.id && $0.publicVM == nil } ?? mac
+        }
     }
 
     init(pairing: PairedMacs, pane: HostPane? = nil) {

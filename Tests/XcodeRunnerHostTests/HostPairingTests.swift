@@ -1157,6 +1157,10 @@ struct HostPairingTests {
         let pane = MacPaneModel(macs: managed, id: mac.id, relay: (dashboard, shown.id), removed: {})
         await dashboard.checkStatus(of: shown.id, at: hostEndpoint)
         #expect(managed.runnerGroup(for: mac.id) == .unknown)
+        _ = await runner.answer(.saveRunnerLabels(["old"]))
+        await host.managedMacs.checkStatus(of: mac.id, at: nativeEndpoint)
+        await dashboard.checkStatus(of: shown.id, at: hostEndpoint)
+        #expect(pane.draft?.runnerLabels == "old")
 
         // The VM service uses only the outbound pairing. It never advertises a native host.
         let (server, endpoint) = try await listener(key: mac.pairing.symmetricKey, identity: mac.id.uuidString) {
@@ -1186,6 +1190,8 @@ struct HostPairingTests {
             Issue.record("The dashboard could not read the VM inventory.")
             return
         }
+        model.pane = .runners
+        model.runnerInventory = (shown.id, try #require(inventory.runnerMacs))
         let status = try #require(inventory.runnerMacs?.last)
         #expect(status.publicVM == pane.publicVM)
         #expect(status.slots.available == 0 && status.slots.workloads == nil)
@@ -1199,8 +1205,13 @@ struct HostPairingTests {
         #expect(model.sidebarGroups.last?.title == "Public Runners")
         #expect(model.sidebarGroups.last?.rows.first?.subtitle == "Offline")
 
+        _ = await runner.answer(.saveRunnerLabels(["new"]))
         await host.managedMacs.checkStatus(of: mac.id, at: nativeEndpoint)
         await dashboard.checkStatus(of: shown.id, at: hostEndpoint)
+        #expect(!managed.show(inventory))
+        #expect(model.inventory(for: shown.id)?.last?.publicVM == nil)
+        #expect(pane.draft?.runnerLabels == "new")
+        #expect(!pane.hasEdits)
         #expect(model.sidebarGroups.compactMap(\.title) == ["Private Runners"])
         #expect(model.sidebarGroups.last?.rows.map(\.title) == [shown.name, mac.name])
         #expect(pane.publicVM == nil && pane.report != nil && pane.showsSave)

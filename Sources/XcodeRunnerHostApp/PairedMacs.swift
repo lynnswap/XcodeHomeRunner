@@ -20,7 +20,9 @@ struct PairedMac: Codable, Equatable, Identifiable, Sendable {
 @MainActor @Observable
 final class PairedMacSettings {
     private(set) var resourceHistory = RunnerMetricHistory()
-    private(set) var report: HostSettingsReport?
+    // Keep the draft's comparison baseline while the public service hides native settings.
+    private var nativeReport: HostSettingsReport?
+    var report: HostSettingsReport? { publicVM == nil ? nativeReport : nil }
     private(set) var publicVM: PublicRunnerStatus?
     @ObservationIgnored private var publicExpiry: Task<Void, Never>?
 
@@ -57,7 +59,6 @@ final class PairedMacSettings {
         publicExpiry?.cancel()
         self.publicVM = publicVM
         guard publicVM != nil else { return }
-        report = nil
         readAt = nil
         jobOptionsSyncError = nil
         // Only the manager times out the service. Dashboards receive its decision with the inventory.
@@ -87,7 +88,7 @@ final class PairedMacSettings {
         runnerDraft.updateXcode(from: self.report?.savedDeveloperDirectory, to: report.savedDeveloperDirectory)
         runnerDraft.updateBuildService(from: self.report?.savedBuildService, to: report.savedBuildService)
         runnerDraft.updateLabels(from: self.report?.runnerLabels ?? [], to: report.runnerLabels)
-        self.report = report
+        nativeReport = report
         self.readAt = readAt
     }
 
