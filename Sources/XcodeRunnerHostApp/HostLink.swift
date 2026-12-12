@@ -32,6 +32,7 @@ enum HostLinkRequest: Codable, Sendable {
     case runnerAdmission(repositoryID: Int, access: GitHubRunnerAccess)
     case packageData(Data)
     case packageEnd
+    case actions(repository: Int, attempt: ActionAttempt?)
     case runs
     case runnerSlots
     /// Reads this runner's activity, or a runner reached through its managing host.
@@ -274,6 +275,8 @@ enum RemoteOperationEvent: Codable, Sendable {
 enum HostLinkReply: Codable, Sendable {
     case queuedJobs([GitHubQueuedJob], refreshAfter: TimeInterval? = nil)
     case queueReadPaused(retryAfter: TimeInterval)
+    case actionRuns([ActionRun])
+    case actionJobs([ActionJob])
     case runs(RunReport)
     case runnerSlots(RunnerSlots)
     case runnerGrant(GitHubRunnerScaleSet.Grant)
@@ -477,7 +480,7 @@ enum HostLink {
     /// - A new value in a reply or a report is optional.
     /// - A state that a report names is a type that keeps a raw value it does not know, as `HostState` does. Enums
     ///   that reports carry gain no cases.
-    static let version = 28
+    static let version = 29
     /// The oldest version whose messages this version reads. A Mac that runs an earlier one is shown as running
     /// another version, and the Macs do not pair. Versions before 7 answered only their own version.
     ///

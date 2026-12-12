@@ -1302,7 +1302,7 @@ extension HostLinkRequest {
         switch self {
         case .runs, .settings(.read), .github(.read):
             HostLink.requestTimeout
-        case .settings, .syncJobOptions, .github, .runnerAdmission, .fetchPackage, .packageData, .packageEnd:
+        case .actions, .settings, .syncJobOptions, .github, .runnerAdmission, .fetchPackage, .packageData, .packageEnd:
             PairedMacs.changeTimeout
         case .macs(let request):
             // The host reads or changes one of its Macs before it answers, within its own time limits.

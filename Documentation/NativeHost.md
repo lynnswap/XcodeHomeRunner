@@ -22,6 +22,12 @@ Put XcodeHomeRunner.app in `/Applications` on your dashboard Mac and open it. Bo
 
 A dashboard pairs with one host. To change hosts, disconnect the current one first. [Run a build or test](CLI.md#run-a-build-or-test) from your project checkout.
 
+## Review GitHub Actions
+
+Select **GitHub Actions** in the dashboard and choose a repository saved in **Settings → GitHub**. The managing host fetches the 30 most recent runs for the first repository when you open the page. Select another repository or refresh to load its latest runs. Select a run to inspect its attempt, jobs and steps. **View job log** opens the job on GitHub.
+
+The host needs access to the repository with **Actions: Read**. Its GitHub token stays on the host. Jobs submitted through **New Run** use the current checkout and appear in **Runs**.
+
 ## Start a run from the dashboard
 
 1. Open **Runs → New Run** and choose **Build**, **Test** or **Workflow**.

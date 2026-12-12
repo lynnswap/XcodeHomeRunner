@@ -75,6 +75,50 @@ struct GitHubHostSettingsTests {
         #expect((model.errorMessage == nil) == isCancelled)
     }
 
+    @Test func actionsUsesTheSavedRepositoryAndSelectedAttempt() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let installation = HostInstallation(homeDirectory: root)
+        try GitHubHostConfiguration(repositories: [GitHubRepository(id: 1, fullName: "owner/Project")])
+            .save(to: installation.hostRoot.appending(path: "github-host.json"))
+        let store = MemorySecretStore()
+        try store.write(JSONEncoder().encode(GitHubCredentials(
+            clientID: "app", account: GitHubAccount(id: 1, login: "owner"), accessToken: "token",
+            refreshToken: nil, expiresAt: nil, refreshExpiresAt: nil
+        )))
+        let path = "/repositories/1/actions/runs"
+        let jobs = path + "/42/attempts/2/jobs"
+        let transport = GitHubTestTransport([
+            .init(path: "/user/installations", body: #"{"installations":[]}"#),
+            .init(path: path, body: #"{"workflow_runs":[{"id":42,"name":"CI","run_number":7,"run_attempt":2,"head_sha":"abc123","event":"push","status":"completed","conclusion":"failure","created_at":"2026-01-01T12:00:00Z","html_url":"https://github.com/owner/Project/actions/runs/42"},{"id":41,"run_number":6,"head_sha":"abc","event":"push","status":null,"created_at":"2026-01-01T11:00:00Z","html_url":"https://github.com/owner/Project/actions/runs/41"}]}"#),
+            .init(path: jobs, body: #"{"jobs":[{"id":51,"name":"Build","status":"completed","conclusion":"success"}]}"#,
+                  headers: ["Link": "<next>; rel=\"next\""]),
+            .init(path: jobs, body: #"{"jobs":[{"id":52,"name":"Test","status":"completed","conclusion":"failure","steps":[{"name":"Unit tests","number":1,"status":"completed","conclusion":"failure"}]}]}"#),
+            .init(path: path, body: #"{"message":"Forbidden"}"#, status: 403),
+            .init(path: path, body: #"{"message":"Bad credentials"}"#, status: 401)
+        ])
+        let client = await transport.client
+        let model = GitHubHostSettings(installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory),
+            client: client, authentication: GitHubAuthentication(clientID: "app", client: client, store: store))
+        await model.restore()
+        guard case .refused = await model.actions(in: 2, attempt: nil),
+              case .actionRuns(let runs) = await model.actions(in: 1, attempt: nil) else { throw HostLinkError.unexpectedReply }
+        #expect(runs.count == 2)
+        #expect(runs.last?.runAttempt == nil)
+        let run = try #require(runs.first)
+        guard case .actionJobs(let result) = await model.actions(in: 1, attempt: .init(run: run.id, number: run.runAttempt)),
+              case .refused(let denied) = await model.actions(in: 1, attempt: nil) else { throw HostLinkError.unexpectedReply }
+        #expect(result.map(\.name) == ["Build", "Test"])
+        #expect(result.last?.steps?.first?.name == "Unit tests")
+        #expect(denied.contains("403"))
+        #expect(model.account != nil)
+        guard case .refused = await model.actions(in: 1, attempt: nil) else { throw HostLinkError.unexpectedReply }
+        #expect(model.account == nil)
+        #expect(await transport.requests.filter { $0.url?.path == jobs }.allSatisfy { $0.cachePolicy == .reloadIgnoringLocalCacheData })
+        #expect(await transport.requests.last?.value(forHTTPHeaderField: "Authorization") == "Bearer token")
+        await model.shutDown()
+    }
+
     @Test func deviceSignInOpensGitHubAndKeepsTheRepositorySelection() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
