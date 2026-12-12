@@ -325,7 +325,7 @@ final class GitHubHostSettings {
     var repositorySettings: HostGitHubRepositorySettings {
         HostGitHubRepositorySettings(
             selectedRepositoryIDs: savedRepositoryIDs.sorted(),
-            choices: selectableRepositories.map { HostSettingsRepository(id: $0.id, fullName: $0.fullName) }
+            choices: selectableRepositories
         )
     }
 

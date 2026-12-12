@@ -16,25 +16,26 @@ struct HostSettingsBridgeTests {
         try GitHubHostConfiguration(repositories: [first, second]).save(to: record)
         let github = GitHubHostSettings(installation: installation, pool: HostExecutionPool(directory: installation.poolDirectory))
         github.selectedRepositoryIDs = []
-        let (server, connection) = serve(host(installation, github: github))
-        defer {
-            connection.invalidate()
-            server.stop()
-        }
+        let (server, bridge) = serve(host(installation, github: github))
+        defer { server.stop() }
 
-        let before = try await request(.getRepositories, over: connection)
-        #expect(before.settings?.selectedRepositoryIDs == [1, 2])
-        #expect(before.settings?.choices.map(\.fullName) == ["owner/First", "owner/Second"])
-        let updated = try await request(.updateRepositories([1]), over: connection)
-        #expect(updated.error == nil)
-        #expect(updated.settings?.selectedRepositoryIDs == [1])
-        #expect(updated.synchronizationError?.contains("pending") == true)
+        guard case .repositories(let before, _) = try await bridge.request(.getRepositories) else {
+            throw HostLinkError.unexpectedReply
+        }
+        #expect(before.selectedRepositoryIDs == [1, 2])
+        #expect(before.choices.map(\.fullName) == ["owner/First", "owner/Second"])
+        guard case .repositories(let updated, let error) = try await bridge.request(.updateRepositories([1])) else {
+            throw HostLinkError.unexpectedReply
+        }
+        #expect(updated.selectedRepositoryIDs == [1])
+        #expect(error?.contains("pending") == true)
         #expect(try GitHubHostConfiguration.load(from: record).repositories == [first])
         #expect(github.selectedRepositoryIDs.isEmpty)
 
-        let invalid = try await request(.updateRepositories([1, 999]), over: connection)
-        #expect(invalid.error != nil)
-        #expect(invalid.settings?.selectedRepositoryIDs == [1])
+        guard case .rejectedSelection(let unchanged, _) = try await bridge.request(.updateRepositories([1, 999])) else {
+            throw HostLinkError.unexpectedReply
+        }
+        #expect(unchanged.selectedRepositoryIDs == [1])
         #expect(try GitHubHostConfiguration.load(from: record).repositories == [first])
     }
 
@@ -73,13 +74,10 @@ struct HostSettingsBridgeTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let installation = HostInstallation(homeDirectory: root)
         let settings = host(installation)
-        let (server, connection) = serve(settings)
-        defer {
-            connection.invalidate()
-            server.stop()
-        }
+        let (server, bridge) = serve(settings)
+        defer { server.stop() }
         func perform(_ request: HostLinkRequest) async throws -> HostSettingsReport {
-            let reply = try await HostControl.reply(to: request) { try await self.request($0, over: connection) }
+            let reply = try await HostControl.reply(to: request, over: bridge)
             guard case .settings(let report) = reply else { throw CocoaError(.coderInvalidValue) }
             return report
         }
@@ -114,15 +112,15 @@ struct HostSettingsBridgeTests {
         #expect(throws: (any Error).self) { try HostControl.Configure.parse(["--repositories", "1", "--maximum-jobs", "2"]) }
 
         // `xcode-runner host settings` changes the labels and the pause through the host as well, and gets its refusal.
-        #expect(try await request(.setPaused(false), over: connection).error == nil)
+        _ = try await bridge.request(.setPaused(false))
         #expect(!installation.isPaused())
-        #expect(try await request(.updateRunnerLabels(["one,two"]), over: connection).error != nil)
+        await #expect(throws: HostSettingsError.self) { _ = try await bridge.request(.updateRunnerLabels(["one,two"])) }
         #expect(try installation.runnerLabels() == ["fast", "gpu"])
 
         // The host's pairings and its reasons for refusing reach a command the same way.
-        #expect(try await HostControl.pairing(.read) { try await self.request($0, over: connection) }.dashboards.isEmpty)
+        #expect(try await HostControl.pairing(.read, over: bridge).dashboards.isEmpty)
         await #expect(throws: HostSettingsError.self) {
-            _ = try await HostControl.pairing(.refuse) { try await self.request($0, over: connection) }
+            _ = try await HostControl.pairing(.refuse, over: bridge)
         }
     }
 
@@ -200,13 +198,10 @@ struct HostSettingsBridgeTests {
             app: GitHubApp(clientID: "app", slug: "host-app"), client: client, authentication: authentication,
             openURL: { opened.append($0); return true }
         )
-        let (server, connection) = serve(host(installation, github: github))
-        defer {
-            connection.invalidate()
-            server.stop()
-        }
+        let (server, bridge) = serve(host(installation, github: github))
+        defer { server.stop() }
         func perform(_ request: GitHubRequest) async throws -> GitHubReport {
-            let reply = try await HostControl.reply(to: .github(request)) { try await self.request($0, over: connection) }
+            let reply = try await HostControl.reply(to: .github(request), over: bridge)
             guard case .github(let report) = reply else { throw CocoaError(.coderInvalidValue) }
             return report
         }
@@ -247,14 +242,8 @@ struct HostSettingsBridgeTests {
         await host.managedMacs.checkStatus(
             of: mac.id, at: .hostPort(host: "127.0.0.1", port: try #require(managed.management.managementPort))
         )
-        let (server, connection) = serve(host)
-        defer {
-            connection.invalidate()
-            server.stop()
-        }
-        let bridge: (HostSettingsBridgeRequest) async throws -> HostSettingsBridgeResponse = {
-            try await self.request($0, over: connection)
-        }
+        let (server, bridge) = serve(host)
+        defer { server.stop() }
 
         // The command names the Mac as the host lists it, and the host passes the change on as for a dashboard.
         let paused = try await HostControl.managed("Managed", on: nil, over: bridge) { .setPaused(true, mac: $0) }
@@ -344,14 +333,8 @@ struct HostSettingsBridgeTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let host = self.host(HostInstallation(homeDirectory: root.appending(path: "Host")))
         let managed = self.host(HostInstallation(homeDirectory: root.appending(path: "Managed")), named: "Managed")
-        let (server, connection) = serve(host)
-        defer {
-            connection.invalidate()
-            server.stop()
-        }
-        let bridge: (HostSettingsBridgeRequest) async throws -> HostSettingsBridgeResponse = {
-            try await self.request($0, over: connection)
-        }
+        let (server, bridge) = serve(host)
+        defer { server.stop() }
         /// Lists the Mac as found on the network once the host looks for Macs, while it waits for a managing host.
         func find() async throws {
             _ = try managed.answer(.allow(.manager))
@@ -406,29 +389,10 @@ struct HostSettingsBridgeTests {
     }
 
     /// Starts the settings service of a host, and connects to it as a command does.
-    private func serve(_ settings: HostSettingsModel) -> (server: HostSettingsServer, connection: NSXPCConnection) {
+    private func serve(_ settings: HostSettingsModel) -> (server: HostSettingsServer, bridge: HostSettingsBridge) {
         let listener = NSXPCListener.anonymous()
         let server = HostSettingsServer(settings: settings, listener: listener)
         server.start()
-        let connection = NSXPCConnection(listenerEndpoint: listener.endpoint)
-        connection.remoteObjectInterface = NSXPCInterface(with: HostSettingsBridgeProtocol.self)
-        connection.activate()
-        return (server, connection)
-    }
-
-    private func request(_ request: HostSettingsBridgeRequest, over connection: NSXPCConnection) async throws -> HostSettingsBridgeResponse {
-        let data = try JSONEncoder().encode(request)
-        return try await withCheckedThrowingContinuation { continuation in
-            let proxy = connection.remoteObjectProxyWithErrorHandler { error in
-                continuation.resume(throwing: error)
-            }
-            guard let remote = proxy as? any HostSettingsBridgeProtocol else {
-                continuation.resume(throwing: CocoaError(.coderInvalidValue))
-                return
-            }
-            remote.perform(data) { response in
-                continuation.resume(with: Result { try JSONDecoder().decode(HostSettingsBridgeResponse.self, from: response) })
-            }
-        }
+        return (server, HostSettingsBridge(endpoint: listener.endpoint))
     }
 }

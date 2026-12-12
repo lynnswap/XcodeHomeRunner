@@ -34,40 +34,36 @@ final class HostSettingsRequestHandler: NSObject, HostSettingsBridgeProtocol {
 
     init(settings: HostSettingsModel) { self.settings = settings }
 
-    nonisolated func perform(_ request: Data, withReply reply: @escaping @Sendable (Data) -> Void) {
-        // The connection that delivers the reply, which this method has only while it is called.
+    nonisolated func link(_ request: Data, withReply reply: @escaping HostServiceReply) {
+        respond(to: request, with: reply) { await self.answer($0) }
+    }
+
+    nonisolated func pairing(_ request: Data, withReply reply: @escaping HostServiceReply) {
+        respond(to: request, with: reply) { (request: HostPairingRequest) in (try self.settings.answer(request), nil) }
+    }
+
+    nonisolated func settings(_ request: Data, withReply reply: @escaping HostServiceReply) {
+        respond(to: request, with: reply) { try await self.handle($0) }
+    }
+
+    nonisolated private func respond<Request: Decodable, Response: Encodable>(
+        to data: Data, with reply: @escaping HostServiceReply,
+        answer: @escaping @MainActor (Request) async throws -> (Response, FollowUp?)
+    ) {
+        // The connection is available only during the synchronous XPC call.
         nonisolated(unsafe) let connection = NSXPCConnection.current()
         Task { @MainActor in
-            let request = Result { try JSONDecoder().decode(HostSettingsBridgeRequest.self, from: request) }
-            let response: HostSettingsBridgeResponse
-            // What this Mac does once the command has its answer, as after a dashboard's request.
             var followUp: FollowUp?
             do {
-                switch try request.get() {
-                case .link(let data):
-                    let answer = await answer(try JSONDecoder().decode(HostLinkRequest.self, from: data))
-                    followUp = answer.followUp
-                    response = HostSettingsBridgeResponse(reply: try JSONEncoder().encode(answer.reply))
-                case .pairing(let data):
-                    let report = try settings.answer(try JSONDecoder().decode(HostPairingRequest.self, from: data))
-                    response = HostSettingsBridgeResponse(reply: try JSONEncoder().encode(report))
-                case .updateRunnerLabels(let labels):
-                    (response, followUp) = await change(.saveRunnerLabels(labels))
-                case .setPaused(let isPaused):
-                    (response, followUp) = await change(.setPaused(isPaused))
-                case let request:
-                    response = await handle(request)
-                }
+                let (response, afterReply) = try await answer(JSONDecoder().decode(Request.self, from: data))
+                followUp = afterReply
+                reply(try JSONEncoder().encode(response), nil)
             } catch {
-                response = HostSettingsBridgeResponse(error: error.localizedDescription)
+                reply(nil, error.localizedDescription)
             }
-            do { reply(try JSONEncoder().encode(response)) }
-            catch { reply(Data(#"{"error":"Could not encode the host settings response."}"#.utf8)) }
             guard let followUp else { return }
-            // The command has the answer before this Mac registers runners or restarts, as a dashboard has: a host
-            // that stops right away would otherwise end the connection with the reply still unsent.
+            // Restarting the host can close the connection with the reply still queued.
             if let connection {
-                // The connection calls the block on its own queue.
                 await withCheckedContinuation { sent in connection.scheduleSendBarrierBlock { @Sendable in sent.resume() } }
             }
             await followUp()
@@ -78,10 +74,10 @@ final class HostSettingsRequestHandler: NSObject, HostSettingsBridgeProtocol {
     private static let commands = UUID(uuidString: "00000000-0000-0000-0000-00000000C0DE")!
 
     /// Changes a setting for `xcode-runner host settings`, which reads the saved value afterwards.
-    private func change(_ request: HostSettingsRequest) async -> (HostSettingsBridgeResponse, FollowUp?) {
+    private func change(_ request: HostSettingsRequest) async throws -> (HostSettingsBridgeResponse, FollowUp?) {
         let answer = await answer(.settings(request))
-        if case .refused(let reason) = answer.reply { return (HostSettingsBridgeResponse(error: reason), nil) }
-        return (HostSettingsBridgeResponse(), answer.followUp)
+        if case .refused(let reason) = answer.reply { throw HostSettingsError(reason) }
+        return (.saved, answer.followUp)
     }
 
     /// What this Mac does after an answer was sent.
@@ -114,18 +110,20 @@ final class HostSettingsRequestHandler: NSObject, HostSettingsBridgeProtocol {
         }
     }
 
-    func handle(_ request: HostSettingsBridgeRequest) async -> HostSettingsBridgeResponse {
+    private func handle(_ request: HostSettingsBridgeRequest) async throws -> (HostSettingsBridgeResponse, FollowUp?) {
         switch request {
-        case .link, .pairing, .updateRunnerLabels, .setPaused:
-            return HostSettingsBridgeResponse(error: "A request for the host is answered with its reply.")
+        case .updateRunnerLabels(let labels):
+            return try await change(.saveRunnerLabels(labels))
+        case .setPaused(let isPaused):
+            return try await change(.setPaused(isPaused))
         case .getRepositories:
-            return HostSettingsBridgeResponse(settings: github.repositorySettings)
+            return (.repositories(github.repositorySettings), nil)
         case .updateRepositories(let repositoryIDs):
             do {
                 let synchronizationError = try await github.updateRepositorySelection(Set(repositoryIDs))
-                return HostSettingsBridgeResponse(settings: github.repositorySettings, synchronizationError: synchronizationError)
+                return (.repositories(github.repositorySettings, synchronizationError: synchronizationError), nil)
             } catch {
-                return HostSettingsBridgeResponse(settings: github.repositorySettings, error: error.localizedDescription)
+                return (.rejectedSelection(github.repositorySettings, reason: error.localizedDescription), nil)
             }
         }
     }
