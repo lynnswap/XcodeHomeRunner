@@ -302,7 +302,9 @@ extension VMImage {
         @MainActor @Sendable func retire(_ slot: PublicVMSlot, id: Int) async throws {
             try await slot.retire(repositoryID: id, file: sessionFile(slot, id: id)) {
                 if repositoryID == nil {
-                    let reply = try await manager.sendToManager(.retirePublicRunner(repositoryID: id, slot: slot.number))
+                    let reply = try await manager.sendToManager(
+                        .retirePublicRunner(repositoryID: id, slot: slot.number), timeout: PairedMacs.changeTimeout
+                    )
                     if case .refused(let message) = reply { throw HostSettingsError(message) }
                     guard case .completed = reply else { throw HostLinkError.unexpectedReply }
                     return
@@ -384,6 +386,30 @@ extension VMImage {
             }
         }
 
+        @MainActor @Sendable func reconcile(_ slot: PublicVMSlot) async {
+            let selected = controls.repositoryIDs
+            let obsolete = slot.registered.subtracting(selected)
+            slot.problems = slot.problems.filter { selected.contains($0.key) || obsolete.contains($0.key) }
+            for id in obsolete {
+                guard !Task.isCancelled, selected == controls.repositoryIDs else { return }
+                if let retry = slot.retryCleanupAfter[id], retry > .now { continue }
+                do {
+                    try await retire(slot, id: id)
+                } catch {
+                    slot.retryCleanupAfter[id] = .now.advanced(by: .seconds(60))
+                    slot.problems[id] = error.localizedDescription
+                }
+            }
+        }
+
+        @MainActor @Sendable func retryRetirements(_ slot: PublicVMSlot, selection: Set<Int>) async {
+            while !Task.isCancelled && !slot.draining && !slot.consumed && selection == controls.repositoryIDs {
+                guard !slot.registered.isSubset(of: selection) else { return }
+                await reconcile(slot)
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            }
+        }
+
         @MainActor @Sendable func run(_ slot: PublicVMSlot, on image: VMImage) async {
             while !Task.isCancelled && !controls.incompatibleManager && storage.pending == nil {
                 do {
@@ -392,18 +418,9 @@ extension VMImage {
                         try await Task.sleep(for: .seconds(1))
                         continue
                     }
-                    let obsolete = slot.registered.subtracting(selected)
-                    slot.problems = slot.problems.filter { selected.contains($0.key) || obsolete.contains($0.key) }
-                    for id in obsolete {
-                        if let retry = slot.retryCleanupAfter[id], retry > .now { continue }
-                        do {
-                            try await retire(slot, id: id)
-                        } catch {
-                            slot.retryCleanupAfter[id] = .now.advanced(by: .seconds(60))
-                            slot.problems[id] = error.localizedDescription
-                        }
-                    }
                     if slot.draining || selected.isEmpty {
+                        await reconcile(slot)
+                        guard selected == controls.repositoryIDs else { continue }
                         if slot.failure != nil {
                             try storage.checkActive()
                             try image.discardInterruptedGuest(slot: slot.number)
@@ -429,6 +446,11 @@ extension VMImage {
                         // One slot, one admission pool and one disposable guest, regardless of repository count.
                         let selection = controls.repositoryIDs
                         await withTaskGroup(of: Void.self) { group in
+                            // The selection can change while macOS boots. Retire the latest difference
+                            // alongside listeners, including when a healthy listener waits indefinitely.
+                            if !slot.registered.isSubset(of: selection) {
+                                group.addTask { await retryRetirements(slot, selection: selection) }
+                            }
                             for id in selection {
                                 group.addTask {
                                     await listen(to: id, selection: selection, slot: slot, pool: pool, wire: wire, listener: listener)
