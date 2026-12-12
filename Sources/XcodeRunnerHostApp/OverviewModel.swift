@@ -101,8 +101,15 @@ final class OverviewModel: PaneSaving {
     /// Whether the selection can be applied now: it differs from the saved one, or registering runners for the saved
     /// one failed, which applying it again retries.
     private var canApplySelection: Bool {
-        guard let github, github.supportsRepositoryEdits == true, !github.isBusy, !github.isLoadingRepositories else { return false }
-        return selection != savedSelection || (scope != .publicRunners && github.supportsRegistrationRetry == true && github.hasRegistrationError)
+        guard let github, !github.isBusy, !github.isLoadingRepositories else { return false }
+        if selection != savedSelection { return github.supportsRepositoryEdits == true }
+        guard github.supportsRegistrationRetry == true else { return false }
+        if github.errorMessage != nil { return true }
+        let visible = visibleIDs
+        return github.runnerStatuses.contains { status in
+            status.errorMessage != nil && (visible.contains(status.id) ||
+                (scope == .other && !github.selectableRepositories.contains { $0.id == status.id }))
+        }
     }
 
     /// Starts the sign-in, whose code the pane then shows.

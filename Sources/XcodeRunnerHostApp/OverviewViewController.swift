@@ -161,6 +161,10 @@ struct OverviewView: View {
                     ErrorText("Update XcodeHomeRunner on the managing host to edit each group separately.")
                 }
                 if let error = github.errorMessage { ErrorText(error) }
+                if github.supportsRegistrationRetry != true && github.hasRegistrationError {
+                    Text("This host retries registration periodically. Update the host to retry immediately.")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
                 if let warning = github.queueAccessWarning, model.scope != .publicRunners { ErrorText(warning) }
                 if filtered.isEmpty && !github.isLoadingRepositories {
                     Text(choices.isEmpty ? "Add repositories on GitHub, then reload this list." : "No matching repositories.")
