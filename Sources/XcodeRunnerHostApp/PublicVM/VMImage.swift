@@ -185,11 +185,15 @@ import XcodeRunnerHostSupport
         case building(URL), validating(URL), published
     }
 
-    func withGuest(cacheSource: CacheSource = .published, perform: @MainActor (VMWire, VMListener) async throws -> Void) async throws {
+    func discardInterruptedGuest() throws {
         // Clean up an interrupted run only inside an initialized, locked image directory.
         guard files.fileExists(atPath: root.appending(path: "HardwareModel").path),
               files.fileExists(atPath: system.path) else { throw HostSettingsError("Missing macOS template.") }
         try VMStorage.discardGuest(in: root)
+    }
+
+    func withGuest(cacheSource: CacheSource = .published, perform: @MainActor (VMWire, VMListener) async throws -> Void) async throws {
+        try discardInterruptedGuest()
         try files.createDirectory(at: current, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         do {
             let systemDisk = try overlay(system)
