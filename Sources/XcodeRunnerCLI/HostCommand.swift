@@ -26,7 +26,7 @@ struct Host: AsyncParsableCommand {
     }
 
     struct Runners: ParsableCommand {
-        static let configuration = CommandConfiguration(abstract: "List the host's runner Macs and available Xcode slots.")
+        static let configuration = CommandConfiguration(abstract: "List runner capacity as JSON or use --text for a workload summary.")
         @Argument(parsing: .captureForPassthrough) var arguments: [String] = []
         func run() throws { try HostApp.run(["runners"] + arguments) }
     }

@@ -76,11 +76,21 @@ struct HostSettingsTests {
                 try await checks.withSlot {
                     _ = try await base.configureHosted(.init(checkJobs: 0))
                     #expect(try await checks.status()?.activeJobCount == 1)
+                    await host.refreshPoolStatus()
+                    let message = await MainActor.run { HostSettingsReport(host).admissionMessage }
+                    #expect(message.contains("Disabled workloads accept no new jobs"))
+                    let slots = await host.readRunnerSlots()
+                    #expect(slots.workloads?.last?.summary == "Disabled · 1 running · 0 waiting")
                     #expect(try await checks.reserveAvailableSlot() == nil)
                 }
             }
         }
         #expect(try await checks.status()?.activeJobCount == 0)
+        _ = try await base.configureHosted(.init(maximumConcurrentJobs: 0, macOSJobs: 0, checkJobs: 0))
+        var statuses = try await base.workloadStatuses()
+        let simulator = statuses.removeValue(forKey: .simulator)
+        let disabled = RunnerSlots(pool: simulator, additional: statuses, poolError: nil, storageError: nil)
+        #expect(disabled.activity == "Disabled")
     }
 
     @Test func poolApplySavesCapacityAndRetentionWithoutSavingRepositoryDraft() async throws {
@@ -303,7 +313,7 @@ struct HostSettingsTests {
         settings.runnerDraft.pool.capacityInput = "1"
         await settings.applyPoolConfiguration()
         #expect(settings.poolStatus?.activeJobCount == 2)
-        #expect(HostSettingsReport(settings).admissionMessage == "Existing jobs will finish. New jobs wait until the running count falls below the limit.")
+        #expect(HostSettingsReport(settings).admissionMessage == "Existing jobs will finish. New jobs for an over-limit workload wait until it has a free slot.")
         for job in jobs { job.finish.finish() }
         for job in jobs { try await job.job.value }
         await settings.refreshPoolStatus()

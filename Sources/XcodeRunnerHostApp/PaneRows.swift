@@ -39,7 +39,9 @@ struct HostStatusRows: View {
 
     private func count(_ label: LocalizedStringKey, _ status: HostExecutionPool.Status) -> some View {
         LabeledContent(label) {
-            Text("\(status.activeJobCount) of \(status.configuration.maximumConcurrentJobs) in use").monospacedDigit()
+            Text(RunnerSlots.Workload.summary(limit: status.configuration.maximumConcurrentJobs,
+                                              active: status.activeJobCount, waiting: status.waitingJobCount))
+                .monospacedDigit()
         }
     }
 }
@@ -62,7 +64,14 @@ extension HostSettingsReport {
         guard let counts = jobCounts, poolError == nil else { return isPaused ? "Paused" : jobSummary }
         let running = counts.active
         if isPaused { return running == 0 ? "Paused" : "Paused · \(running) running" }
-        guard running > 0 else { return "Idle" }
+        if counts.waiting > 0 { return "\(running) running · \(counts.waiting) waiting" }
+        if running == 0 {
+            if counts.limit == 0 { return "Disabled" }
+            if workloadStatuses[RunnerWorkload.macOS.rawValue]?.configuration.maximumConcurrentJobs == 0 {
+                return "macOS disabled"
+            }
+            return "Idle"
+        }
         let limit = counts.limit
         if running > limit { return "\(running) running · Limit \(limit)" }
         return "\(running) of \(limit) slots in use"
