@@ -143,13 +143,12 @@ extension VMImage {
         try await Self.withCleanup {
             while !Task.isCancelled {
                 if storage.pending != nil {
-                    var candidate: VMImage?
-                    await storage.moveIfNeeded { url, lock in
+                    let verified = await storage.moveIfNeeded { url, lock in
                         let copy = try VMImage(root: url, holding: lock)
                         try await copy.verify()
-                        candidate = copy
+                        return copy
                     }
-                    if let candidate, candidate.root == storage.directory { image = candidate }
+                    if let verified { image = verified }
                     continue
                 }
                 if controls.isPaused {

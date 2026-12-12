@@ -119,8 +119,9 @@ final class VMStorage {
     }
 
     /// Called once every listener has closed its session and discarded its overlays.
-    func moveIfNeeded(verify: (URL, FileHandle) async throws -> Void) async {
-        guard let target = selection.pending, !isCopying else { return }
+    @discardableResult
+    func moveIfNeeded<Result>(verify: (URL, FileHandle) async throws -> Result) async -> Result? {
+        guard let target = selection.pending, !isCopying else { return nil }
         isCopying = true
         defer { isCopying = false }
         var madeDirectory = false
@@ -168,10 +169,11 @@ final class VMStorage {
             try save(copying)
             try await Self.copyTemplate(from: directory, to: fd)
             try checkCopy()
-            try await verify(destination, lock)
+            let verified = try await verify(destination, lock)
             try Task.checkCancellation()
             try checkCopy()
             try save(Selection(active: Location(destination)))
+            return verified
         } catch {
             var message = "Could not move VM storage to \(destination.path). \(error.localizedDescription)"
             if let created {
@@ -196,6 +198,7 @@ final class VMStorage {
                 selection = previous
                 saveFailure = "\(message) Could not clear the saved request: \(error.localizedDescription)"
             }
+            return nil
         }
     }
 
@@ -212,9 +215,14 @@ final class VMStorage {
             let fd = openat(directory, name, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0o400)
             guard fd >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
             let output = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-            while let chunk = try input.read(upToCount: 8 * 1024 * 1024) {
+            while true {
                 try Task.checkCancellation()
-                try output.write(contentsOf: chunk)
+                let finished = try autoreleasepool {
+                    guard let chunk = try input.read(upToCount: 8 * 1024 * 1024) else { return true }
+                    try output.write(contentsOf: chunk)
+                    return false
+                }
+                if finished { break }
             }
             try output.synchronize()
             try output.close()
