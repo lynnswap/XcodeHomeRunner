@@ -182,7 +182,7 @@ enum HostPreview {
         )
         if let managed { connect(managed, to: settings.managedMacs, stopsAnswering: false) }
         settings.hostState = .running
-        settings.storageDidBecomeAvailable(HostInstallation.Storage(directory: installation.hostRoot.appending(path: "Storage")))
+        if let storage = try? installation.initializeStorage() { settings.storageDidBecomeAvailable(storage) }
         settings.runners = [
             RunnerSettingsRow(directory: installation.legacyRunnersRoot.appending(path: "1"), name: "\(mac.name)-XcodeRunnerKit-1", state: .running, configurationError: nil),
         ]
@@ -205,6 +205,9 @@ enum HostPreview {
         }
         Task {
             await settings.configureDefaultPool()
+            if macs.role == .dashboard {
+                _ = try? await settings.pool.configureHosted(.init(macOSJobs: 2, checkJobs: 1))
+            }
             await settings.refreshPoolStatus()
             await settings.github.restore()
             // The preview shows the Mac as not found if it cannot listen.

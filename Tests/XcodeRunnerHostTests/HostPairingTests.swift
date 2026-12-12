@@ -1183,7 +1183,10 @@ struct HostPairingTests {
             return
         }
         #expect(inventory.runnerMacs?.map(\.name) == [shown.name, managed.name])
-        #expect(inventory.runnerMacs?.last?.slots == RunnerSlots(state: "paused", limit: 2, active: 0, waiting: 0))
+        let pausedSlots = try #require(inventory.runnerMacs?.last?.slots)
+        #expect(pausedSlots.state == "paused" && pausedSlots.available == 0 && pausedSlots.limit == 2)
+        #expect(pausedSlots.active == 0 && pausedSlots.waiting == 0)
+        #expect(pausedSlots.workloads?.map(\.limit) == [2, 0, 0])
         await macs.restart(managed.id)
         #expect(settings.restartError == nil)
         try await waitUntil { restarts == 1 }
@@ -2512,14 +2515,18 @@ struct HostPairingTests {
             try #require(flock(coordinator.fileDescriptor, LOCK_EX | LOCK_NB) == 0)
 
             await host.refreshPoolStatus()
-            let expected = RunnerSlots(state: "available", available: 4, limit: 6, active: 1, waiting: 12)
             guard case .macs(let inventory) = try await HostLink.send(.macs(.listRunners), to: endpoint,
                 key: shown.pairing.symmetricKey, identity: shown.id.uuidString) else {
                 Issue.record("The host did not return its runner Macs.")
                 return
             }
-            #expect(inventory.runnerMacs?.first?.slots == expected)
-            #expect(await MainActor.run { HostSettingsReport(host).runnerSlots } == expected)
+            let runner = try #require(inventory.runnerMacs?.first)
+            let slots = runner.slots
+            #expect(slots.state == "available" && slots.available == 4 && slots.limit == 6)
+            #expect(slots.active == 1 && slots.waiting == 12)
+            #expect(slots.workloads?.map(\.limit) == [2, 3, 1])
+            #expect(HostControl.Runners.summary(runner).contains("Simulator  1 of 2 in use · 12 waiting"))
+            #expect(await MainActor.run { HostSettingsReport(host).runnerSlots } == slots)
         }
         await host.management.shutDown()
     }

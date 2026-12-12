@@ -600,17 +600,39 @@ struct HostControl: AsyncParsableCommand {
             let error: String?
         }
 
+        @Flag(help: "Show per-workload limits and queued jobs as text. The default is JSON.") var text = false
+
+        static func summary(_ mac: RunnerMacStatus) -> String {
+            let slots = mac.slots
+            var rows = ["\(mac.name)  \(slots.summary)"]
+            if let workloads = slots.workloads {
+                for work in workloads { rows.append("  \(work.name)  \(work.summary)") }
+            } else if let limit = slots.limit, let active = slots.active, let waiting = slots.waiting {
+                rows.append("  \(active) of \(limit) in use · \(waiting) waiting")
+            }
+            return rows.joined(separator: "\n")
+        }
+
         @MainActor func run() async throws {
             let paired = try RemoteOperationClient.pairedHost(installation: HostInstallation())
-            guard HostControl.runsHost || paired != nil else { return try HostControl.write([Group]()) }
+            guard HostControl.runsHost || paired != nil else {
+                if text { throw HostSettingsError("Pair a host in XcodeHomeRunner first.") }
+                return try HostControl.write([Group]())
+            }
             let name = paired?.name ?? HostPane.macName
             do {
                 guard case .macs(let report) = try await HostControl.reply(to: .macs(.listRunners), on: paired),
                       let runners = report.runnerMacs else {
                     throw HostSettingsError("Update XcodeHomeRunner on \(name) to read runner availability.")
                 }
-                try HostControl.write([Group(host: name, runnerMacs: runners, error: report.message)])
+                if text {
+                    for runner in runners { print(Self.summary(runner)) }
+                    if let message = report.message { try FileHandle.standardError.write(contentsOf: Data((message + "\n").utf8)) }
+                } else {
+                    try HostControl.write([Group(host: name, runnerMacs: runners, error: report.message)])
+                }
             } catch {
+                if text { throw error }
                 try HostControl.write([Group(host: name, runnerMacs: nil, error: error.localizedDescription)])
                 throw ExitCode.failure
             }

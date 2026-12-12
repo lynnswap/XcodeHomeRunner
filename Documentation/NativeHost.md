@@ -109,8 +109,8 @@ Grant the GitHub App **Contents: read** on the dependency repositories, sign in 
 
 ## Manage a runner
 
-Select the Mac in **Settings** to change its Xcode, storage, labels or job limits. Set shared **Build Settings** and **Environment Variables** on the managing host. Hosted `xcode-runner` commands use these defaults. Override them with `--setting` or `--environment`. Use `--developer-directory` or `DEVELOPER_DIR` to override the runner’s Xcode for a job.
+Open **Runners** on the dashboard to see available slots and waiting jobs for each Mac. A disabled queue has a limit of zero. Choose **Runner Settings…** on that Mac to change its Xcode, storage, labels or job limits. To run your first macOS build, give **macOS builds and tests** at least one slot and save the change. Set shared **Build Settings** and **Environment Variables** on the managing host. Hosted `xcode-runner` commands use these defaults. Override them with `--setting` or `--environment`. Use `--developer-directory` or `DEVELOPER_DIR` to override the runner’s Xcode for a job.
 
-In the dashboard CLI, `host runners` lists runner names, IDs and free slots. Use `"$runner" host status --mac NAME` for one managed runner, or omit `--mac` for the paired host. Use `--local` for the service on the current Mac.
+Use `host runners --text` for a workload summary. The default `host runners` output is JSON with names, IDs, free slots and workload counts when the runner reports them. Use `"$runner" host status --mac NAME` for one managed runner, or omit `--mac` for the paired host. Use `--local` for the service on the current Mac.
 
 [Update a host, move storage or diagnose a queued job](HostOperations.md).

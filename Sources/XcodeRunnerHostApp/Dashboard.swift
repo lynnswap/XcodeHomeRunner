@@ -331,6 +331,7 @@ final class Dashboard: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuIt
 enum DashboardPage: Hashable {
     case runs
     case actions
+    case runners
     case settings(HostPane)
 }
 
@@ -344,6 +345,11 @@ private struct DashboardPane: Hashable {
 final class DashboardWindowModel: PaneWindowModel {
     let pairing: PairedMacs
     var pane: DashboardPage
+    var runnerInventory: (host: UUID, macs: [RunnerMacStatus])?
+
+    func inventory(for host: UUID) -> [RunnerMacStatus]? {
+        pane == .runners && runnerInventory?.host == host ? runnerInventory?.macs : nil
+    }
 
     init(pairing: PairedMacs, pane: HostPane? = nil) {
         self.pairing = pairing
@@ -361,6 +367,7 @@ final class DashboardWindowModel: PaneWindowModel {
         let answer = pairing.answer(of: host.id)
         let connection = pairing.status(of: host.id)
         let managed = pairing.macsManaged(by: host.id)
+        let live = inventory(for: host.id)
         return [
             SidebarGroup(title: nil, rows: [
                 SidebarRow(
@@ -372,20 +379,25 @@ final class DashboardWindowModel: PaneWindowModel {
                     subtitle: "Workflow runs", icon: .symbol("arrow.triangle.branch")
                 ),
                 SidebarRow(
+                    pane: DashboardPane(host: host.id, pane: .runners), title: "Runners",
+                    subtitle: "Slots and queues", icon: .symbol("server.rack")
+                ),
+                SidebarRow(
                     pane: DashboardPane(host: host.id, pane: .settings(.overview)), title: "Settings",
                     subtitle: answer?.report.stateTitle ?? connection.title, icon: HostPane.overview.icon,
                     status: answer.map { .init(symbol: $0.report.stateSymbol, color: $0.report.stateTint) }
                         ?? .init(symbol: connection.systemImage, color: connection.tint)
                 ),
             ]),
-            SidebarGroup(title: "Runners", rows: [
+            SidebarGroup(title: "Runner Settings", rows: [
                 SidebarRow(pane: DashboardPane(host: host.id, pane: .settings(.mac)), title: host.name,
-                           subtitle: answer?.report.runnerActivityTitle ?? connection.title, icon: HostPane.mac.icon),
+                           subtitle: live?.first?.slots.activity ?? answer?.report.runnerActivityTitle ?? connection.title, icon: HostPane.mac.icon),
             ] + managed.listedMacs.map { mac in
                 let status = answer == nil ? nil : managed.status(of: mac.id)
                 return SidebarRow(
                     pane: DashboardPane(host: host.id, pane: .settings(.managedMac(mac.id))), title: mac.name,
-                    subtitle: answer == nil ? connection.title : managed.runnerActivityTitle(of: mac), icon: HostPane.mac.icon,
+                    subtitle: live?.first(where: { $0.id == mac.id })?.slots.activity
+                        ?? (answer == nil ? connection.title : managed.runnerActivityTitle(of: mac)), icon: HostPane.mac.icon,
                     status: status.map { .init(symbol: $0.systemImage, color: $0.tint) }
                 )
             }),
@@ -403,6 +415,7 @@ final class DashboardWindowModel: PaneWindowModel {
         return switch shownPane {
         case .runs: "Runs"
         case .actions: "GitHub Actions"
+        case .runners: "Runners"
         case .settings(.overview): "Settings"
         case .settings(.mac): host.name
         case .settings(.managedMac(let id)): pairing.macsManaged(by: host.id).listedMacs.first { $0.id == id }?.name ?? "Mac"
@@ -429,6 +442,10 @@ final class DashboardSplitViewController: PaneSplitViewController {
             return NoMacsViewController(pairing: pairing, canPairHost: canPairHost) { [weak self] in self?.showMacOnDashboard(nil) }
         }
         switch model.shownPane {
+        case .runners:
+            let controller = NSHostingController(rootView: RunnersView(model: model, host: host))
+            controller.sizingOptions = []
+            return controller
         case .actions:
             let controller = NSHostingController(rootView: ActionsView(pairing: pairing, host: host) { [model] in
                 model.pane = .settings(.overview)
@@ -488,7 +505,10 @@ struct NoMacsView: View {
             Label(pairing.hasLegacyHosts ? "Choose Your Host" : "No Paired Host", systemImage: "desktopcomputer")
         } description: {
             if let recovery = pairing.legacyHostMessage { Text(recovery) }
-            else if canPairHost() { Text("Pair this dashboard with the Mac that hosts your runners.") }
+            else if canPairHost() {
+                Text("On the host Mac, open XcodeHomeRunner → Settings → Dashboards and choose Allow Dashboard…")
+                Text("Within five minutes, choose Pair Host here. Check the code on both Macs, then open Runs → New Run.")
+            }
             else { Text("Open Settings to manage the runners on this host.") }
             if let message = pairing.message { ErrorText(message) }
         } actions: {
@@ -507,7 +527,7 @@ struct NoMacsView: View {
                     Text("To connect to this host again, you will need to pair the Macs again.")
                 }
             } else if canPairHost(), pairing.macs.isEmpty {
-                Button("Pair Host…", action: addMac)
+                Button("Pair Host…", action: addMac).buttonStyle(.borderedProminent)
             }
         }
     }

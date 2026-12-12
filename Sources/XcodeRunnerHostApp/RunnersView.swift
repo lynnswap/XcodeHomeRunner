@@ -1,0 +1,82 @@
+import SwiftUI
+import XcodeRunnerHostSupport
+
+struct RunnersView: View {
+    let model: DashboardWindowModel
+    let host: PairedMac
+    private var pairing: PairedMacs { model.pairing }
+    @State private var notice: String?
+    @State private var refresh = 0
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("Runners").font(.title2.bold())
+                Spacer()
+                Button("Refresh", systemImage: "arrow.clockwise") { refresh += 1 }
+                    .labelStyle(.iconOnly).help("Refresh runner capacity")
+            }.padding()
+            Divider()
+            if let notice {
+                Label(notice, systemImage: "exclamationmark.triangle")
+                    .frame(maxWidth: .infinity, alignment: .leading).padding()
+            }
+            if let inventory = model.inventory(for: host.id) {
+                Form {
+                    ForEach(inventory) { mac in
+                        Section {
+                            LabeledContent {
+                                Text(mac.slots.summary).foregroundStyle(.secondary)
+                            } label: {
+                                Label(mac.name, systemImage: "desktopcomputer").font(.headline)
+                            }
+                            if let workloads = mac.slots.workloads {
+                                ForEach(workloads) { work in
+                                    LabeledContent(work.name) {
+                                        Text(work.summary).monospacedDigit()
+                                            .foregroundStyle(work.limit == 0 ? .secondary : .primary)
+                                    }
+                                }
+                            } else if let limit = mac.slots.limit, let active = mac.slots.active, let waiting = mac.slots.waiting {
+                                LabeledContent("Jobs") {
+                                    Text("\(active) of \(limit) in use · \(waiting) waiting").monospacedDigit()
+                                }
+                            }
+                            Button("Runner Settings…", systemImage: "slider.horizontal.3") {
+                                model.pane = .settings(mac.id.map(HostPane.managedMac) ?? .mac)
+                            }
+                        }
+                    }
+                }.formStyle(.grouped)
+            } else if notice == nil {
+                ProgressView("Reading runner capacity…").frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ContentUnavailableView("Runner status unavailable", systemImage: "network.slash")
+            }
+        }
+        .task { await pairing.watchSettings(of: host.id) }
+        .onDisappear {
+            if model.runnerInventory?.host == host.id { model.runnerInventory = nil }
+        }
+        .onChange(of: pairing.endpoint(for: host)) { refresh += 1 }
+        .task(id: refresh) {
+            while !Task.isCancelled {
+                do {
+                    let answer = try await pairing.dashboardReply(.macs(.listRunners), from: host)
+                    try Task.checkCancellation()
+                    guard case .macs(let report) = answer, let macs = report.runnerMacs else {
+                        throw HostSettingsError("Update XcodeHomeRunner on the host to read runner availability.")
+                    }
+                    pairing.macsManaged(by: host.id).show(report)
+                    model.runnerInventory = (host.id, macs)
+                    notice = report.message
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    model.runnerInventory = nil
+                    notice = error.localizedDescription
+                }
+                do { try await Task.sleep(for: PairedMacs.settingsInterval) } catch { return }
+            }
+        }
+    }
+}

@@ -213,9 +213,16 @@ extension HostSettingsReport {
         if !hasLoadedPoolStatus { return "Checking the execution pool…" }
         if poolError != nil { return "The execution pool is unavailable." }
         guard let poolStatus else { return "Set a limit to configure the shared execution pool." }
-        if workloadStatuses.values.contains(where: { $0.configuration.maximumConcurrentJobs > 0 }) { return "Each job uses a slot for its workload." }
-        if poolStatus.activeJobCount > poolStatus.configuration.maximumConcurrentJobs {
-            return "Existing jobs will finish. New jobs wait until the running count falls below the limit."
+        let queues = [poolStatus] + workloadStatuses.values
+        if queues.contains(where: { $0.configuration.maximumConcurrentJobs == 0 && $0.activeJobCount > 0 }) {
+            return "Existing jobs will finish. Disabled workloads accept no new jobs until you raise their limits."
+        }
+        if queues.contains(where: { $0.activeJobCount > $0.configuration.maximumConcurrentJobs }) {
+            return "Existing jobs will finish. New jobs for an over-limit workload wait until it has a free slot."
+        }
+        if !workloadStatuses.isEmpty {
+            if jobCounts?.limit == 0 { return "Set a limit above zero to accept jobs." }
+            return "Each job uses a slot for its workload. A limit of zero disables new jobs for that workload."
         }
         if poolStatus.activeJobCount == poolStatus.configuration.maximumConcurrentJobs {
             return "New jobs wait for an available slot."
@@ -901,7 +908,7 @@ final class HostSettingsModel {
             do {
                 var statuses = try await pool.workloadStatuses()
                 let status = statuses.removeValue(forKey: .simulator)
-                sampledSlots = RunnerSlots(pool: status, additional: Array(statuses.values), poolError: nil, storageError: storageError)
+                sampledSlots = RunnerSlots(pool: status, additional: statuses, poolError: nil, storageError: storageError)
             } catch {
                 sampledSlots = RunnerSlots(pool: nil, poolError: error.localizedDescription, storageError: storageError)
             }
