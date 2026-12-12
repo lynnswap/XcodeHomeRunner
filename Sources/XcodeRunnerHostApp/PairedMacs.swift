@@ -1013,6 +1013,15 @@ final class PairedMacs: MacList {
         )
     }
 
+    func dashboardReply(_ request: HostLinkRequest, from host: PairedMac) async throws -> HostLinkReply {
+        guard dashboardHost?.id == host.id, let endpoint = endpoints[host.id] else {
+            throw HostLinkError.unreachable("\(host.name) was not found on the local network.")
+        }
+        let answer = try await send(request, to: host, at: endpoint, timeout: request.replyTimeout)
+        if case .refused(let reason) = answer { throw HostSettingsError(reason) }
+        return answer
+    }
+
     private func requestSettings(
         _ request: HostSettingsRequest, from mac: PairedMac, at endpoint: NWEndpoint? = nil
     ) async throws -> HostSettingsReport {
@@ -1288,7 +1297,7 @@ extension HostLinkRequest {
     /// it, which can take a download or a call to GitHub.
     @MainActor var replyTimeout: Duration {
         switch self {
-        case .settings(.read), .github(.read):
+        case .runs, .settings(.read), .github(.read):
             HostLink.requestTimeout
         case .settings, .syncJobOptions, .github, .runnerAdmission, .fetchPackage, .packageData, .packageEnd:
             PairedMacs.changeTimeout

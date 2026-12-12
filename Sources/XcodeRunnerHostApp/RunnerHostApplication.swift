@@ -580,6 +580,8 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
             ])
         }
         super.init()
+        // Recover unfinished submissions as soon as this process owns the host.
+        _ = settings.operations.history
         settings.github.queueTimeline = githubTimeline
         settings.github.enablePackageAccess(on: installation)
         if settingsService {
@@ -956,6 +958,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
             await compilationCacheMaintenance?.value
             for runner in runners.values { await runner.task.value }
             await githubTimeline.flush()
+            await settings.operations.history.flush()
             stopped = true
             if restartsAfterStopping {
                 print("Runner host stopped to restart.")

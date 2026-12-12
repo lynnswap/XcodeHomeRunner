@@ -1,0 +1,186 @@
+import SwiftUI
+
+extension HostRun.State {
+    var symbol: String {
+        switch self {
+        case .queued: "clock"
+        case .running: "play.circle.fill"
+        case .transferring: "arrow.up.circle"
+        case .collecting: "arrow.down.circle"
+        case .succeeded: "checkmark.circle.fill"
+        case .failed: "xmark.circle.fill"
+        case .interrupted: "stop.circle"
+        }
+    }
+
+    var tint: Color {
+        switch self {
+        case .succeeded: .green
+        case .failed: .red
+        case .queued: .orange
+        case .interrupted: .secondary
+        default: .accentColor
+        }
+    }
+}
+
+struct RunsView: View {
+    let pairing: PairedMacs
+    let host: PairedMac
+    @State private var report: RunReport?
+    @State private var failure: String?
+    @State private var refresh = 0
+    @State private var search = ""
+    @State private var filter = Filter.all
+    @State private var selection: HostRun.ID?
+
+    enum Filter: String, CaseIterable {
+        case all = "All", active = "In progress", failed = "Failed", succeeded = "Succeeded"
+
+        func includes(_ run: HostRun) -> Bool {
+            switch self {
+            case .all: true
+            case .active: run.finishedAt == nil
+            case .failed: run.state == .failed || run.state == .interrupted
+            case .succeeded: run.state == .succeeded
+            }
+        }
+    }
+
+    private var filtered: [HostRun] {
+        (report?.runs ?? []).filter { run in
+            filter.includes(run) && (search.isEmpty || [run.title, run.project, run.dashboard, run.runner ?? ""]
+                .contains { $0.localizedStandardContains(search) })
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                if selection != nil {
+                    Button("All Runs", systemImage: "chevron.left") { selection = nil }
+                } else {
+                    Text("Runs").font(.title.bold())
+                }
+                Spacer()
+                Label(host.name, systemImage: "desktopcomputer").foregroundStyle(.secondary).lineLimit(1)
+                Button("Refresh", systemImage: "arrow.clockwise") { refresh += 1 }
+                    .labelStyle(.iconOnly).help("Refresh runs")
+            }
+            .padding()
+            if let warning = failure ?? report?.warning {
+                Label(warning, systemImage: "exclamationmark.triangle")
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal).padding(.bottom)
+            }
+            if let run = report?.runs.first(where: { $0.id == selection }) {
+                detail(run)
+            } else if let report {
+                if report.runs.isEmpty {
+                    ContentUnavailableView("No runs yet", systemImage: "play.rectangle", description:
+                        Text("Start a build, test or workflow with xcode-runner on a paired Mac."))
+                } else {
+                    HStack {
+                        TextField("Search projects, schemes or Macs", text: $search)
+                            .textFieldStyle(.roundedBorder)
+                        Picker("Status", selection: $filter) {
+                            ForEach(Filter.allCases, id: \.self) { Text($0.rawValue) }
+                        }.labelsHidden().fixedSize()
+                    }.padding(.horizontal).padding(.bottom)
+                    Divider()
+                    TimelineView(.periodic(from: .now, by: 1)) { time in
+                        List(filtered) { run in
+                            Button { selection = run.id } label: {
+                                row(run, now: time.date).contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .listStyle(.inset)
+                        .overlay {
+                            if filtered.isEmpty { ContentUnavailableView.search(text: search) }
+                        }
+                    }
+                }
+            } else if failure == nil {
+                ProgressView("Loading runs…").frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ContentUnavailableView("History unavailable", systemImage: "network.slash", description:
+                    Text("Check the host connection and update XcodeHomeRunner on both Macs."))
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .task { await pairing.watchSettings(of: host.id) }
+        .onChange(of: pairing.endpoint(for: host)) { refresh += 1 }
+        .task(id: refresh) {
+            if report == nil, pairing.endpoint(for: host) == nil {
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            }
+            while !Task.isCancelled {
+                do {
+                    guard case .runs(let response) = try await pairing.dashboardReply(.runs, from: host) else {
+                        throw HostLinkError.unexpectedReply
+                    }
+                    try Task.checkCancellation()
+                    report = response
+                    failure = nil
+                    if let selection, !response.runs.contains(where: { $0.id == selection }) { self.selection = nil }
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    failure = error.localizedDescription
+                }
+                do { try await Task.sleep(for: .seconds(4)) } catch { return }
+            }
+        }
+    }
+
+    private func row(_ run: HostRun, now: Date) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: run.state.symbol).foregroundStyle(run.state.tint).font(.title2).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(run.title).font(.headline)
+                Text(run.project)
+                Text([run.dashboard, run.runner].compactMap { $0 }.joined(separator: " → "))
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 4)
+            VStack(alignment: .trailing, spacing: 4) {
+                Text(run.state.rawValue.capitalized).fontWeight(.medium)
+                Text(run.requestedAt, format: .relative(presentation: .numeric)).foregroundStyle(.secondary)
+                Text(Duration.seconds(max(0, (run.finishedAt ?? now).timeIntervalSince(run.requestedAt))), format: .time(pattern: .minuteSecond))
+                    .monospacedDigit().foregroundStyle(.secondary)
+            }.font(.callout)
+            Image(systemName: "chevron.right").foregroundStyle(.tertiary)
+        }.lineLimit(1).padding(.vertical, 6)
+    }
+
+    private func detail(_ run: HostRun) -> some View {
+        Form {
+            Section {
+                LabeledContent {
+                    Label(run.state.rawValue.capitalized, systemImage: run.state.symbol).foregroundStyle(run.state.tint)
+                } label: {
+                    Text(run.title).font(.headline)
+                    Text(run.project)
+                }
+                LabeledContent("Submitted by", value: run.dashboard)
+                if let runner = run.runner { LabeledContent("Runner", value: runner) }
+                if let code = run.exitCode { LabeledContent("Exit code", value: String(code)) }
+                if run.cleanupWarning == true {
+                    Label("Check the submitting Mac for a cleanup warning.", systemImage: "exclamationmark.triangle")
+                }
+            }
+            Section("Timeline") {
+                LabeledContent("Submitted", value: run.requestedAt.formatted(date: .abbreviated, time: .standard))
+                if let start = run.startedAt {
+                    LabeledContent("Started", value: start.formatted(date: .abbreviated, time: .standard))
+                }
+                if let end = run.finishedAt {
+                    LabeledContent("Finished", value: end.formatted(date: .abbreviated, time: .standard))
+                }
+            }
+            Section("Results") {
+                Text("Logs and result files stay on \(run.dashboard).").foregroundStyle(.secondary)
+            }
+        }.formStyle(.grouped).textSelection(.enabled)
+    }
+}

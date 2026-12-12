@@ -30,27 +30,14 @@ final class RemoteOperations {
     /// The storage that jobs use, once the host prepared it.
     var storage: HostInstallation.Storage?
     let timeline: GitHubJobTimeline
-    fileprivate struct PendingID: Hashable {
-        let dashboard: UUID
-        let submission: UUID
-
-        init(dashboard: UUID, submission: UUID) {
-            self.dashboard = dashboard
-            self.submission = submission
-        }
-
-        init?(_ operation: RemoteOperation, from dashboard: UUID) {
-            guard let submission = operation.submission else { return nil }
-            self.dashboard = dashboard
-            self.submission = submission.id
-        }
-    }
+    // The host creates its settings before acquiring the installation lock.
+    private(set) lazy var history = RunHistory(root: installation.hostRoot)
     fileprivate struct SubmissionHoldEnded: LocalizedError {
         var errorDescription: String? { "Lost contact while waiting for an execution slot." }
     }
 
     @MainActor fileprivate final class Pending {
-        let key: PendingID
+        let key: HostRun.ID
         var local: (directory: URL, workload: RunnerWorkload, waiter: HostExecutionPool.WaitingJob, requestedAt: Date)?
         var expires: Task<Void, Never>?
         var hold: Hold?
@@ -61,7 +48,7 @@ final class RemoteOperations {
         var authorizingHold: Hold?
         var legacyHoldDisconnected = false
 
-        init(key: PendingID) { self.key = key }
+        init(key: HostRun.ID) { self.key = key }
 
         func checkWaiting() throws {
             guard !ended, hold?.isExpired != true, authorizingHold.map({ hold === $0 }) ?? true else { throw SubmissionHoldEnded() }
@@ -95,7 +82,7 @@ final class RemoteOperations {
             try Task.checkCancellation()
         }
     }
-    private var pending: [PendingID: Pending] = [:]
+    private var pending: [HostRun.ID: Pending] = [:]
     private var nextRunnerIndex = 0
 
     /// nil represents this Mac. Retries keep their turn while a submission waits for capacity.
@@ -148,7 +135,7 @@ final class RemoteOperations {
         return nil
     }
 
-    private func pendingSubmission(_ key: PendingID) -> Pending {
+    private func pendingSubmission(_ key: HostRun.ID) -> Pending {
         if let request = pending[key] { return request }
         let request = Pending(key: key)
         pending[key] = request
@@ -156,7 +143,7 @@ final class RemoteOperations {
     }
 
     fileprivate func resumeDispatch(_ operation: RemoteOperation, from dashboard: UUID) throws -> Pending? {
-        let key = PendingID(operation, from: dashboard)
+        let key = operation.submission.map { HostRun.ID(dashboard: dashboard, submission: $0.id) }
         if let token = operation.submissionHold {
             guard let key, pending[key]?.hold?.token == token else { throw SubmissionHoldEnded() }
         }
@@ -193,6 +180,8 @@ final class RemoteOperations {
                 endDispatch(request, reason: "retryExpired")
             }
         } else {
+            // A separate connection may still be sending acceptance. Let that attempt finish first.
+            if reason != nil, !request.dispatching { history.interrupt(request.key, queuedOnly: true) }
             if let reason, request.local == nil, !request.peers.isEmpty {
                 let accepted = reason == "dispatchedElsewhere"
                 timeline.record(.init(event: .admissionEnded, workload: "all", prioritySource: "dashboard",
@@ -244,7 +233,7 @@ final class RemoteOperations {
     func holdSubmission(_ submission: UUID, from sender: UUID, token: UUID?,
                         next: @escaping @Sendable () async throws -> HostLinkRequest,
                         reply: @escaping @Sendable (HostLinkReply) async throws -> Void) async throws {
-        let request = pendingSubmission(PendingID(dashboard: sender, submission: submission))
+        let request = pendingSubmission(HostRun.ID(dashboard: sender, submission: submission))
         let hold = Hold(token: token, timeout: keepaliveTimeout)
         request.expires?.cancel()
         request.hold = hold
@@ -404,7 +393,7 @@ final class RemoteOperations {
         hostEnvironment["XCODE_RUNNER_DASHBOARD_CACHE_NAMESPACE"] = cacheRepositoryID.map(String.init) ?? "remote-" + key
         hostEnvironment["XCODE_RUNNER_REMOTE_OPERATION_LEASE"] = folders.record.appending(path: "lease").path
         let environment = hostEnvironment
-        let runner = slot.map { _ in runnerName }
+        let runner = runnerName
         let contact = DashboardContact(timeout: keepaliveTimeout)
         let receive: @Sendable () async throws -> HostLinkRequest = {
             guard operation.supportsKeepalive == true else { return try await next() }
@@ -679,7 +668,7 @@ final class RemoteOperations {
     /// Runs the command in the checkout and sends its output, its exit status, and its log and result bundles.
     @concurrent private nonisolated static func execute(
         _ operation: RemoteOperation, in checkout: URL, output: URL, tool: URL, arguments: [String], environment: [String: String], slot: Int32?,
-        lease: Int32, runner: String?, processes: OperationProcesses, reply: @escaping @Sendable (HostLinkReply) async throws -> Void
+        lease: Int32, runner: String, processes: OperationProcesses, reply: @escaping @Sendable (HostLinkReply) async throws -> Void
     ) async throws {
         var options = PlatformOptions()
         // Asked to end, the tool stops its build, returns its Simulator, and frees its place in the job limit.
@@ -706,11 +695,9 @@ final class RemoteOperations {
             ) { execution in
                 await processes.watch(execution.processIdentifier.value)
                 try Task.checkCancellation()
-                if let runner {
-                    // Earlier dashboards still get the original text announcement.
-                    let line = operation.workflow?.output == .json ? Data() : Data("Running on \(runner)\n".utf8)
-                    try await send(.output(line, startedOn: runner))
-                }
+                // Direct builds and JSON workflows have never printed the runner announcement.
+                let silent = slot == nil || operation.workflow?.output == .json
+                try await send(.output(silent ? Data() : Data("Running on \(runner)\n".utf8), startedOn: runner))
                 for try await buffer in execution.standardOutput {
                     try await send(.output(buffer.withUnsafeBytes { Data($0) }))
                 }
@@ -1324,10 +1311,21 @@ extension HostSettingsModel {
             defer {
                 request?.authorizingHold = nil
                 request?.dispatching = false
+                if let request, request.ended { operations.history.interrupt(request.key, queuedOnly: true) }
             }
             try request?.checkWaiting()
-            try await dispatch(operation, from: dashboard, pending: request, includingManagedMacs: includingManagedMacs,
-                               allowRuntimeDownload: allowRuntimeDownload, next: next, reply: reply)
+            let run = includingManagedMacs ? management.dashboards.first { $0.id == dashboard }.map {
+                HostRun(operation: operation, dashboard: $0)
+            } : nil
+            let send = run.map { operations.history.tracking($0, tracksQueue: request != nil, reply: reply) } ?? reply
+            do {
+                try await dispatch(operation, from: dashboard, pending: request, historyID: run?.id, includingManagedMacs: includingManagedMacs,
+                                   allowRuntimeDownload: allowRuntimeDownload, next: next, reply: send)
+                if request == nil, let run { operations.history.interrupt(run.id) }
+            } catch {
+                if let run { operations.history.interrupt(run.id, holding: request?.hold != nil) }
+                throw error
+            }
         } catch let error as RemoteOperations.SubmissionHoldEnded {
             try await reply(.refused(error.localizedDescription))
         }
@@ -1335,7 +1333,7 @@ extension HostSettingsModel {
 
     private func dispatch(
         _ operation: RemoteOperation, from dashboard: HostPairing.ID, pending request: RemoteOperations.Pending?,
-        includingManagedMacs: Bool, allowRuntimeDownload: Bool,
+        historyID: HostRun.ID?, includingManagedMacs: Bool, allowRuntimeDownload: Bool,
         next: @escaping @Sendable () async throws -> HostLinkRequest,
         reply: @escaping @Sendable (HostLinkReply) async throws -> Void
     ) async throws {
@@ -1383,7 +1381,13 @@ extension HostSettingsModel {
                     try await RemoteOperations.forward(
                         routed, to: mac, at: endpoint, allowRuntimeDownload: allowRuntimeDownload,
                         hold: request?.peers[mac.id], accept: { answer in
-                            do { try await self.operations.sendAcceptance(answer, for: request, reply: reply) }
+                            do {
+                                try await self.operations.sendAcceptance(answer, for: request, reply: reply)
+                                // An absent name tells the dashboard not to wait for a start announcement.
+                                if let historyID, case .operation(.accepted(_, _, nil, _)) = answer {
+                                    self.operations.history.setLegacyRunner(mac.name, for: historyID)
+                                }
+                            }
                             catch {
                                 // This worker has already accepted. Retain the other waiters for the next attempt.
                                 self.operations.releaseSubmission(request, on: mac.id)

@@ -26,6 +26,12 @@ The dashboard sends tracked edits and unignored new files, including submodule c
 
 A direct build or test on a runner has no Git metadata. If a build script reads a revision from an environment variable, supply it from the dashboard with `--environment "BUILD_REVISION=$(git rev-parse HEAD)"`. Use `--setting NAME=VALUE` for an Xcode build setting.
 
+### Find a run
+
+Open **Runs** on any dashboard paired to the host, or run `xcode-runner host runs`. Add `--json` to read the timestamps, exit code and submission ID in a script.
+
+The managing host keeps active runs and the latest 200 completed submissions in its own run history. It records the project, scheme or workflow, submitting Mac, runner, status and timing. Logs, result bundles, environment values and command lines stay out of the shared history. Jobs still in progress when the host restarts appear as interrupted. Local jobs and GitHub Actions have separate execution paths.
+
 ### Run locally
 
 Add `--local` to use Xcode on the current Mac. To reuse compiled tests, run `build-for-testing` and `test-without-building` locally with the same `--derived-data` directory. A test run removes DerivedData it created and keeps the log and result bundle.
