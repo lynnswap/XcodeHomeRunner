@@ -1173,10 +1173,10 @@ struct HostPairingTests {
         let resumed = try VMStorage(initial: source, record: record)
         #expect(resumed.directory.path == source.path)
         let interrupted = root.appending(path: "interrupted.json")
-        await resumed.moveIfNeeded { (copy: URL) async throws in
+        await resumed.moveIfNeeded { (copy: URL, _: FileHandle) async throws in
             try files.copyItem(at: record, to: interrupted)
             #expect(resumed.directory.path == source.path)
-            #expect(try files.contentsOfDirectory(atPath: copy.path).sorted() == template.sorted())
+            #expect(try files.contentsOfDirectory(atPath: copy.path).sorted() == (template + ["VM.lock"]).sorted())
             for name in template {
                 #expect(try Data(contentsOf: copy.appending(path: name)) == Data(name.utf8))
             }
@@ -1184,14 +1184,23 @@ struct HostPairingTests {
         #expect(resumed.status(volumes: nil).error == nil)
         #expect(resumed.directory.path == destination.path)
         #expect(try Data(contentsOf: source.appending(path: "System.asif")) == Data("System.asif".utf8))
+        let locked = root.appending(path: "locked.json")
+        try files.copyItem(at: interrupted, to: locked)
+        let maintenance = try VMStorage.lock(destination)
+        let blocked = try VMStorage(initial: source, record: locked)
+        await blocked.moveIfNeeded { _, _ in Issue.record("A locked template was replaced.") }
+        #expect(blocked.directory.path == source.path)
+        #expect(try Data(contentsOf: destination.appending(path: "System.asif")) == Data("System.asif".utf8))
+        #expect(throws: HostSettingsError.self) { _ = try VMStorage.lock(destination) }
+        try maintenance.close()
         let recovery = try VMStorage(initial: source, record: interrupted)
         try Data("partial".utf8).write(to: destination.appending(path: "System.asif"), options: .atomic)
-        await recovery.moveIfNeeded { (copy: URL) async throws in
+        await recovery.moveIfNeeded { (copy: URL, _: FileHandle) async throws in
             #expect(try Data(contentsOf: copy.appending(path: "System.asif")) == Data("System.asif".utf8))
         }
         #expect(recovery.directory.path == destination.path)
         try resumed.request(root.appending(path: "Failed").path)
-        await resumed.moveIfNeeded { _ in throw HostSettingsError("Verification failed.") }
+        await resumed.moveIfNeeded { _, _ in throw HostSettingsError("Verification failed.") }
         let restarted = try VMStorage(initial: source, record: record)
         #expect(restarted.directory.path == destination.path)
         #expect(restarted.pending == nil)

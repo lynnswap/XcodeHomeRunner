@@ -19,15 +19,12 @@ import XcodeRunnerHostSupport
     private var current: URL { root.appending(path: ".xhr-transient-vm") }
     private let files = FileManager.default
 
-    init(root: URL) throws {
+    init(root: URL, holding imageLock: FileHandle? = nil) throws {
         self.root = root
         system = root.appending(path: "System.asif")
         cache = root.appending(path: "Cache.asif")
         auxiliary = root.appending(path: "AuxiliaryStorage")
-        let fd = open(root.appending(path: "VM.lock").path(percentEncoded: false), O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
-        guard fd >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
-        lock = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { throw HostSettingsError("This VM image is already in use.") }
+        lock = try imageLock ?? VMStorage.lock(root)
     }
 
     func install(from restore: URL) async throws {

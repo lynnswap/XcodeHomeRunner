@@ -74,6 +74,12 @@ extension VMImage {
         var image = try VMImage(root: storage.directory)
         let timeline = GitHubJobTimeline(logsDirectory: installation.logsDirectory)
         let name = "xhr-public-\(manager.id.uuidString.lowercased())"
+        // Session recovery follows the scale set across moves, even if a restart interrupted a drain.
+        let sessionFile = installation.hostRoot.appending(path: "\(name)-\(repositoryID).json")
+        let legacySession = image.root.appending(path: "Session-\(repositoryID).json")
+        if !FileManager.default.fileExists(atPath: sessionFile.path), FileManager.default.fileExists(atPath: legacySession.path) {
+            try FileManager.default.moveItem(at: legacySession, to: sessionFile)
+        }
         let request: @MainActor @Sendable (GitHubRunnerAccess) async throws -> HostLinkReply = { access in
             // Pause gates acquisition. An acquired job still needs authorization for dispatch and cleanup.
             try Task.checkCancellation()
@@ -138,8 +144,8 @@ extension VMImage {
             while !Task.isCancelled {
                 if storage.pending != nil {
                     var candidate: VMImage?
-                    await storage.moveIfNeeded { url in
-                        let copy = try VMImage(root: url)
+                    await storage.moveIfNeeded { url, lock in
+                        let copy = try VMImage(root: url, holding: lock)
                         try await copy.verify()
                         candidate = copy
                     }
@@ -164,7 +170,7 @@ extension VMImage {
                             let grant = try await renew()
                             let set = try await GitHubRunnerScaleSet.connect(
                                 grant: grant, name: name, labels: ["self-hosted", "macOS", "ARM64", PublicRunnerStatus.label],
-                                owner: name, sessionFile: root.appending(path: "Session-\(repositoryID).json"), renewGrant: renew, serviceOwned: true
+                                owner: name, sessionFile: sessionFile, renewGrant: renew, serviceOwned: true
                             )
                             activeSet = set
                             let trace = GitHubJobTimeline.Context(timeline: timeline, repositoryID: repositoryID, workload: .macOS,

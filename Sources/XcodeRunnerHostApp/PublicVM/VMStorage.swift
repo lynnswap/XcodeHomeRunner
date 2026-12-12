@@ -6,6 +6,14 @@ import XcodeRunnerHostSupport
 /// The service command identifies the installation. The selected disks can move independently of it.
 @MainActor @Observable
 final class VMStorage {
+    static func lock(_ root: URL) throws -> FileHandle {
+        let fd = open(root.appending(path: "VM.lock").path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+        let lock = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { throw HostSettingsError("This VM image is already in use.") }
+        return lock
+    }
+
     private struct Location: Codable, Equatable, Sendable {
         let directory: URL
         let volume: String
@@ -103,10 +111,12 @@ final class VMStorage {
     }
 
     /// Called once every listener has closed its session and discarded its overlays.
-    func moveIfNeeded(verify: (URL) async throws -> Void) async {
+    func moveIfNeeded(verify: (URL, FileHandle) async throws -> Void) async {
         guard let target = selection.pending, !isCopying else { return }
         isCopying = true
         defer { isCopying = false }
+        var imageLock: FileHandle?
+        defer { withExtendedLifetime(imageLock) {} }
         var created: FileHandle?
         let destination = target.directory
         func checkCopy() throws {
@@ -132,18 +142,23 @@ final class VMStorage {
             guard fstat(fd, &attributes) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
             if let inode = selection.copyInode {
                 guard inode == attributes.st_ino else { throw HostSettingsError("The incomplete copy was replaced.") }
+            }
+            let lock = try Self.lock(destination)
+            imageLock = lock
+            created = handle
+            try checkCopy()
+            if selection.copyInode != nil {
                 // Only this volume and APFS file ID belong to the interrupted request.
                 for name in Self.template {
                     if unlinkat(fd, name, 0) != 0, errno != ENOENT { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
                 }
             }
-            created = handle
             var copying = selection
             copying.copyInode = attributes.st_ino
             try save(copying)
             try await Self.copyTemplate(from: directory, to: fd)
             try checkCopy()
-            try await verify(destination)
+            try await verify(destination, lock)
             try Task.checkCancellation()
             try checkCopy()
             try save(Selection(active: target))
