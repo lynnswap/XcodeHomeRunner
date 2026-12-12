@@ -564,7 +564,8 @@ struct HostPairingTests {
         await host.managedMacs.shutDown()
     }
 
-    @Test func theManagingHostRegistersAndRemovesRunnersOnAPairedMac() async throws {
+    @Test(arguments: [false, true])
+    func theManagingHostRegistersAndRemovesRunnersOnAPairedMac(switchesToVM: Bool) async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let repository = GitHubRepository(id: 1, fullName: "owner/Project", isPrivate: true, visibility: "private")
@@ -616,6 +617,10 @@ struct HostPairingTests {
             .init(path: "/actions/runner-registration", body: #"{"url":"https://actions.invalid/","token":"service-token"}"#),
             .init(path: "/_apis/runtime/runnerscalesets", body: #"{"value":[]}"#),
         ]
+        let publicListing: [GitHubTestTransport.Reply] = [
+            listing[0],
+            .init(path: "/user/installations/10/repositories", body: #"{"repositories":[{"id":1,"full_name":"owner/Project","private":false,"visibility":"public"}]}"#),
+        ]
         let transport = GitHubTestTransport(listing + [
             // Selecting the repository leaves this Mac's runner and registers one on the managed Mac.
         ] + listing + [
@@ -628,12 +633,12 @@ struct HostPairingTests {
             .init(path: "/repositories/1/actions/permissions/fork-pr-workflows-private-repos", body: #"{"run_workflows_from_fork_pull_requests":false}"#),
             .init(path: "/repositories/1/actions/runners/registration-token", body: #"{"token":"registration-token"}"#),
             bothRunners,
-        ] + listing + [
-            // Unlinking removes this Mac's runner while the managed Mac does not answer.
+        ] + (switchesToVM ? publicListing : listing) + [
+            // Unlinking or making the repository public retires the manager's runner first.
             bothRunners, bothRunners,
         ] + scaleSetLookup + [
             .init(path: "/repos/owner/Project/actions/runners/1", body: "", status: 204),
-        ] + listing + [
+        ] + (switchesToVM ? publicListing : []) + listing + [
             // The next synchronization reads the managed Mac again and removes its runner.
             runners([(2, newRunner)]), runners([(2, newRunner)]), runners([(2, newRunner)]), runners([(2, newRunner)]),
         ] + scaleSetLookup + [
@@ -671,8 +676,15 @@ struct HostPairingTests {
         #expect(try await managed.github.updateRepositorySelection([repository.id])?.contains("Manager registers this Mac's runners") == true)
 
         await managed.management.shutDown()
+        if switchesToVM {
+            macs.settings(of: mac.id)?.show(publicVM: .init(repositoryID: repository.id, repository: repository.fullName, state: .waitingForJob))
+            await manager.github.synchronize()
+            #expect(manager.github.runnerStatuses.first?.isUnlinked == true)
+            #expect(manager.github.runnerStatuses.first?.errorMessage?.contains("Managed") == true)
+        }
         let unlinkMessage = try await manager.github.updateRepositorySelection([])
-        #expect(unlinkMessage?.contains("Managed: The Mac could not be reached") == true)
+        let problem = switchesToVM ? "The public VM service" : "The Mac could not be reached"
+        #expect(unlinkMessage?.contains("Managed: \(problem)") == true)
         #expect(try RunnerDirectory(url: existing).isRemoved())
         #expect(try !RunnerDirectory(url: newRunnerFolder).isRemoved())
         let record = installation.hostRoot.appending(path: "github-host.json")
@@ -688,7 +700,7 @@ struct HostPairingTests {
         #expect(try RunnerDirectory(url: newRunnerFolder).isRemoved())
         #expect(manager.github.runnerStatuses.isEmpty)
         #expect(try GitHubHostConfiguration.load(from: record).unlinkedRepositories.isEmpty)
-        #expect(await transport.requests.count == 25 + 2 * scaleSetLookup.count)
+        #expect(await transport.requests.count == 25 + 2 * scaleSetLookup.count + (switchesToVM ? publicListing.count : 0))
 
         await managed.management.shutDown()
         await macs.shutDown()
@@ -1136,6 +1148,124 @@ struct HostPairingTests {
         #expect(macs.isDiscovering)
         await relay.shutDown()
         #expect(!macs.isDiscovering)
+    }
+
+    @Test func publicVMReportsReachBothSidebarsWithoutOfferingNativeSlots() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let repository = GitHubRepository(id: 7, fullName: "owner/Project", isPrivate: false, visibility: "public")
+        let installation = HostInstallation(homeDirectory: root.appending(path: "Home"))
+        try GitHubHostConfiguration(repositories: [repository]).save(to: installation.hostRoot.appending(path: "github-host.json"))
+        let host = managedMac(named: "Host", at: root)
+        let runner = managedMac(named: "Runner", at: root.appending(path: "Runner"))
+        defer {
+            await runner.management.shutDown()
+            await host.management.shutDown()
+            await host.managedMacs.shutDown()
+        }
+        let mac = try await pair(host.managedMacs, with: runner.management)
+        let dashboard = PairedMacs(store: MemorySecretStore(), name: "Dashboard", role: .dashboard, browses: false)
+        let shown = try await pair(dashboard, with: host.management)
+        try await waitUntil { host.management.ports[shown.id] != nil && runner.management.managementPort != nil }
+        let hostEndpoint = try local(host.management.ports[shown.id])
+        let nativeEndpoint = try local(runner.management.managementPort)
+        let managed = dashboard.macsManaged(by: shown.id)
+        let model = DashboardWindowModel(pairing: dashboard, pane: .managedMac(mac.id))
+        let pane = MacPaneModel(macs: managed, id: mac.id, relay: (dashboard, shown.id), removed: {})
+        await dashboard.checkStatus(of: shown.id, at: hostEndpoint)
+        #expect(managed.runnerGroup(for: mac.id) == .unknown)
+        let restarted = ManagedMacsRelay().report(for: shown.id, on: host)
+        _ = await runner.answer(.saveRunnerLabels(["old"]))
+        await host.managedMacs.checkStatus(of: mac.id, at: nativeEndpoint)
+        await dashboard.checkStatus(of: shown.id, at: hostEndpoint)
+        #expect(pane.draft?.runnerLabels == "old")
+        let native = try #require(pane.report)
+        var slowPoll = host.managedMacsRelay.report(for: shown.id, on: host)
+        let priorCapacity = await host.managedMacs.readRunnerSlots()
+        slowPoll.runnerMacs = [try #require(slowPoll.runnerMacs?.first)] + priorCapacity
+        await dashboard.checkStatus(of: shown.id, at: hostEndpoint)
+        model.pane = .runners
+        try model.showRunners(slowPoll, on: shown.id)
+        #expect(model.inventory(for: shown.id)?.last == priorCapacity.last)
+        model.pane = .settings(.managedMac(mac.id))
+
+        // The VM service uses only the outbound pairing. It never advertises a native host.
+        let (server, endpoint) = try await listener(key: mac.pairing.symmetricKey, identity: mac.id.uuidString) {
+            request, reply, next in
+            try await host.managedMacs.answerPackageRequest(request, from: mac.pairing, reply: reply, next: next)
+        }
+        defer { server.cancel() }
+        for state in [RunnerServiceState.preparingVM, .waitingForJob, .startingJob, .running] {
+            guard case .completed = try await HostLink.send(.publicRunner(repositoryID: repository.id, state: state),
+                to: endpoint, key: mac.pairing.symmetricKey, identity: mac.id.uuidString) else {
+                Issue.record("The manager did not accept the VM report.")
+                return
+            }
+            await dashboard.checkStatus(of: shown.id, at: hostEndpoint)
+            #expect(model.sidebarGroups.compactMap(\.title) == ["Private Runners", "Public Runners"])
+            #expect(model.sidebarGroups.last?.rows.first?.subtitle == state.rawValue)
+            #expect(model.shownPane == .settings(.managedMac(mac.id)))
+            #expect(pane.publicVM?.repository == repository.fullName)
+            #expect(pane.publicVM?.state == state)
+            #expect(pane.report == nil && !pane.showsSave && !pane.canRemove)
+        }
+        let hostModel = HostWindowModel(settings: host)
+        #expect(hostModel.sidebarGroups.last?.title == "Public Runners")
+        #expect(hostModel.sidebarGroups.last?.rows.map(\.title) == [mac.name])
+        #expect(host.managedMacs.nativeMacs.isEmpty)
+        guard case .macs(let inventory) = try await dashboard.dashboardReply(.macs(.listRunners), from: shown) else {
+            Issue.record("The dashboard could not read the VM inventory.")
+            return
+        }
+        model.pane = .runners
+        // Dashboards that predate VM status use this field to decide whether native settings are editable.
+        #expect(inventory.macs.first?.status != .online)
+        #expect(pane.connection?.status == .online)
+        try model.showRunners(slowPoll, on: shown.id)
+        #expect(model.inventory(for: shown.id)?.last?.publicVM == pane.publicVM)
+        try model.showRunners(inventory, on: shown.id)
+        let status = try #require(inventory.runnerMacs?.last)
+        #expect(status.publicVM == pane.publicVM)
+        #expect(status.slots.available == 0 && status.slots.workloads == nil)
+        #expect(HostControl.Runners.summary(status).contains(repository.fullName))
+
+        let settings = try #require(host.managedMacs.settings(of: mac.id))
+        // A native save and slot read that finished late cannot undo the switch.
+        settings.show(native)
+        #expect(settings.publicVM == pane.publicVM)
+        #expect(status.withNativeCapacity(from: priorCapacity) == status)
+        settings.show(publicVM: pane.publicVM, expiresAfter: .zero)
+        try await waitUntil { settings.publicVM?.state == .offline }
+        await dashboard.checkStatus(of: shown.id, at: hostEndpoint)
+        #expect(pane.publicVM?.state == .offline)
+        #expect(model.sidebarGroups.last?.title == "Public Runners")
+        #expect(model.sidebarGroups.last?.rows.first?.subtitle == "Offline")
+
+        let unavailable = try await listener(key: mac.pairing.symmetricKey, identity: mac.id.uuidString) { _, reply, _ in
+            try await reply(.refused("Native service unavailable"))
+        }
+        defer { unavailable.task.cancel() }
+        await host.managedMacs.checkStatus(of: mac.id, at: unavailable.endpoint)
+        await dashboard.checkStatus(of: shown.id, at: hostEndpoint)
+        #expect(pane.publicVM?.state == .offline)
+        #expect(pane.connection?.status == .unreachable("Native service unavailable"))
+
+        // A restarted manager has no service report until the first heartbeat or native read.
+        managed.show(restarted)
+        #expect(managed.runnerGroup(for: mac.id) == .unknown)
+        #expect(pane.report == nil && pane.publicVM == nil)
+
+        _ = await runner.answer(.saveRunnerLabels(["new"]))
+        await host.managedMacs.checkStatus(of: mac.id, at: nativeEndpoint)
+        await dashboard.checkStatus(of: shown.id, at: hostEndpoint)
+        try model.showRunners(inventory, on: shown.id)
+        #expect(model.inventory(for: shown.id)?.last?.publicVM == nil)
+        #expect(pane.draft?.runnerLabels == "new")
+        #expect(!pane.hasEdits)
+        #expect(model.sidebarGroups.compactMap(\.title) == ["Private Runners"])
+        #expect(model.sidebarGroups.last?.rows.map(\.title) == [shown.name, mac.name])
+        #expect(pane.publicVM == nil && pane.report != nil && pane.showsSave)
+        #expect(host.managedMacs.nativeMacs == [mac])
     }
 
     @Test func aDashboardReachesAHostsMacsThroughTheHost() async throws {

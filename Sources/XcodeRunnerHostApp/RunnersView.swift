@@ -15,27 +15,16 @@ struct RunnersView: View {
             }
             if let inventory = model.inventory(for: host.id) {
                 Form {
-                    ForEach(inventory) { mac in
-                        Section {
-                            LabeledContent {
-                                Text(mac.slots.summary).foregroundStyle(.secondary)
-                            } label: {
-                                Label(mac.name, systemImage: "desktopcomputer").font(.headline)
-                            }
-                            if let workloads = mac.slots.workloads {
-                                ForEach(workloads) { work in
-                                    LabeledContent(work.name) {
-                                        Text(work.summary).monospacedDigit()
-                                            .foregroundStyle(work.limit == 0 ? .secondary : .primary)
-                                    }
+                    let managed = pairing.macsManaged(by: host.id)
+                    let groups = Dictionary(grouping: inventory) { managed.runnerGroup(for: $0.id) }
+                    ForEach(RunnerGroup.allCases, id: \.self) { group in
+                        if let runners = groups[group] {
+                            ForEach(runners) { mac in
+                                Section {
+                                    runnerRows(mac)
+                                } header: {
+                                    if mac.id == runners.first?.id { Text(group.rawValue) }
                                 }
-                            } else if let limit = mac.slots.limit, let active = mac.slots.active, let waiting = mac.slots.waiting {
-                                LabeledContent("Jobs") {
-                                    Text("\(active) of \(limit) in use · \(waiting) waiting").monospacedDigit()
-                                }
-                            }
-                            Button("Runner Settings…", systemImage: "slider.horizontal.3") {
-                                model.pane = .settings(mac.id.map(HostPane.managedMac) ?? .mac)
                             }
                         }
                     }
@@ -56,11 +45,8 @@ struct RunnersView: View {
                 do {
                     let answer = try await pairing.dashboardReply(.macs(.listRunners), from: host)
                     try Task.checkCancellation()
-                    guard case .macs(let report) = answer, let macs = report.runnerMacs else {
-                        throw HostSettingsError("Update XcodeHomeRunner on the host to read runner availability.")
-                    }
-                    pairing.macsManaged(by: host.id).show(report)
-                    model.runnerInventory = (host.id, macs)
+                    guard case .macs(let report) = answer else { throw HostLinkError.unexpectedReply }
+                    try model.showRunners(report, on: host.id)
                     notice = report.message
                 } catch {
                     guard !Task.isCancelled else { return }
@@ -69,6 +55,32 @@ struct RunnersView: View {
                 }
                 do { try await Task.sleep(for: PairedMacs.settingsInterval) } catch { return }
             }
+        }
+    }
+
+    @ViewBuilder private func runnerRows(_ mac: RunnerMacStatus) -> some View {
+        LabeledContent {
+            Text(mac.slots.summary).foregroundStyle(.secondary)
+        } label: {
+            Label(mac.name, systemImage: "desktopcomputer").font(.headline)
+        }
+        if let vm = mac.publicVM {
+            LabeledContent("Repository", value: vm.repositoryTitle)
+        } else if let workloads = mac.slots.workloads {
+            ForEach(workloads) { work in
+                LabeledContent(work.name) {
+                    Text(work.summary).monospacedDigit()
+                        .foregroundStyle(work.limit == 0 ? .secondary : .primary)
+                }
+            }
+        } else if let limit = mac.slots.limit, let active = mac.slots.active, let waiting = mac.slots.waiting {
+            LabeledContent("Jobs") {
+                Text("\(active) of \(limit) in use · \(waiting) waiting").monospacedDigit()
+            }
+        }
+        Button(mac.publicVM == nil ? "Runner Settings…" : "Runner Details…",
+               systemImage: mac.publicVM == nil ? "slider.horizontal.3" : "info.circle") {
+            model.pane = .settings(mac.id.map(HostPane.managedMac) ?? .mac)
         }
     }
 }

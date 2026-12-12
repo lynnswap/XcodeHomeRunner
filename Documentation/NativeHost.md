@@ -159,7 +159,9 @@ For a build inside a public workflow, pass `--compilation-cache "$XCODE_RUNNER_P
 
 ## Manage a runner
 
-Open **Runners** on the dashboard to see available slots and waiting jobs for each Mac. A disabled queue has a limit of zero. Choose **Runner Settings…** on that Mac to change its Xcode, storage, labels or job limits. To run your first macOS build, give **macOS builds and tests** at least one slot and save the change. Set shared **Build Settings** and **Environment Variables** on the managing host. Hosted `xcode-runner` commands use these defaults. Override them with `--setting` or `--environment`. Use `--developer-directory` or `DEVELOPER_DIR` to override the runner’s Xcode for a job.
+Open **Runners** on the dashboard. **Public Runners** shows the repository and VM status for each dedicated Mac running `host vm serve`. Select a Mac to see its workflow label. The Mac stays in this group as **Offline** if the host stops receiving updates. **Other Runners** lists Macs whose service the host has yet to identify.
+
+**Private Runners** shows available slots and waiting jobs for native builds, tests and private Actions jobs. A disabled queue has a limit of zero. Choose **Runner Settings…** on that Mac to change its Xcode, storage, labels or job limits. To run your first macOS build, give **macOS builds and tests** at least one slot and save the change. Set shared **Build Settings** and **Environment Variables** on the managing host. Hosted `xcode-runner` commands use these defaults. Override them with `--setting` or `--environment`. Use `--developer-directory` or `DEVELOPER_DIR` to override the runner’s Xcode for a job.
 
 Use `host runners --text` for a workload summary. The default `host runners` output is JSON with names, IDs, free slots and workload counts when the runner reports them. Use `"$runner" host status --mac NAME` for one managed runner, or omit `--mac` for the paired host. Use `--local` for the service on the current Mac.
 

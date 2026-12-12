@@ -30,15 +30,31 @@ struct MacPaneView: View {
             ContentUnavailableView("This Mac was removed", systemImage: "desktopcomputer")
         } else {
             Form {
-                if model.report?.resourceSample != nil {
-                    RunnerResourceGraphs(history: model.resourceHistory)
-                        .task(id: model.report?.supportsActivityHistory) { await model.watchActivity() }
-                }
-                OverviewSection(model: model)
-                if let report = model.report, let draft = model.draft {
-                    SimulatorsSection(model: model, report: report, draft: draft)
-                    XcodeSection(model: model, report: report, draft: draft)
-                    StorageSection(model: model, report: report, draft: draft)
+                if let vm = model.publicVM {
+                    Section("Public Runner") {
+                        LabeledContent("Status", value: vm.state.rawValue)
+                        if let connection = model.connection {
+                            if vm.state == .offline, connection.status != .notFound {
+                                MacConnectionRows(connection: connection)
+                            } else if let message = connection.message {
+                                ErrorText(message)
+                            }
+                        }
+                        LabeledContent("Repository") { Text(vm.repositoryTitle).textSelection(.enabled) }
+                        LabeledContent("Environment", value: "Single-use macOS VM")
+                        LabeledContent("Runner label") { Text(PublicRunnerStatus.label).textSelection(.enabled) }
+                    }
+                } else {
+                    if model.report?.resourceSample != nil {
+                        RunnerResourceGraphs(history: model.resourceHistory)
+                            .task(id: model.report?.supportsActivityHistory) { await model.watchActivity() }
+                    }
+                    OverviewSection(model: model)
+                    if let report = model.report, let draft = model.draft {
+                        SimulatorsSection(model: model, report: report, draft: draft)
+                        XcodeSection(model: model, report: report, draft: draft)
+                        StorageSection(model: model, report: report, draft: draft)
+                    }
                 }
                 if model.canRemove, let mac = model.listedMac { RemovalSection(model: model, mac: mac) }
             }
@@ -54,7 +70,7 @@ private struct OverviewSection: View {
     let model: MacPaneModel
 
     var body: some View {
-        Section("Overview") {
+        Section(model.report == nil ? "Overview" : "Private Runner") {
             if let connection = model.connection { MacConnectionRows(connection: connection) }
             if let report = model.report, let draft = model.draft {
                 @Bindable var draft = draft

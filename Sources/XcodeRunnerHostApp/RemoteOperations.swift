@@ -1364,7 +1364,7 @@ extension HostSettingsModel {
         } else {
             cacheRepositoryID = await github.compilationCacheRepositoryID(for: operation.githubRepository)
         }
-        let peers = includingManagedMacs ? managedMacs.macs : []
+        let peers = includingManagedMacs ? managedMacs.nativeMacs : []
         operations.forgetRemovedPeers(request, keeping: peers)
         for runner in operations.runnerOrder(for: request, peers: peers) {
             try request?.checkWaiting()

@@ -130,10 +130,35 @@ struct RunnerSlots: Codable, Equatable, Sendable {
 
 }
 
+/// A dedicated public service reports over its pairing. It has no native job slots or editable host settings.
+struct PublicRunnerStatus: Codable, Equatable, Sendable {
+    static let label = "xcode-runnerkit-public"
+
+    let repositoryID: Int
+    let repository: String?
+    var state: RunnerServiceState
+
+    var repositoryTitle: String { repository ?? "Repository \(repositoryID)" }
+}
+
+extension RunnerServiceState {
+    static let preparingVM = Self(rawValue: "Preparing VM")
+    static let waitingForJob = Self(rawValue: "Waiting for a job")
+    static let startingJob = Self(rawValue: "Starting job")
+    static let offline = Self(rawValue: "Offline")
+}
+
 struct RunnerMacStatus: Codable, Equatable, Identifiable, Sendable {
     var id: HostPairing.ID? = nil
     let name: String
     let slots: RunnerSlots
+    var publicVM: PublicRunnerStatus?
+
+    /// Polling supplies only native capacity. Pairings and VM state can change while the poll is in flight.
+    func withNativeCapacity(from poll: [RunnerMacStatus]) -> Self {
+        guard publicVM == nil else { return self }
+        return poll.first { $0.id == id && $0.publicVM == nil } ?? self
+    }
 }
 
 /// The Macs that a host manages, as its own window lists them and as it sends them to a dashboard.
@@ -153,7 +178,7 @@ struct ManagedMacsReport: Codable, Equatable, Sendable {
     /// a read can be older than the answer to a change that was sent before it.
     let revision: Int
     let macs: [Mac]
-    /// Execution candidates, starting with the host itself. Older hosts only reported their pairings.
+    /// Native capacity and public VM status, starting with the host. Older hosts only reported their pairings.
     var runnerMacs: [RunnerMacStatus]?
     let message: String?
     /// Whether the host can pair with another Mac. A host that another Mac manages cannot.
@@ -205,7 +230,7 @@ final class ManagedMacsRelay {
             macs: macs.macs.map { mac in
                 let settings = macs.settings(of: mac.id)
                 return .init(
-                    id: mac.id, name: mac.name, status: macs.status(of: mac.id), settings: settings?.report, readAt: settings?.readAt
+                    id: mac.id, name: mac.name, status: macs.nativeStatus(of: mac.id), settings: settings?.report, readAt: settings?.readAt
                 )
             },
             runnerMacs: [RunnerMacStatus(name: host.management.name, slots: host.runnerSlots)] + macs.listedMacs.map { macs.runnerStatus(of: $0) },
@@ -247,8 +272,9 @@ final class ManagedMacsRelay {
             case .listRunners:
                 async let peers = macs.readRunnerSlots()
                 let own = RunnerMacStatus(name: host.management.name, slots: await host.readRunnerSlots())
+                let slots = [own] + (await peers)
                 var inventory = report(for: dashboard, on: host)
-                inventory.runnerMacs = [own] + (await peers)
+                inventory.runnerMacs = inventory.runnerMacs?.map { $0.withNativeCapacity(from: slots) }
                 return (.macs(inventory), false)
             case .read(let refreshing):
                 if let refreshing { await macs.refresh(refreshing) }

@@ -28,6 +28,16 @@ struct SidebarRow: Equatable {
 struct SidebarGroup: Equatable {
     let title: String?
     let rows: [SidebarRow]
+
+    @MainActor static func runners(
+        host: SidebarRow, managed: any MacList, row: (ListedMac) -> SidebarRow
+    ) -> [SidebarGroup] {
+        let groups = Dictionary(grouping: managed.listedMacs) { managed.runnerGroup(for: $0.id) }
+        return RunnerGroup.allCases.compactMap { group in
+            let rows = (group == .privateRunners ? [host] : []) + (groups[group] ?? []).map(row)
+            return rows.isEmpty ? nil : SidebarGroup(title: group.rawValue, rows: rows)
+        }
+    }
 }
 
 /// The sidebar of a window: an outline of the panes that the window can show, under headings that stay at the top
@@ -104,7 +114,8 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
     private func show(_ groups: [SidebarGroup]) {
         let rows = groups.flatMap(\.rows)
         let shownRows = shownGroups?.flatMap(\.rows) ?? []
-        guard groups.map(\.title) == shownGroups?.map(\.title), rows.map(\.pane) == shownRows.map(\.pane) else {
+        guard groups.map(\.title) == shownGroups?.map(\.title), groups.map(\.rows.count) == shownGroups?.map(\.rows.count),
+              rows.map(\.pane) == shownRows.map(\.pane) else {
             nodes = groups.flatMap { group in
                 let rows = group.rows.map { Node(row: $0) }
                 return group.title.map { [Node(heading: $0, children: rows)] } ?? rows

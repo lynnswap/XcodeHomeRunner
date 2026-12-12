@@ -18,6 +18,7 @@ protocol PaneWindowModel: AnyObject, Observable {
 /// What a pane saves when the person chooses Save in the window's toolbar: the values that were edited in it.
 @MainActor
 protocol PaneSaving: AnyObject, Observable {
+    var showsSave: Bool { get }
     /// Whether the pane has a value to save now: an edited one, or one whose last save failed.
     var canSave: Bool { get }
     /// Completed and total writes for the current save, or nil while idle.
@@ -31,6 +32,7 @@ protocol PaneSaving: AnyObject, Observable {
 }
 
 extension PaneSaving {
+    var showsSave: Bool { true }
     var isSaving: Bool { saveProgress != nil }
 }
 
@@ -149,21 +151,22 @@ class PaneSplitViewController: NSSplitViewController, NSToolbarDelegate, NSMenuI
     /// Tints the toolbar's Save while the shown pane has a value to save and shows Revert while it has edits, then
     /// waits for either to change.
     private func updateSaveItemStyle() {
-        saveItem.isHidden = saving == nil
         guard let saving else {
+            saveItem.isHidden = true
             saveItem.style = .plain
             revertItem.isHidden = true
             return
         }
         let watched = ObjectIdentifier(saving)
-        let (canSave, canRevert) = withObservationTracking {
-            (saving.canSave, saving.hasEdits && !saving.isSaving)
+        let (showsSave, canSave, canRevert) = withObservationTracking {
+            (saving.showsSave, saving.canSave, saving.hasEdits && !saving.isSaving)
         } onChange: { [weak self] in
             Task { @MainActor in
                 // A pane that was replaced since is no longer watched.
                 if let self, self.saving.map(ObjectIdentifier.init) == watched { self.updateSaveItemStyle() }
             }
         }
+        saveItem.isHidden = !showsSave
         saveItem.isEnabled = canSave
         saveItem.style = canSave ? .prominent : .plain
         revertItem.isHidden = !canRevert

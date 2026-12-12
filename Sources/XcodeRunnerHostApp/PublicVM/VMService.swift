@@ -34,16 +34,30 @@ extension VMImage {
             return grant
         }
 
+        // Status is independent of admission. Losing a dashboard update must not abort a running job.
+        var state: RunnerServiceState = .preparingVM
+        weak var worker: VMListener?
+        let updates = Task {
+            while !Task.isCancelled {
+                let current = state == .startingJob && worker?.workerStarted == true ? .running : state
+                _ = try? await manager.sendToManager(.publicRunner(repositoryID: repositoryID, state: current))
+                do { try await Task.sleep(for: PairedMacs.settingsInterval) } catch { return }
+            }
+        }
+        defer { updates.cancel() }
+
         var activeSet: GitHubRunnerScaleSet?
         try await Self.withCleanup {
             while !Task.isCancelled && !installation.isPaused() {
                 try await withGuest { wire, listener in
+                    worker = listener
+                    defer { state = .preparingVM }
                     var dispatched = false
                     // GitHub may withdraw an offer before acquisition. Nothing has entered the guest in that case.
                     while !dispatched && !Task.isCancelled && !installation.isPaused() && wire.isWaiting {
                         let grant = try await renew()
                         let set = try await GitHubRunnerScaleSet.connect(
-                            grant: grant, name: name, labels: ["self-hosted", "macOS", "ARM64", "xcode-runnerkit-public"],
+                            grant: grant, name: name, labels: ["self-hosted", "macOS", "ARM64", PublicRunnerStatus.label],
                             owner: name, sessionFile: root.appending(path: "Session-\(repositoryID).json"), renewGrant: renew, serviceOwned: true
                         )
                         activeSet = set
@@ -51,6 +65,7 @@ extension VMImage {
                                                               listener: .init(name: name))
                         try await Self.withCleanup {
                             print("Waiting for one public job in \(grant.repository).")
+                            state = .waitingForJob
                             try await set.listen(
                                 pool: pool, trace: trace, hasCapacity: { !installation.isPaused() && wire.isWaiting },
                                 isolatedGuest: true, workerIsRunning: { listener.workerStarted },
@@ -62,6 +77,8 @@ extension VMImage {
                                 begin: { try Task.checkCancellation() }, finish: {},
                                 run: { _, registered, launched in
                                     dispatched = true
+                                    state = .startingJob
+                                    defer { state = .preparingVM }
                                     try await Self.dispatchJob(on: wire, set: set, name: name, registered: registered, launched: launched,
                                                                retire: { try await listener.retire() }) {
                                         guard case .completed = try await request(.acceptPublicVMJob) else { throw HostLinkError.unexpectedReply }

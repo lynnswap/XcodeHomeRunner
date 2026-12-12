@@ -24,12 +24,19 @@ struct HostPairing: Codable, Equatable, Identifiable, Sendable {
     let key: Data
 
     var symmetricKey: SymmetricKey { SymmetricKey(data: key) }
+
+    func sendToManager(_ request: HostLinkRequest, timeout: Duration = HostLink.requestTimeout) async throws -> HostLinkReply {
+        let endpoint = NWEndpoint.service(name: PackageFetch.serviceName(id), type: HostLink.managementService,
+                                          domain: "local.", interface: nil)
+        return try await HostLink.send(request, to: endpoint, key: symmetricKey, identity: id.uuidString, timeout: timeout)
+    }
 }
 
 /// A request from a managing host or a dashboard to a Mac paired with it.
 enum HostLinkRequest: Codable, Sendable {
     case fetchPackage(PackageFetch)
     case runnerAdmission(repositoryID: Int, access: GitHubRunnerAccess)
+    case publicRunner(repositoryID: Int, state: RunnerServiceState)
     case packageData(Data)
     case packageEnd
     case actions(repository: Int, attempt: ActionAttempt?)
@@ -480,7 +487,7 @@ enum HostLink {
     /// - A new value in a reply or a report is optional.
     /// - A state that a report names is a type that keeps a raw value it does not know, as `HostState` does. Enums
     ///   that reports carry gain no cases.
-    static let version = 33
+    static let version = 34
     /// The oldest version whose messages this version reads. A Mac that runs an earlier one is shown as running
     /// another version, and the Macs do not pair. Versions before 7 answered only their own version.
     ///

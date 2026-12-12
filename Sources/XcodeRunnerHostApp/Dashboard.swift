@@ -3,6 +3,7 @@ import NavigationStackController
 import Observation
 import ServiceManagement
 import SwiftUI
+import XcodeRunnerHostSupport
 
 /// The app opened without a host: a menu bar item and a window that show the host paired with this Mac.
 ///
@@ -359,8 +360,18 @@ final class DashboardWindowModel: PaneWindowModel {
     fileprivate(set) var isNavigating = false
     var runnerInventory: (host: UUID, macs: [RunnerMacStatus])?
 
+    func showRunners(_ report: ManagedMacsReport, on host: UUID) throws {
+        guard let macs = report.runnerMacs else {
+            throw HostSettingsError("Update XcodeHomeRunner on the host to read runner availability.")
+        }
+        // Earlier hosts numbered the report before polling. A settings read can overtake the slot reply.
+        pairing.macsManaged(by: host).show(report)
+        runnerInventory = (host, macs.filter { $0.publicVM == nil })
+    }
+
     func inventory(for host: UUID) -> [RunnerMacStatus]? {
-        pane == .runners && runnerInventory?.host == host ? runnerInventory?.macs : nil
+        guard pane == .runners, let runnerInventory, runnerInventory.host == host else { return nil }
+        return pairing.macsManaged(by: host).runnerMacs?.map { $0.withNativeCapacity(from: runnerInventory.macs) }
     }
 
     init(pairing: PairedMacs, pane: HostPane? = nil) {
@@ -401,19 +412,20 @@ final class DashboardWindowModel: PaneWindowModel {
                         ?? .init(symbol: connection.systemImage, color: connection.tint)
                 ),
             ]),
-            SidebarGroup(title: "Runner Settings", rows: [
-                SidebarRow(pane: DashboardPane(host: host.id, pane: .settings(.mac)), title: host.name,
-                           subtitle: live?.first?.slots.activity ?? answer?.report.runnerActivityTitle ?? connection.title, icon: HostPane.mac.icon),
-            ] + managed.listedMacs.map { mac in
-                let status = answer == nil ? nil : managed.status(of: mac.id)
-                return SidebarRow(
-                    pane: DashboardPane(host: host.id, pane: .settings(.managedMac(mac.id))), title: mac.name,
-                    subtitle: live?.first(where: { $0.id == mac.id })?.slots.activity
-                        ?? (answer == nil ? connection.title : managed.runnerActivityTitle(of: mac)), icon: HostPane.mac.icon,
-                    status: status.map { .init(symbol: $0.systemImage, color: $0.tint) }
-                )
-            }),
-        ]
+        ] + SidebarGroup.runners(
+            host: SidebarRow(pane: DashboardPane(host: host.id, pane: .settings(.mac)), title: host.name,
+                             subtitle: live?.first?.slots.activity ?? answer?.report.runnerActivityTitle ?? connection.title,
+                             icon: HostPane.mac.icon),
+            managed: managed
+        ) { mac in
+            let status = answer == nil ? nil : managed.status(of: mac.id)
+            let activity = live?.first(where: { $0.id == mac.id })?.slots.activity ?? managed.runnerActivityTitle(of: mac)
+            return SidebarRow(
+                pane: DashboardPane(host: host.id, pane: .settings(.managedMac(mac.id))), title: mac.name,
+                subtitle: answer == nil ? connection.title : activity, icon: HostPane.mac.icon,
+                status: status.map { .init(symbol: $0.systemImage, color: $0.tint) }
+            )
+        }
     }
 
     var selectedPane: AnyHashable? { pairing.dashboardHost.map { AnyHashable(DashboardPane(host: $0.id, pane: shownPane)) } }

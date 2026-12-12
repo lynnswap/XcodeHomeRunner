@@ -566,6 +566,10 @@ final class GitHubHostSettings {
         of mac: PairedMac, in pairedMacs: PairedMacs,
         repositories: [GitHubRepository], unlinked: [GitHubRepository], token: String
     ) async throws -> [RepositoryRunnerStatus] {
+        if pairedMacs.settings(of: mac.id)?.publicVM != nil {
+            // A selected repository can still have a native registration from before it became public.
+            return Self.unreconciled([], unlinked: unlinked, problem: .failed("The public VM service cannot verify native runner removal."))
+        }
         // A Mac that does not answer keeps its runners until both sides are read again at the next synchronization.
         let report: HostSettingsReport
         do { report = try await pairedMacs.readSettings(of: mac.id) }
@@ -726,10 +730,7 @@ extension GitHubHostSettings {
     }
 
     static func requestAdmission(from manager: HostPairing, repositoryID: Int, access: GitHubRunnerAccess) async throws -> HostLinkReply {
-        let endpoint = NWEndpoint.service(name: PackageFetch.serviceName(manager.id), type: HostLink.managementService,
-                                          domain: "local.", interface: nil)
-        let reply = try await HostLink.send(.runnerAdmission(repositoryID: repositoryID, access: access),
-            to: endpoint, key: manager.symmetricKey, identity: manager.id.uuidString,
+        let reply = try await manager.sendToManager(.runnerAdmission(repositoryID: repositoryID, access: access),
             timeout: access == .connect || access == .connectPublicVM || access == .queuedJobs ? PairedMacs.changeTimeout : HostLink.requestTimeout)
         if case .refused(let reason) = reply { throw HostSettingsError(reason) }
         if case .queueReadPaused(let retryAfter) = reply {

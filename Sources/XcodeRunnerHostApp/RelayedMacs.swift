@@ -12,6 +12,7 @@ final class RelayedMacs: MacList {
     @ObservationIgnored private weak var hosts: PairedMacs?
     private let host: HostPairing.ID
     private var report: ManagedMacsReport?
+    var runnerMacs: [RunnerMacStatus]? { report?.runnerMacs }
     private var settings: [HostPairing.ID: PairedMacSettings] = [:]
     /// Why the host refused the last change, or why it did not confirm it.
     private var requestError: String?
@@ -42,7 +43,7 @@ final class RelayedMacs: MacList {
         return report?.codeConfirmation
     }
 
-    func status(of id: HostPairing.ID) -> PairedMacs.Status { report?.macs.first { $0.id == id }?.status ?? .notFound }
+    func nativeStatus(of id: HostPairing.ID) -> PairedMacs.Status { report?.macs.first { $0.id == id }?.status ?? .notFound }
     func settings(of id: HostPairing.ID) -> PairedMacSettings? { settings[id] }
 
     func runtimes(_ request: SimulatorRuntimeRequest, on id: HostPairing.ID) async throws -> SimulatorRuntimeReply {
@@ -64,8 +65,13 @@ final class RelayedMacs: MacList {
         for mac in report.macs {
             let settings = settings[mac.id] ?? PairedMacSettings()
             next[mac.id] = settings
-            // A change that is still being sent shows the settings that it saved.
-            if let read = mac.settings, let readAt = mac.readAt, !settings.isChanging { settings.show(read, readAt: readAt) }
+            if let read = mac.settings, let readAt = mac.readAt {
+                // A change that is still being sent shows the settings that it saved.
+                if settings.publicVM != nil { settings.show(publicVM: nil) }
+                if !settings.isChanging { settings.show(read, readAt: readAt) }
+            } else {
+                settings.show(publicVM: report.runnerMacs?.first { $0.id == mac.id }?.publicVM)
+            }
         }
         settings = next
         self.report = report

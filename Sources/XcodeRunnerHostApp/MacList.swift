@@ -39,7 +39,7 @@ protocol MacList: AnyObject, Observable {
     var pairedWith: MacReference { get }
     var listedMacs: [ListedMac] { get }
     var message: String? { get }
-    func status(of id: HostPairing.ID) -> PairedMacs.Status
+    func nativeStatus(of id: HostPairing.ID) -> PairedMacs.Status
     func settings(of id: HostPairing.ID) -> PairedMacSettings?
     func runtimes(_ request: SimulatorRuntimeRequest, on id: HostPairing.ID) async throws -> SimulatorRuntimeReply
     func readActivity(of id: HostPairing.ID, after clock: RunnerMetricSample.SampleClock?) async throws -> [RunnerMetricSample]
@@ -75,14 +75,38 @@ protocol MacList: AnyObject, Observable {
     func confirmCode()
 }
 
+enum RunnerGroup: String, CaseIterable {
+    case privateRunners = "Private Runners"
+    case publicRunners = "Public Runners"
+    case unknown = "Other Runners"
+}
+
 extension MacList {
+    func status(of id: HostPairing.ID) -> PairedMacs.Status {
+        if let vm = settings(of: id)?.publicVM, vm.state != .offline { return .online }
+        return nativeStatus(of: id)
+    }
+
+    /// A disconnected Mac with no report could be running either service.
+    func runnerGroup(for id: HostPairing.ID?) -> RunnerGroup {
+        guard let id else { return .privateRunners }
+        let settings = settings(of: id)
+        if settings?.publicVM != nil { return .publicRunners }
+        return settings?.report == nil ? .unknown : .privateRunners
+    }
+
     func runnerActivityTitle(of mac: ListedMac) -> String {
+        if let vm = settings(of: mac.id)?.publicVM { return vm.state.rawValue }
         let connection = status(of: mac.id)
         guard connection == .online else { return connection.title }
         return settings(of: mac.id)?.report?.runnerActivityTitle ?? "Checking…"
     }
 
     func runnerStatus(of mac: ListedMac) -> RunnerMacStatus {
+        if let vm = settings(of: mac.id)?.publicVM {
+            return RunnerMacStatus(id: mac.id, name: mac.name,
+                                   slots: RunnerSlots(state: "unavailable", reason: vm.state.rawValue), publicVM: vm)
+        }
         let connection = status(of: mac.id)
         let slots: RunnerSlots
         if connection == .online {
