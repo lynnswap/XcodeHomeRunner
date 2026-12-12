@@ -63,7 +63,7 @@ jobs:
             --compilation-cache "$RUNNER_TEMP/PackageCAS" --map-source-directory --cache-diagnostics \
             --output-directory "$RUNNER_TEMP/XcodeRunnerKit-macos" \
             -- -parallel-testing-enabled NO -jobs 3 2>&1 | tee "$RUNNER_TEMP/test.log"
-          grep -Eo '[0-9]+ hits / [0-9]+ cacheable tasks \([0-9]+%\)' "$RUNNER_TEMP/test.log" >> "$GITHUB_STEP_SUMMARY" || true
+          grep -Eo '[0-9]+ hits? / [0-9]+ cacheable tasks? \([0-9]+%\)' "$RUNNER_TEMP/test.log" >> "$GITHUB_STEP_SUMMARY" || true
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure() && steps.tests.outcome == 'failure'
         with:
