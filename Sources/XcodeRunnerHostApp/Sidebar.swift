@@ -142,7 +142,8 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
     }
 
     func outlineView(_ outlineView: NSOutlineView, heightOfRowByItem item: Any) -> CGFloat {
-        (item as? Node)?.heading == nil ? 40 : 26
+        guard let row = (item as? Node)?.row else { return 26 }
+        return row.subtitle == nil ? 28 : 40
     }
 
     // Every group stays open: a window lists a few panes, and a closed group would hide the selected one.

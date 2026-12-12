@@ -47,28 +47,6 @@ private struct SaveProgressBar: View {
     }
 }
 
-/// The toolbar's Save button, which a progress indicator replaces while the shown pane saves.
-private struct SaveToolbarButton: View {
-    /// The shown pane's values, when it has any to save.
-    let saving: (any PaneSaving)?
-
-    var body: some View {
-        if saving?.isSaving == true {
-            ProgressView()
-                .controlSize(.small)
-                .accessibilityLabel("Saving")
-        } else {
-            Button("Save") { saving?.save() }
-                .buttonStyle(.borderless)
-                .disabled(saving?.canSave != true)
-                // The host's own window has no menu bar, so the button takes the shortcut itself.
-                .keyboardShortcut("s", modifiers: .command)
-                .help("Save the changes in this pane")
-                .accessibilityIdentifier("save-pane")
-        }
-    }
-}
-
 /// A pane's view controller whose pane has values to save.
 @MainActor
 protocol SavingPaneViewController: NSViewController {
@@ -124,8 +102,7 @@ class PaneSplitViewController: NSSplitViewController, NSToolbarDelegate, NSMenuI
     private var shownPane: AnyHashable??
     /// What the toolbar's Save button saves: the shown pane's values, when it has any.
     private var saving: (any PaneSaving)?
-    private let saveItem = NSToolbarItem(itemIdentifier: NSToolbarItem.Identifier("save"))
-    private let saveButton = NSHostingView(rootView: SaveToolbarButton(saving: nil))
+    private let saveItem = NSToolbarItem(itemIdentifier: NSToolbarItem.Identifier("save-pane"))
     /// Drops the shown pane's edits. The toolbar shows it only while the pane has any.
     private let revertItem = NSToolbarItem(itemIdentifier: NSToolbarItem.Identifier("revert"))
 
@@ -148,21 +125,25 @@ class PaneSplitViewController: NSSplitViewController, NSToolbarDelegate, NSMenuI
     /// Makes the view controller of the pane that the window's model has selected.
     func makePaneViewController() -> NSViewController { NSViewController() }
 
-    /// Shows the selected pane and names the window after it, then waits for either to change.
+    var detailTitle: String? { nil }
+    var navigationItems: [NSToolbarItem] { [] }
+    var actionItems: [NSToolbarItem] { [] }
+
+    /// Shows the selected pane and observes changes to its name and selection.
     private func update() {
         let (pane, title) = withObservationTracking {
             (windowModel.selectedPane, windowModel.title)
         } onChange: { [weak self] in
             Task { @MainActor in self?.update() }
         }
-        self.title = title
-        guard pane != shownPane else { return }
-        shownPane = pane
-        let controller = makePaneViewController()
-        detail.show(controller)
-        saving = (controller as? any SavingPaneViewController)?.saving
-        saveButton.rootView = SaveToolbarButton(saving: saving)
-        updateSaveItemStyle()
+        if pane != shownPane {
+            shownPane = pane
+            let controller = makePaneViewController()
+            detail.show(controller)
+            saving = (controller as? any SavingPaneViewController)?.saving
+            updateSaveItemStyle()
+        }
+        self.title = detailTitle ?? title
     }
 
     /// Tints the toolbar's Save while the shown pane has a value to save and shows Revert while it has edits, then
@@ -183,9 +164,28 @@ class PaneSplitViewController: NSSplitViewController, NSToolbarDelegate, NSMenuI
                 if let self, self.saving.map(ObjectIdentifier.init) == watched { self.updateSaveItemStyle() }
             }
         }
+        saveItem.isEnabled = canSave
         saveItem.style = canSave ? .prominent : .plain
         revertItem.isHidden = !canRevert
     }
+
+    static func saveCommand() -> NSMenuItem { .init(title: "Save", action: #selector(savePane), keyEquivalent: "s") }
+    static func sidebarCommand() -> NSMenuItem {
+        let item = NSMenuItem(title: "Show Sidebar", action: #selector(toggleSidebar), keyEquivalent: "s")
+        item.keyEquivalentModifierMask = [.command, .control]
+        return item
+    }
+
+    var windowCommands: [NSMenuItem] { [Self.saveCommand(), Self.sidebarCommand()] }
+
+    fileprivate lazy var shortcuts: NSMenu = {
+        let menu = NSMenu()
+        for command in windowCommands {
+            command.target = self
+            menu.addItem(command)
+        }
+        return menu
+    }()
 
     /// Saves the shown pane's edited values, for the File menu's Save command.
     @objc func savePane(_ sender: Any?) { saving?.save() }
@@ -236,7 +236,8 @@ class PaneSplitViewController: NSSplitViewController, NSToolbarDelegate, NSMenuI
     }
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.toggleSidebar, .sidebarTrackingSeparator, .flexibleSpace, revertItem.itemIdentifier, saveItem.itemIdentifier]
+        [.toggleSidebar, .sidebarTrackingSeparator] + navigationItems.map(\.itemIdentifier)
+            + [.flexibleSpace] + actionItems.map(\.itemIdentifier) + [revertItem.itemIdentifier, saveItem.itemIdentifier]
     }
 
     func toolbar(
@@ -254,9 +255,16 @@ class PaneSplitViewController: NSSplitViewController, NSToolbarDelegate, NSMenuI
             revertItem.action = #selector(revertPane)
             return revertItem
         }
-        guard itemIdentifier == saveItem.itemIdentifier else { return nil }
+        guard itemIdentifier == saveItem.itemIdentifier else {
+            return (navigationItems + actionItems).first { $0.itemIdentifier == itemIdentifier }
+        }
         saveItem.label = "Save"
-        saveItem.view = saveButton
+        saveItem.title = "Save"
+        saveItem.toolTip = "Save the changes in this pane"
+        saveItem.isBordered = true
+        saveItem.autovalidates = false
+        saveItem.target = self
+        saveItem.action = #selector(savePane)
         return saveItem
     }
 
@@ -265,10 +273,19 @@ class PaneSplitViewController: NSSplitViewController, NSToolbarDelegate, NSMenuI
     }
 }
 
+/// The host runs as a menu bar accessory, so its windows have no main menu to dispatch shortcuts.
+private final class PaneWindow: NSWindow {
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if NSApp.activationPolicy() == .accessory, let content = contentViewController as? PaneSplitViewController,
+           content.shortcuts.performKeyEquivalent(with: event) { return true }
+        return super.performKeyEquivalent(with: event)
+    }
+}
+
 /// Creates a window for panes, which keeps its frame under `autosaveName`.
 @MainActor
 func makePaneWindowController(content: PaneSplitViewController, autosaveName: String) -> NSWindowController {
-    let window = NSWindow(contentViewController: content)
+    let window = PaneWindow(contentViewController: content)
     window.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
     window.isReleasedWhenClosed = false
     window.tabbingMode = .disallowed

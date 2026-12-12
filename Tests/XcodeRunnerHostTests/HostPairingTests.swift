@@ -1,3 +1,4 @@
+import AppKit
 import CryptoKit
 import Dispatch
 import Foundation
@@ -825,6 +826,38 @@ struct HostPairingTests {
         await host.management.shutDown()
         await dashboard.shutDown()
         await open.shutDown()
+    }
+
+    @Test func runHistoryFollowsThePairedHostAndKeepsTheListSearch() async throws {
+        _ = NSApplication.shared
+        let pairing = HostPairing(id: UUID(), name: "Host", key: Data(repeating: 1, count: 32))
+        let store = MemorySecretStore()
+        try store.write(JSONEncoder().encode([PairedMac(pairing: pairing, hostID: UUID())]))
+        let dashboard = PairedMacs(store: store, name: "Dashboard", role: .dashboard, browses: false)
+        let content = DashboardSplitViewController(model: DashboardWindowModel(pairing: dashboard))
+        let window = NSWindow(contentViewController: content)
+        defer { window.contentViewController = nil }
+        let search = try #require(content.actionItems.compactMap { $0 as? NSSearchToolbarItem }.first)
+        search.searchField.stringValue = "Reader"
+        content.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: search.searchField))
+        let operation = RemoteOperation(repository: "App", name: "Reader", directory: "", command: .xcode(.init(.build)))
+        let run = HostRun(operation: operation, dashboard: pairing)
+        content.showRun(run)
+        try await waitUntil { content.title == run.title }
+        #expect(search.isHidden)
+        content.goBack(nil)
+        try await waitUntil { content.title == "Runs" }
+        #expect(!search.isHidden && search.searchField.stringValue == "Reader")
+        content.goForward(nil)
+        try await waitUntil { content.title == run.title }
+
+        let other = HostPairing(id: UUID(), name: "Other", key: Data(repeating: 2, count: 32))
+        try store.write(JSONEncoder().encode([PairedMac(pairing: other, hostID: UUID())]))
+        dashboard.reload()
+        try await waitUntil { content.title == "Runs" }
+        #expect(search.searchField.stringValue.isEmpty)
+        #expect(!content.validateMenuItem(DashboardSplitViewController.backCommand()))
+        #expect(!content.validateMenuItem(DashboardSplitViewController.forwardCommand()))
     }
 
     @Test func aDashboardKeepsItsExistingHostAfterLegacyPairingsAreDisconnected() async throws {

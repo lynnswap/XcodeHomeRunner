@@ -13,6 +13,7 @@ let package = Package(
         .library(name: "XcodeRunnerHostApp", targets: ["XcodeRunnerHostApp"]),
     ],
     dependencies: [
+        .package(url: "https://github.com/lynnswap/NavigationStackController.git", from: "0.2.1"),
         .package(url: "https://github.com/swiftlang/swift-subprocess.git", from: "1.0.1"),
         .package(url: "https://github.com/apple/swift-argument-parser.git", from: "1.8.2"),
         .package(url: "https://github.com/modelcontextprotocol/swift-sdk.git", exact: "0.12.1"),
@@ -56,6 +57,7 @@ let package = Package(
             name: "XcodeRunnerHostApp",
             dependencies: [
                 "XcodeRunnerKit", "XcodeRunnerHostSupport",
+                .product(name: "NavigationStackController", package: "NavigationStackController"),
                 .product(name: "Subprocess", package: "swift-subprocess"),
                 .product(name: "ArgumentParser", package: "swift-argument-parser"),
             ],

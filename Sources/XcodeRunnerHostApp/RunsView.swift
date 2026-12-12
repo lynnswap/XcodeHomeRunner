@@ -24,30 +24,12 @@ extension HostRun.State {
     }
 }
 
-struct RunsView: View {
-    let pairing: PairedMacs
-    let host: PairedMac
-    private var jobs: DashboardJobs { pairing.dashboardJobs }
-    private struct Draft: Identifiable {
-        let id = UUID()
-        let plan: RunPlan
-    }
-    @State private var draft: Draft?
-
-    private func present(_ plan: RunPlan) { draft = Draft(plan: plan) }
-
-    private var pending: [DashboardJob] {
-        jobs.jobs.filter { job in
-            job.id.dashboard == host.id && report?.runs.contains { $0.id == job.id } != true
-        }
-    }
-
-    @State private var report: RunReport?
-    @State private var failure: String?
-    @State private var refresh = 0
-    @State private var search = ""
-    @State private var filter = Filter.all
-    @State private var selection: HostRun.ID?
+@MainActor @Observable
+final class RunBrowser {
+    var report: RunReport?
+    var failure: String?
+    var search = ""
+    var filter = Filter.all
 
     enum Filter: String, CaseIterable {
         case all = "All", active = "In progress", failed = "Failed", succeeded = "Succeeded"
@@ -62,30 +44,34 @@ struct RunsView: View {
         }
     }
 
-    private var filtered: [HostRun] {
+    var filtered: [HostRun] {
         (report?.runs ?? []).filter { run in
             filter.includes(run) && (search.isEmpty || [run.title, run.project, run.dashboard, run.runner ?? ""]
                 .contains { $0.localizedStandardContains(search) })
         }
     }
+}
+
+struct RunsView: View {
+    let model: DashboardWindowModel
+    let host: PairedMac
+    let browser: RunBrowser
+    let selection: HostRun.ID?
+    let showRun: (HostRun) -> Void
+    let present: (RunPlan) -> Void
+    private var pairing: PairedMacs { model.pairing }
+    private var jobs: DashboardJobs { pairing.dashboardJobs }
+    private var report: RunReport? { browser.report }
+
+    private var pending: [DashboardJob] {
+        jobs.jobs.filter { job in
+            job.id.dashboard == host.id && report?.runs.contains { $0.id == job.id } != true
+        }
+    }
 
     var body: some View {
+        let refresh = model.isNavigating ? nil : model.refresh
         VStack(spacing: 0) {
-            HStack {
-                if selection != nil {
-                    Button("All Runs", systemImage: "chevron.left") { selection = nil }
-                } else {
-                    Text("Runs").font(.title.bold())
-                }
-                Spacer()
-                Label(host.name, systemImage: "desktopcomputer").foregroundStyle(.secondary).lineLimit(1)
-                Button("Refresh", systemImage: "arrow.clockwise") { refresh += 1 }
-                    .labelStyle(.iconOnly).help("Refresh runs")
-                Button("New Run", systemImage: "plus") { present(RunPlan()) }
-                    .buttonStyle(.borderedProminent)
-                    .keyboardShortcut("n", modifiers: .command)
-            }
-            .padding()
             if !pending.isEmpty {
                 ScrollView {
                     ForEach(pending) { job in
@@ -104,41 +90,45 @@ struct RunsView: View {
                             }
                         }.padding(.horizontal).padding(.bottom)
                     }
-                }.frame(maxHeight: 160)
+                }.frame(maxHeight: 160).padding(.top)
             }
-            if let warning = failure ?? report?.warning {
+            if let warning = browser.failure ?? report?.warning {
                 Label(warning, systemImage: "exclamationmark.triangle")
-                    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal).padding(.bottom)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding()
             }
-            if let run = report?.runs.first(where: { $0.id == selection }) {
-                detail(run).id(run.id)
+            if let selection {
+                if let run = report?.runs.first(where: { $0.id == selection }) {
+                    detail(run)
+                } else {
+                    ContentUnavailableView("Run no longer in history", systemImage: "clock")
+                }
             } else if let report {
                 if report.runs.isEmpty {
                     ContentUnavailableView("No runs yet", systemImage: "play.rectangle", description:
-                        Text("Choose New Run to start a build, test or workflow from this Mac. You can also use xcode-runner in Terminal."))
+                        Text("Click + in the toolbar or press ⌘N to start a build, test or workflow from this Mac."))
                 } else {
-                    HStack {
-                        TextField("Search projects, schemes or Macs", text: $search)
-                            .textFieldStyle(.roundedBorder)
-                        Picker("Status", selection: $filter) {
-                            ForEach(Filter.allCases, id: \.self) { Text($0.rawValue) }
-                        }.labelsHidden().fixedSize()
-                    }.padding(.horizontal).padding(.bottom)
-                    Divider()
+                    let filtered = browser.filtered
                     TimelineView(.periodic(from: .now, by: 1)) { time in
                         List(filtered) { run in
-                            Button { selection = run.id } label: {
+                            Button { showRun(run) } label: {
                                 row(run, now: time.date).contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                         }
                         .listStyle(.inset)
                         .overlay {
-                            if filtered.isEmpty { ContentUnavailableView.search(text: search) }
+                            if filtered.isEmpty {
+                                if browser.search.isEmpty {
+                                    ContentUnavailableView("No matching runs", systemImage: "line.3.horizontal.decrease.circle",
+                                                           description: Text("Choose All in the status filter to see every run."))
+                                } else {
+                                    ContentUnavailableView.search(text: browser.search)
+                                }
+                            }
                         }
                     }
                 }
-            } else if failure == nil {
+            } else if browser.failure == nil {
                 ProgressView("Loading runs…").frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ContentUnavailableView("History unavailable", systemImage: "network.slash", description:
@@ -147,19 +137,12 @@ struct RunsView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(Color(nsColor: .windowBackgroundColor))
-        .sheet(item: $draft) { item in
-            NewRunView(host: host, submit: { plan in
-                guard !pairing.isShuttingDown, pairing.dashboardHost?.id == host.id else { return }
-                jobs.submit(plan, to: host)
-                selection = nil
-                search = ""
-                filter = .all
-                refresh += 1
-            }, plan: item.plan)
+        .task(id: model.isNavigating) {
+            if refresh != nil { await pairing.watchSettings(of: host.id) }
         }
-        .task { await pairing.watchSettings(of: host.id) }
-        .onChange(of: pairing.endpoint(for: host)) { refresh += 1 }
+        .onChange(of: pairing.endpoint(for: host)) { model.refresh += 1 }
         .task(id: refresh) {
+            guard refresh != nil else { return }
             if report == nil, pairing.endpoint(for: host) == nil {
                 do { try await Task.sleep(for: .seconds(1)) } catch { return }
             }
@@ -169,13 +152,12 @@ struct RunsView: View {
                         throw HostLinkError.unexpectedReply
                     }
                     try Task.checkCancellation()
-                    report = response
+                    browser.report = response
                     jobs.trimCompleted(for: host, report: response)
-                    failure = nil
-                    if let selection, !response.runs.contains(where: { $0.id == selection }) { self.selection = nil }
+                    browser.failure = nil
                 } catch {
                     guard !Task.isCancelled else { return }
-                    failure = error.localizedDescription
+                    browser.failure = error.localizedDescription
                 }
                 do { try await Task.sleep(for: .seconds(4)) } catch { return }
             }
@@ -220,8 +202,7 @@ struct RunsView: View {
                 LabeledContent {
                     Label(run.outcome.capitalized, systemImage: run.skipped ? "forward.end.circle" : run.state.symbol).foregroundStyle(run.skipped ? Color.secondary : run.state.tint)
                 } label: {
-                    Text(run.title).font(.headline)
-                    Text(run.project)
+                    Text(run.project).font(.headline)
                 }
                 LabeledContent("Submitted by", value: run.dashboard)
                 if let runner = run.runner { LabeledContent("Runner", value: runner) }
@@ -246,7 +227,7 @@ struct RunsView: View {
             }
             let job = jobs.jobs.first { $0.id == run.id }
             RunResultsView(run: run, host: host, job: job, indexRevision: job == nil ? jobs.indexRevision : 0,
-                           refresh: refresh, rerun: present)
+                           refresh: model.refresh, rerun: present)
         }.formStyle(.grouped).textSelection(.enabled)
     }
 }
