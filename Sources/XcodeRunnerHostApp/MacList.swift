@@ -58,6 +58,7 @@ protocol MacList: AnyObject, Observable {
     @discardableResult func saveRunnerLabels(of id: HostPairing.ID) async -> Bool
     /// Pauses or resumes a Mac, which stops or starts its runner services without changing their registrations.
     func setPaused(_ isPaused: Bool, of id: HostPairing.ID) async
+    func changePublic(_ operation: PublicRunnerChange.Operation, target: PublicRunnerChange.Target, of id: HostPairing.ID) async throws
     /// Restarts a Mac's host, which applies its saved storage folder.
     func restart(_ id: HostPairing.ID) async
     /// Ends the pairing with a Mac.
@@ -85,6 +86,13 @@ extension MacList {
     func status(of id: HostPairing.ID) -> PairedMacs.Status {
         if let vm = settings(of: id)?.publicVM, vm.state != .offline { return .online }
         return nativeStatus(of: id)
+    }
+
+    func setPublicPaused(_ paused: Bool, target: PublicRunnerChange.Target, of id: HostPairing.ID) async {
+        guard let settings = settings(of: id), let mac = listedMacs.first(where: { $0.id == id }) else { return }
+        await settings.setPaused(paused, on: mac.name) { value in
+            try await changePublic(.setPaused(value), target: target, of: id)
+        }
     }
 
     /// A disconnected Mac with no report could be running either service.

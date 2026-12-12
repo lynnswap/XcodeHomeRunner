@@ -1214,9 +1214,9 @@ struct HostPairingTests {
         let first = sampler.sample()
         let latest = sampler.sample()
         let usage = try #require(CompilationCacheUsage(hits: 19, cacheableTasks: 21))
-        let details = PublicRunnerStatus.Details(
+        var details = PublicRunnerStatus.Details(
             cpuCount: 6, memoryBytes: 12 * 1024 * 1024 * 1024, volumeFreeBytes: 50_000_000_000,
-            guest: .init(macOS: "27.2.1", xcode: "27.3", preflight: usage), hostSample: latest
+            guest: .init(macOS: "27.2.1", xcode: "27.3", preflight: usage), hostSample: latest, isPaused: false
         )
         let update = HostLinkRequest.publicRunnerReport(
             repositoryID: repository.id, state: .running, details: details, activity: [first, latest]
@@ -1234,6 +1234,41 @@ struct HostPairingTests {
         try await waitUntil { pane.resourceHistory.samples == [first, latest] }
         activity.cancel()
         await activity.value
+        // The service polls its manager as it would during a real job. Only an acknowledged change updates the toggle.
+        let controls = PublicRunnerControls(installation: runner.installation)
+        let target = try #require(pane.publicVM?.target)
+        let stale = PublicRunnerChange.Target(session: UUID(), repository: target.repository)
+        await managed.setPublicPaused(true, target: stale, of: mac.id)
+        #expect(pane.pauseError != nil)
+        #expect(host.managedMacs.settings(of: mac.id)?.awaitingPublicChange == false)
+        for paused in [true, false] {
+            let task = Task { await managed.setPublicPaused(paused, target: target, of: mac.id) }
+            defer { task.cancel() }
+            try await waitUntil { host.managedMacs.settings(of: mac.id)?.awaitingPublicChange == true }
+            let poll = HostLinkRequest.publicRunnerReport(repositoryID: repository.id, state: .running, details: details, activity: [])
+            let reply = try await HostLink.send(poll, to: endpoint, key: mac.pairing.symmetricKey, identity: mac.id.uuidString)
+            guard case .publicRunnerChange(let change) = reply else {
+                Issue.record("The public runner did not receive its change.")
+                return
+            }
+            #expect(pane.isChangingPause)
+            controls.apply(change)
+            #expect(PublicRunnerControls(installation: runner.installation).isPaused == paused)
+            #expect(controls.reportedState(.waitingForJob) == (paused ? .paused : .waitingForJob))
+            #expect(controls.reportedState(.startingJob) == (paused ? .finishing : .startingJob))
+            if paused { #expect(throws: PublicRunnerControls.Paused.self) { try controls.checkAdmission() } }
+            else { try controls.checkAdmission() }
+            details.isPaused = controls.isPaused
+            details.receipt = controls.receipt
+            let report = HostLinkRequest.publicRunnerReport(
+                repositoryID: repository.id, state: controls.reportedState(.running), details: details, activity: []
+            )
+            _ = try await HostLink.send(report, to: endpoint, key: mac.pairing.symmetricKey, identity: mac.id.uuidString)
+            await task.value
+            #expect(pane.publicVM?.details?.isPaused == paused)
+            #expect(pane.publicVM?.state == (paused ? .finishing : .running))
+            #expect(!pane.isChangingPause && pane.pauseError == nil)
+        }
         let hostModel = HostWindowModel(settings: host)
         #expect(hostModel.sidebarGroups.last?.title == "Public Runners")
         #expect(hostModel.sidebarGroups.last?.rows.map(\.title) == [mac.name])

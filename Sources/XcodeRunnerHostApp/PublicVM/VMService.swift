@@ -1,20 +1,58 @@
-#if arch(arm64)
 import Darwin
 import Foundation
+import Observation
 import XcodeRunnerHostSupport
 import XcodeRunnerKit
 
+@MainActor @Observable
+final class PublicRunnerControls {
+    struct Paused: Error {}
+    let installation: HostInstallation
+    private(set) var isPaused: Bool
+    private(set) var receipt: PublicRunnerChange.Receipt?
+
+    init(installation: HostInstallation) {
+        self.installation = installation
+        isPaused = installation.isPaused()
+    }
+
+    func apply(_ change: PublicRunnerChange) {
+        guard receipt?.id != change.id else { return }
+        do {
+            switch change.operation {
+            case .setPaused(let paused):
+                try installation.savePaused(paused)
+                isPaused = paused
+            }
+            receipt = .init(id: change.id, error: nil)
+        } catch {
+            receipt = .init(id: change.id, error: error.localizedDescription)
+        }
+    }
+
+    func checkAdmission() throws {
+        try Task.checkCancellation()
+        if isPaused { throw Paused() }
+    }
+
+    func reportedState(_ state: RunnerServiceState) -> RunnerServiceState {
+        guard isPaused else { return state }
+        return state == .running || state == .startingJob ? .finishing : .paused
+    }
+}
+
+#if arch(arm64)
 @available(macOS 27, *)
 extension VMImage {
     func serve(repositoryID: Int) async throws {
         let installation = HostInstallation()
-        guard !installation.isPaused() else { throw HostSettingsError("This Mac is paused.") }
         let fd = open(installation.ownershipLock.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
         defer { close(fd) }
         guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
             throw HostSettingsError("Stop the native host before serving public VMs on this Mac.")
         }
+        let controls = PublicRunnerControls(installation: installation)
         let store = KeychainSecretStore.managingHost(hostRoot: installation.hostRoot)
         guard let data = try store.read(),
               let manager = try JSONDecoder().decode(HostManagement.Record.self, from: data).manager else {
@@ -25,8 +63,8 @@ extension VMImage {
         let timeline = GitHubJobTimeline(logsDirectory: installation.logsDirectory)
         let name = "xhr-public-\(manager.id.uuidString.lowercased())"
         let request: @MainActor @Sendable (GitHubRunnerAccess) async throws -> HostLinkReply = { access in
+            // Pause gates acquisition. An acquired job still needs authorization for dispatch and cleanup.
             try Task.checkCancellation()
-            guard !installation.isPaused() else { throw HostSettingsError("This Mac is paused.") }
             return try await GitHubHostSettings.requestAdmission(from: manager, repositoryID: repositoryID, access: access)
         }
         let renew: @MainActor @Sendable () async throws -> GitHubRunnerScaleSet.Grant = {
@@ -53,15 +91,22 @@ extension VMImage {
                 let free = try? root.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity
                 let details = PublicRunnerStatus.Details(
                     cpuCount: cpuCount, memoryBytes: memoryBytes, volumeFreeBytes: free.map(Int64.init),
-                    guest: state == .preparingVM ? nil : worker?.guest, hostSample: sample
+                    guest: state == .preparingVM ? nil : worker?.guest, hostSample: sample,
+                    isPaused: controls.isPaused, receipt: controls.receipt
                 )
+                let reported = controls.reportedState(current)
                 do {
                     let reply = try await manager.sendToManager(.publicRunnerReport(
-                        repositoryID: repositoryID, state: current, details: details, activity: history.samples(after: delivered)
+                        repositoryID: repositoryID, state: reported, details: details, activity: history.samples(after: delivered)
                     ))
+                    if case .publicRunnerChange(let change) = reply {
+                        controls.apply(change)
+                        delivered = sample.clock
+                        continue
+                    }
                     if case .completed = reply { delivered = sample.clock }
                 } catch HostLinkError.incompatible(.older) {
-                    _ = try? await manager.sendToManager(.publicRunner(repositoryID: repositoryID, state: current))
+                    _ = try? await manager.sendToManager(.publicRunner(repositoryID: repositoryID, state: reported))
                 } catch {
                     // The next heartbeat includes undelivered samples still in the two-minute history.
                 }
@@ -75,51 +120,68 @@ extension VMImage {
 
         var activeSet: GitHubRunnerScaleSet?
         try await Self.withCleanup {
-            while !Task.isCancelled && !installation.isPaused() {
-                try await withGuest { wire, listener in
-                    worker = listener
-                    defer { state = .preparingVM }
-                    var dispatched = false
-                    // GitHub may withdraw an offer before acquisition. Nothing has entered the guest in that case.
-                    while !dispatched && !Task.isCancelled && !installation.isPaused() && wire.isWaiting {
-                        let grant = try await renew()
-                        let set = try await GitHubRunnerScaleSet.connect(
-                            grant: grant, name: name, labels: ["self-hosted", "macOS", "ARM64", PublicRunnerStatus.label],
-                            owner: name, sessionFile: root.appending(path: "Session-\(repositoryID).json"), renewGrant: renew, serviceOwned: true
-                        )
-                        activeSet = set
-                        let trace = GitHubJobTimeline.Context(timeline: timeline, repositoryID: repositoryID, workload: .macOS,
-                                                              listener: .init(name: name))
-                        try await Self.withCleanup {
-                            print("Waiting for one public job in \(grant.repository).")
-                            state = .waitingForJob
-                            try await set.listen(
-                                pool: pool, trace: trace, hasCapacity: { !installation.isPaused() && wire.isWaiting },
-                                isolatedGuest: true, workerIsRunning: { listener.workerStarted },
-                                whileAuthorized: { access in
-                                    guard wire.isWaiting else { throw HostSettingsError("The idle VM disconnected.") }
-                                    let check: GitHubRunnerAccess = access == .acceptJob ? .acceptPublicVMJob : .checkConnection
-                                    guard case .completed = try await request(check) else { throw HostLinkError.unexpectedReply }
-                                },
-                                begin: { try Task.checkCancellation() }, finish: {},
-                                run: { _, registered, launched in
-                                    dispatched = true
-                                    state = .startingJob
-                                    defer { state = .preparingVM }
-                                    try await Self.dispatchJob(on: wire, set: set, name: name, registered: registered, launched: launched,
-                                                               retire: { try await listener.retire() }) {
-                                        guard case .completed = try await request(.acceptPublicVMJob) else { throw HostLinkError.unexpectedReply }
-                                    }
-                                }
+            while !Task.isCancelled {
+                if controls.isPaused {
+                    try await Task.sleep(for: .seconds(1))
+                    continue
+                }
+                do {
+                    try await withGuest { wire, listener in
+                        worker = listener
+                        defer { state = .preparingVM }
+                        var dispatched = false
+                        // GitHub may withdraw an offer before acquisition. Nothing has entered the guest in that case.
+                        while !dispatched && !Task.isCancelled && !controls.isPaused && wire.isWaiting {
+                            let grant = try await renew()
+                            let set = try await GitHubRunnerScaleSet.connect(
+                                grant: grant, name: name, labels: ["self-hosted", "macOS", "ARM64", PublicRunnerStatus.label],
+                                owner: name, sessionFile: root.appending(path: "Session-\(repositoryID).json"), renewGrant: renew, serviceOwned: true
                             )
-                        } cleanup: {
-                            try await set.close()
+                            activeSet = set
+                            let trace = GitHubJobTimeline.Context(timeline: timeline, repositoryID: repositoryID, workload: .macOS,
+                                                                  listener: .init(name: name))
+                            try await Self.withCleanup {
+                                print("Waiting for one public job in \(grant.repository).")
+                                state = .waitingForJob
+                                try await set.listen(
+                                    pool: pool, trace: trace, hasCapacity: { !controls.isPaused && wire.isWaiting },
+                                    isolatedGuest: true, stopWhenIdle: { controls.isPaused }, workerIsRunning: { listener.workerStarted },
+                                    whileAuthorized: { access in
+                                        guard wire.isWaiting else { throw HostSettingsError("The idle VM disconnected.") }
+                                        let check: GitHubRunnerAccess = access == .acceptJob ? .acceptPublicVMJob : .checkConnection
+                                        guard case .completed = try await request(check) else { throw HostLinkError.unexpectedReply }
+                                    },
+                                    begin: {
+                                        try controls.checkAdmission()
+                                        state = .startingJob
+                                    },
+                                    finish: { state = dispatched ? .preparingVM : .waitingForJob },
+                                    run: { _, registered, launched in
+                                        dispatched = true
+                                        try await Self.dispatchJob(on: wire, set: set, name: name, registered: registered, launched: launched,
+                                                                   retire: { try await listener.retire() }) {
+                                            guard case .completed = try await request(.acceptPublicVMJob) else { throw HostLinkError.unexpectedReply }
+                                        }
+                                    }
+                                )
+                            } cleanup: {
+                                try await set.close()
+                            }
                         }
                     }
+                } catch is PublicRunnerControls.Paused {
+                    continue
                 }
             }
         } cleanup: {
-            try await activeSet?.removeScaleSet()
+            if let activeSet {
+                try await activeSet.removeScaleSet()
+            } else {
+                // A previous process may have exited before deleting the set. Never open a session to remove it.
+                let grant = try await renew()
+                try await GitHubRunnerScaleSet.remove(name: name, repository: grant.repository,
+                    registrationToken: grant.registrationToken, transport: { try await URLSession.shared.data(for: $0) })
+            }
         }
     }
 

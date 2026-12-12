@@ -25,6 +25,42 @@ final class PairedMacSettings {
     var report: HostSettingsReport? { readAt == nil ? nil : nativeReport }
     private(set) var publicVM: PublicRunnerStatus?
     @ObservationIgnored private var publicExpiry: Task<Void, Never>?
+    @ObservationIgnored private var pendingChange: (
+        change: PublicRunnerChange, target: PublicRunnerChange.Target, reply: AsyncStream<PublicRunnerChange.Receipt>.Continuation
+    )?
+
+    var awaitingPublicChange: Bool { pendingChange != nil }
+
+    func requestPublicChange(_ operation: PublicRunnerChange.Operation, target: PublicRunnerChange.Target) async throws {
+        guard publicVM?.target == target, publicVM?.state != .offline else {
+            throw HostSettingsError("The public runner changed or went offline. Check its settings before trying again.")
+        }
+        guard !awaitingPublicChange else { throw HostSettingsError("Another change is being saved on this runner.") }
+        let change = PublicRunnerChange(id: UUID(), operation: operation)
+        let (answers, reply) = AsyncStream<PublicRunnerChange.Receipt>.makeStream()
+        pendingChange = (change, target, reply)
+        defer { reply.finish(); pendingChange = nil }
+        let receipt = try await HostLink.within(PairedMacs.settingsInterval * 6) {
+            var iterator = answers.makeAsyncIterator()
+            guard let answer = await iterator.next() else { throw CancellationError() }
+            return answer
+        }
+        if let error = receipt.error { throw HostSettingsError(error) }
+    }
+
+    func publicRunnerReply() -> HostLinkReply {
+        guard let pendingChange else { return .completed }
+        guard pendingChange.target == publicVM?.target else {
+            pendingChange.reply.yield(.init(id: pendingChange.change.id, error: "The public service restarted. Check its settings."))
+            return .completed
+        }
+        if let receipt = publicVM?.details?.receipt, receipt.id == pendingChange.change.id {
+            pendingChange.reply.yield(receipt)
+            return .completed
+        }
+        return .publicRunnerChange(pendingChange.change)
+    }
+
 
     /// When `report` was read.
     private(set) var readAt: Date?
@@ -184,9 +220,9 @@ final class PairedMacSettings {
 
     /// Pauses or resumes the Mac.
     ///
-    /// - Parameter send: Sends the change to the Mac named `macName` and returns the settings it answers with.
-    func setPaused(_ isPaused: Bool, on macName: String, send: (Bool) async throws -> HostSettingsReport) async {
-        guard report != nil, !isChangingPause else { return }
+    /// - Parameter send: Sends the change and displays the Mac’s updated settings.
+    func setPaused(_ isPaused: Bool, on macName: String, send: (Bool) async throws -> Void) async {
+        guard report != nil || publicVM != nil, !isChangingPause else { return }
         isChangingPause = true
         beginChange()
         defer {
@@ -194,7 +230,7 @@ final class PairedMacSettings {
             endChange()
         }
         do {
-            show(try await send(isPaused))
+            try await send(isPaused)
             pauseError = nil
         } catch {
             pauseError = Self.changeFailure(error, on: macName)
@@ -540,7 +576,7 @@ final class PairedMacs: MacList {
             return try await reply(.completed)
         case .publicRunnerReport(let id, let state, let details, let activity):
             recordVM(id, state, details: details, activity: activity)
-            return try await reply(.completed)
+            return try await reply(settings[pairing.id]?.publicRunnerReply() ?? .completed)
         default: break
         }
         if case let .runnerAdmission(repositoryID, access) = request {
@@ -1027,8 +1063,13 @@ final class PairedMacs: MacList {
     func setPaused(_ isPaused: Bool, of id: HostPairing.ID) async {
         guard let mac = mac(id), let settings = settings[id] else { return }
         await settings.setPaused(isPaused, on: mac.name) { isPaused in
-            try await self.requestSettings(.setPaused(isPaused), from: mac)
+            settings.show(try await self.requestSettings(.setPaused(isPaused), from: mac))
         }
+    }
+
+    func changePublic(_ operation: PublicRunnerChange.Operation, target: PublicRunnerChange.Target, of id: HostPairing.ID) async throws {
+        guard let settings = settings[id] else { throw HostLinkError.unreachable("The Mac is no longer paired.") }
+        try await settings.requestPublicChange(operation, target: target)
     }
 
     func restart(_ id: HostPairing.ID) async {
@@ -1361,7 +1402,7 @@ extension HostLinkRequest {
             switch request {
             case .read(refreshing: nil), .discover, .pair, .confirmCode, .cancelPairing: HostLink.requestTimeout
             case .read, .listRunners: HostLink.requestTimeout * 3
-            case .configurePool, .saveStorage, .saveXcode, .saveBuildService, .saveRunnerLabels, .setPaused, .restart,
+            case .changePublic, .configurePool, .saveStorage, .saveXcode, .saveBuildService, .saveRunnerLabels, .setPaused, .restart,
                  .remove:
                 PairedMacs.changeTimeout
             }

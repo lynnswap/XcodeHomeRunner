@@ -336,6 +336,7 @@ package struct GitHubRunnerScaleSet: Sendable {
         hasCapacity: @escaping @MainActor @Sendable () -> Bool,
         jobCapacity: GitHubJobCapacity? = nil,
         isolatedGuest: Bool = false,
+        stopWhenIdle: @escaping @MainActor @Sendable () -> Bool = { false },
         workerIsRunning: @escaping @MainActor @Sendable () throws -> Bool,
         whileAuthorized: @escaping @MainActor @Sendable (GitHubRunnerAccess) async throws -> Void,
         begin: @escaping @MainActor @Sendable () throws -> Void, finish: @escaping @MainActor @Sendable () -> Void,
@@ -353,12 +354,14 @@ package struct GitHubRunnerScaleSet: Sendable {
         let jobs = Jobs(pool: pool, set: self, trace: trace, isolatedGuest: isolatedGuest, workerIsRunning: workerIsRunning,
                         authorize: { try await whileAuthorized(.acceptJob) }, begin: begin, finish: finish, run: run)
         jobs.capacity = jobCapacity
+        jobs.stopWhenIdle = stopWhenIdle
         try await withTaskCancellationHandler {
             do {
                 if !hasStaleXcodeLabels { try await jobs.receive([], statistics: session.statistics, recovering: true) }
                 var last: Int?
                 var retryUntil: ContinuousClock.Instant?
-                while !jobs.ended {
+                let done = { @MainActor @Sendable in jobs.ended || (jobs.current == nil && stopWhenIdle()) }
+                while !done() {
                     try Task.checkCancellation()
                     do {
                         let capacity = { @MainActor @Sendable () -> GitHubJobTimeline.Capacity in
@@ -367,8 +370,8 @@ package struct GitHubRunnerScaleSet: Sendable {
                             if needsLabelRefresh { return .refreshingLabels }
                             return hasCapacity() ? .selected : .notSelected
                         }
-                        guard let result = try await next(after: last, capacity: capacity, trace: trace, ended: { jobs.ended }) else {
-                            if !jobs.ended {
+                        guard let result = try await next(after: last, capacity: capacity, trace: trace, ended: done) else {
+                            if !done() {
                                 if jobs.holdsSlot {
                                     if !jobs.started, try workerIsRunning() { jobs.workerStarted() }
                                     jobs.checkPickup()
@@ -380,6 +383,7 @@ package struct GitHubRunnerScaleSet: Sendable {
                             retryUntil = nil
                             continue
                         }
+                        if done() { break }
                         let message = result.message
                         let body = message.body ?? ""
                         let events = body.isEmpty ? [] : try JSONDecoder().decode([Offer].self, from: Data(body.utf8))
@@ -450,6 +454,7 @@ package struct GitHubRunnerScaleSet: Sendable {
         let finish: @MainActor @Sendable () -> Void
         let run: @MainActor @Sendable (Int32, @MainActor @Sendable (Int) -> Void, @MainActor @Sendable () -> Void) async throws -> Void
         weak var capacity: GitHubJobCapacity?
+        var stopWhenIdle: @MainActor @Sendable () -> Bool = { false }
         var current: Task<Void, Never>?
         var failure: (any Error)?
         var holdsSlot = false
@@ -739,7 +744,7 @@ package struct GitHubRunnerScaleSet: Sendable {
             if !assigned, let id {
                 trace.record(.githubAcquireStarted) { identify(&$0) }
                 let acquired: Bool
-                do { acquired = try await set.acquire(id) }
+                do { acquired = try await set.acquire(id, stopped: stopWhenIdle) }
                 catch {
                     trace.record(.githubAcquireFinished) {
                         identify(&$0)
@@ -920,9 +925,11 @@ package struct GitHubRunnerScaleSet: Sendable {
         }
     }
 
-    func acquire(_ job: Int64) async throws -> Bool {
+    func acquire(_ job: Int64, stopped: @MainActor @Sendable () -> Bool) async throws -> Bool {
         let jobs: Listing<Int64> = try await queue.perform { session in
-            try await Self.json(Self.versioned(endpoint.appending(path: "acquirejobs")), method: "POST",
+            // A 401 can suspend the attempt for credential renewal. A pause takes effect before the retry.
+            guard await !stopped() else { return Listing(value: []) }
+            return try await Self.json(Self.versioned(endpoint.appending(path: "acquirejobs")), method: "POST",
                 authorization: "Bearer " + session.messageQueueAccessToken,
                 body: JSONEncoder().encode([job]), transport: transport)
         }

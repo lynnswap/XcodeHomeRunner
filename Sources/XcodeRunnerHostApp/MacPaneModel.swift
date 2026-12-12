@@ -172,6 +172,11 @@ final class MacPaneModel: PaneSaving {
         }
     }
 
+    func setPublicPaused(_ paused: Bool, target: PublicRunnerChange.Target) {
+        guard case .listed(let macs, let id) = source else { return }
+        Task { await macs.setPublicPaused(paused, target: target, of: id) }
+    }
+
     var draft: RunnerSettingsDraft? { thisMac?.runnerDraft ?? paired?.runnerDraft }
 
     /// A field waits for earlier writes in the same Save and stays disabled until its own write finishes.
