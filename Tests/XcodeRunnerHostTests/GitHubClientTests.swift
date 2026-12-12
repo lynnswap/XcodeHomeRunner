@@ -279,7 +279,7 @@ struct GitHubClientTests {
         #expect(await transport.requests.last?.httpMethod == "DELETE")
     }
 
-    enum GuestCompletion: CaseIterable { case recovered, differentPickup, requestOnly }
+    enum GuestCompletion: CaseIterable { case recovered, differentPickup, requestOnly, mixed }
 
     @MainActor @Test(arguments: GuestCompletion.allCases) func gitHubCompletionRetiresAnUnresponsiveGuest(_ scenario: GuestCompletion) async throws {
         let cleanupFails = scenario == .differentPickup
@@ -295,9 +295,10 @@ struct GitHubClientTests {
         case .differentPickup:
             assignment = #"[{"messageType":"JobCompleted","runnerRequestId":7,"jobId":"\#(previous)"}]"#
             event = #"[{"messageType":"JobCompleted","runnerId":9}]"#
-        case .requestOnly:
+        case .requestOnly, .mixed:
             assignment = #"[{"messageType":"JobStarted","runnerRequestId":7}]"#
-            event = #"[{"messageType":"JobCompleted","runnerRequestId":7}]"#
+            event = scenario == .requestOnly ? #"[{"messageType":"JobCompleted","runnerRequestId":7}]"#
+                : #"[{"messageType":"JobCompleted","runnerRequestId":0,"jobId":"\#(previous)"}]"#
         case .recovered:
             assignment = #"""
             [
