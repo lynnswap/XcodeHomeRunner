@@ -5,13 +5,23 @@ import XcodeRunnerSkill
 
 /// The CLI's entry point. Each `xcode-runner` executable calls `main()` from its `main.swift`.
 public enum RunnerCommandLine {
-    public static func main() async { await RunnerCommand.main() }
+    public static func main() async {
+        do { await RunnerCommand.main(try BuildOptions.commandArguments(Array(CommandLine.arguments.dropFirst()))) }
+        catch { RunnerCommand.exit(withError: error) }
+    }
 }
 
 struct RunnerCommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "xcode-runner",
-        abstract: "Run native Xcode builds and tests with preserved logs and result bundles.",
+        abstract: "Build and test a checkout on a paired Mac or locally.",
+        discussion: """
+            xcode-runner -workspace App.xcworkspace -scheme App test
+            xcode-runner test --package . -scheme MyLibrary -only-testing:MyLibraryTests
+
+            The bundled CLI sends the working tree, including uncommitted edits, to your paired host. \
+            Use --local to stay on this Mac. Logs and result bundles go to XcodeRunnerOutput by default.
+            """,
         version: version,
         subcommands: [InstallSkill.self, Build.self, BuildForTesting.self, Test.self, TestWithoutBuilding.self, Workflow.self, Pool.self, Host.self, SettingsMCP.self]
     )
