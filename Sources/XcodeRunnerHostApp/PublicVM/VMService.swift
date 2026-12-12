@@ -83,11 +83,28 @@ final class PublicRunnerControls {
     private(set) var serving: String?
     private(set) var claimed: Int?
     private(set) var consumed = false
+    var listenerEnded = false
+    var desired: Set<Int> { number > controls.vmCount ? [] : controls.repositoryIDs }
+
+    func reconcile(retire: (Int) async throws -> Void) async {
+        let selected = desired
+        let obsolete = registered.subtracting(selected)
+        problems = problems.filter { selected.contains($0.key) || obsolete.contains($0.key) }
+        for id in obsolete {
+            guard !Task.isCancelled, selected == desired else { return }
+            if let retry = retryCleanupAfter[id], retry > .now { continue }
+            do { try await retire(id) }
+            catch {
+                retryCleanupAfter[id] = .now.advanced(by: .seconds(60))
+                problems[id] = error.localizedDescription
+            }
+        }
+    }
 
     /// All listeners for this slot compete for one preflighted guest. A withdrawn offer leaves it reusable.
     func claim(_ id: Int, name: String) throws {
         try controls.checkAdmission(slot: number)
-        guard !consumed, claimed == nil, controls.repositoryIDs.contains(id) else { throw PublicRunnerControls.Paused() }
+        guard !listenerEnded, !consumed, claimed == nil, controls.repositoryIDs.contains(id) else { throw PublicRunnerControls.Paused() }
         claimed = id
         serving = name
         state = .startingJob
@@ -105,6 +122,7 @@ final class PublicRunnerControls {
     }
 
     func freshGuest() {
+        listenerEnded = false
         consumed = false
         dispatchFailure = nil
         release()
@@ -163,7 +181,7 @@ final class PublicRunnerControls {
     var report: PublicRunnerStatus.Slot? {
         let current = state == .startingJob && worker?.workerStarted == true ? .running : state
         let busy = current == .running || current == .startingJob
-        let cleanup = problems.filter { registered.contains($0.key) && !controls.repositoryIDs.contains($0.key) }
+        let cleanup = problems.filter { registered.contains($0.key) && !desired.contains($0.key) }
             .map { "Repository \($0.key) cleanup: \($0.value)" }.sorted()
         if (number > controls.vmCount || controls.repositoryIDs.isEmpty) && !busy && failure == nil && cleanup.isEmpty { return nil }
         let unavailable = !busy && !controls.repositoryIDs.isEmpty && controls.repositoryIDs.allSatisfy { problems[$0] != nil }
@@ -242,7 +260,7 @@ extension VMImage {
                 let current = priority.first(where: states.contains) ?? (controls.repositoryIDs.isEmpty
                     ? RunnerServiceState(rawValue: "Waiting for repositories") : .preparingVM)
                 let repositories: [PublicRunnerStatus.Repository]? = repositoryID == nil ? controls.repositories.map { repository in
-                    .init(id: repository.id, fullName: repository.fullName, error: slots.compactMap { $0.problems[repository.id] }.first)
+                    .init(id: repository.id, fullName: repository.fullName, error: slots.prefix(controls.vmCount).compactMap { $0.problems[repository.id] }.first)
                 } : nil
                 let details = PublicRunnerStatus.Details(
                     cpuCount: image.cpuCount, memoryBytes: image.memoryBytes, volumeFreeBytes: usage?.free,
@@ -320,8 +338,10 @@ extension VMImage {
         ) async {
             let name = baseName + slot.suffix
             let file = sessionFile(slot, id: id)
+            // A quick resume must not leave a partially stopped group serving only some repositories.
+            defer { slot.listenerEnded = true }
             let stopped: @MainActor @Sendable () -> Bool = {
-                slot.draining || slot.consumed || selection != controls.repositoryIDs || !wire.isWaiting
+                slot.listenerEnded || slot.draining || slot.consumed || selection != controls.repositoryIDs || !wire.isWaiting
             }
             let check: @MainActor @Sendable (GitHubRunnerAccess) async throws -> Void = { access in
                 let reply = try await GitHubHostSettings.requestAdmission(from: manager, repositoryID: id, access: access)
@@ -386,26 +406,10 @@ extension VMImage {
             }
         }
 
-        @MainActor @Sendable func reconcile(_ slot: PublicVMSlot) async {
-            let selected = controls.repositoryIDs
-            let obsolete = slot.registered.subtracting(selected)
-            slot.problems = slot.problems.filter { selected.contains($0.key) || obsolete.contains($0.key) }
-            for id in obsolete {
-                guard !Task.isCancelled, selected == controls.repositoryIDs else { return }
-                if let retry = slot.retryCleanupAfter[id], retry > .now { continue }
-                do {
-                    try await retire(slot, id: id)
-                } catch {
-                    slot.retryCleanupAfter[id] = .now.advanced(by: .seconds(60))
-                    slot.problems[id] = error.localizedDescription
-                }
-            }
-        }
-
         @MainActor @Sendable func retryRetirements(_ slot: PublicVMSlot, selection: Set<Int>, wire: VMWire) async {
-            while !Task.isCancelled && !slot.draining && !slot.consumed && wire.isWaiting && selection == controls.repositoryIDs {
+            while !Task.isCancelled && !slot.listenerEnded && !slot.draining && !slot.consumed && wire.isWaiting && selection == controls.repositoryIDs {
                 guard !slot.registered.isSubset(of: selection) else { return }
-                await reconcile(slot)
+                await slot.reconcile { try await retire(slot, id: $0) }
                 do { try await Task.sleep(for: .seconds(1)) } catch { return }
             }
         }
@@ -418,15 +422,12 @@ extension VMImage {
                         try await Task.sleep(for: .seconds(1))
                         continue
                     }
-                    await reconcile(slot)
+                    await slot.reconcile { try await retire(slot, id: $0) }
                     guard selected == controls.repositoryIDs else { continue }
                     if slot.draining || selected.isEmpty {
                         if slot.failure != nil {
                             try storage.checkActive()
                             try image.discardInterruptedGuest(slot: slot.number)
-                        }
-                        if slot.number > controls.vmCount {
-                            for id in selected { try await retire(slot, id: id) }
                         }
                         slot.failure = nil
                         try await Task.sleep(for: .seconds(1))

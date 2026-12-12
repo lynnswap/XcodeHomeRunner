@@ -1211,19 +1211,26 @@ struct HostPairingTests {
         let prefix = PublicRunnerStatus.listenerName(pairing: pairing, slot: 1)
         let session = root.appending(path: "\(prefix)-1.json")
         try slot.markRegistration(1, at: session)
+        try slot.markRegistration(2, at: root.appending(path: "\(prefix)-2.json"))
         let otherSlot = PublicVMSlot(2, controls: controls)
         try otherSlot.markRegistration(2, at: root.appending(path: "\(prefix)-2-2.json"))
         let restored = PublicVMSlot(1, controls: controls)
         try restored.restoreRegistrations(in: root, pairing: pairing)
-        #expect(restored.registered == [1])
+        #expect(restored.registered == [1, 2])
         controls.updateRepositories([])
-        restored.problems[2] = "Approval missing"
+        restored.problems[3] = "Approval missing"
         #expect(restored.report == nil)
-        restored.problems[1] = "Permission denied"
+        await restored.reconcile { id in
+            if id == 2 { throw HostSettingsError("Permission denied") }
+            try await restored.retire(repositoryID: id, file: session) {}
+        }
+        #expect(restored.problems[3] == nil && restored.registered == [2])
         #expect(restored.report?.error?.contains("Permission denied") == true)
-        var removed = false
-        try await restored.retire(repositoryID: 1, file: session) { removed = true }
-        #expect(removed && restored.registered.isEmpty)
+        controls.updateRepositories([first])
+        restored.listenerEnded = true
+        #expect(throws: PublicRunnerControls.Paused.self) { try restored.claim(1, name: first.fullName) }
+        restored.freshGuest()
+        try restored.claim(1, name: first.fullName)
         let fixed = PublicRunnerControls(installation: installation, pinnedRepositoryID: second.id)
         fixed.updateRepositories([first])
         #expect(fixed.repositoryIDs == [second.id])
