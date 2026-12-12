@@ -179,6 +179,22 @@ enum HostPreview {
             RunnerSettingsRow(directory: installation.legacyRunnersRoot.appending(path: "1"), name: "\(mac.name)-XcodeRunnerKit-1", state: .running, configurationError: nil),
         ]
         settings.management.start()
+        if macs.role == .dashboard {
+            for (index, scheme) in ["Reader", "Networking", "Reader", "Widget", "Reader"].enumerated() {
+                let operation = RemoteOperation(repository: "sample", name: "Reader", directory: "",
+                    command: .xcode(.init(index.isMultiple(of: 2) ? .test : .build, arguments: ["--scheme=" + scheme])))
+                let date = Date.now.addingTimeInterval(-Double(5 - index) * 360)
+                var run = HostRun(operation: operation, dashboard: pairing, requestedAt: date)
+                run.runner = index.isMultiple(of: 2) ? mac.name : managed?.name
+                run.startedAt = date.addingTimeInterval(12)
+                run.state = index == 4 ? .running : (index == 2 ? .failed : .succeeded)
+                if index < 4 {
+                    run.exitCode = index == 2 ? 65 : 0
+                    run.finishedAt = date.addingTimeInterval(Double(65 + index * 43))
+                }
+                settings.operations.history.begin(run)
+            }
+        }
         Task {
             await settings.configureDefaultPool()
             await settings.refreshPoolStatus()
@@ -221,7 +237,7 @@ enum HostPreview {
 
     /// A dashboard window's content. Its host answers over the loopback interface unless it is `notFound`.
     static func dashboard(
-        hasHost: Bool, notFound: Bool = false, pane: HostPane = .overview
+        hasHost: Bool, notFound: Bool = false, pane: HostPane? = nil
     ) -> DashboardSplitViewController {
         let store = PreviewSecretStore()
         let host = PairedMac(pairing: HostPairing(id: UUID(), name: "Mac mini", key: Data(count: 32)), hostID: UUID())

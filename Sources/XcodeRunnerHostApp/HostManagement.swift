@@ -230,6 +230,12 @@ final class HostManagement {
                         do { delivery = .success(try await reply(answer.reply)) } catch { delivery = .failure(error) }
                         if answer.registrationsChanged { await settings.github.synchronize() }
                         try delivery.get()
+                    case .runs:
+                        guard role == .dashboard, let settings = await self.settings else {
+                            try await reply(.refused("Only paired dashboards can read run history."))
+                            return
+                        }
+                        try await reply(.runs(await settings.operations.history.report()))
                     case .runners(let request):
                         guard role == .manager, let github = await self.settings?.github else {
                             try await reply(.refused(role == .manager
@@ -255,12 +261,20 @@ final class HostManagement {
                             try await reply(.refused("\(self.name) is paused and takes no new jobs."))
                             return
                         }
+                        let cacheRepositoryID = await settings.github.compilationCacheRepositoryID(for: operation.githubRepository)
+                        let run = HostRun(operation: operation, dashboard: pairing)
+                        let history = await settings.operations.history
+                        let send = await history.tracking(run, reply: reply)
                         do {
-                            let cacheRepositoryID = await settings.github.compilationCacheRepositoryID(for: operation.githubRepository)
                             try await settings.operations.run(operation, for: pairing.id, workload: build.workload,
-                                                              cacheRepositoryID: cacheRepositoryID, next: next, reply: reply)
+                                                              cacheRepositoryID: cacheRepositoryID, next: next, reply: send)
+                            await history.interrupt(run.id)
+                        } catch HostAvailability.unavailable(let reason) {
+                            try await send(.refused(reason))
+                        } catch {
+                            await history.interrupt(run.id)
+                            throw error
                         }
-                        catch HostAvailability.unavailable(let reason) { try await reply(.refused(reason)) }
                     case .operation(.workflow(let operation, let dispatch)):
                         guard case .workflow = operation.command, role == (dispatch ? .dashboard : .manager),
                               let settings = await self.settings else {

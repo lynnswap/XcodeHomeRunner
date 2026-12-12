@@ -168,6 +168,7 @@ class PaneSplitViewController: NSSplitViewController, NSToolbarDelegate, NSMenuI
     /// Tints the toolbar's Save while the shown pane has a value to save and shows Revert while it has edits, then
     /// waits for either to change.
     private func updateSaveItemStyle() {
+        saveItem.isHidden = saving == nil
         guard let saving else {
             saveItem.style = .plain
             revertItem.isHidden = true

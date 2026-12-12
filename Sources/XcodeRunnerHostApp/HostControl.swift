@@ -6,14 +6,14 @@ import XcodeRunnerKit
 /// The commands of `xcode-runner host` that read and change a host as its window does.
 ///
 /// `xcode-runner` starts the app with them after `--control --`: they send a host the requests that a dashboard
-/// sends it, whose types are the app's, and the host answers them as it answers a dashboard. The commands print JSON
+/// sends it, whose types are the app's, and the host answers them as it answers a dashboard. The commands support JSON
 /// and fail with the host's reason when the host refuses.
 struct HostControl: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "xcode-runner host",
         abstract: "Manage the paired host and its runners, or the local service on an unpaired host Mac.",
         subcommands: [
-            Status.self, Runners.self, Runtimes.self, Configure.self, Pause.self, Resume.self, Restart.self, Labels.self, GitHub.self, Pairing.self, Macs.self,
+            Status.self, Runs.self, Runners.self, Runtimes.self, Configure.self, Pause.self, Resume.self, Restart.self, Labels.self, GitHub.self, Pairing.self, Macs.self,
         ]
     )
 
@@ -566,6 +566,27 @@ struct HostControl: AsyncParsableCommand {
                 try container.encode(report.canApplyPoolConfiguration, forKey: .canApplyPoolConfiguration)
                 try container.encode(report.canEditStorage, forKey: .canEditStorage)
                 try container.encode(report.canRestart, forKey: .canRestart)
+            }
+        }
+    }
+
+    struct Runs: AsyncParsableCommand {
+        static let configuration = CommandConfiguration(abstract: "Show runs from paired dashboards, newest first.")
+        @Flag(help: "Print the run report as JSON.") var json = false
+
+        @MainActor func run() async throws {
+            let paired = try RemoteOperationClient.pairedHost(installation: HostInstallation())
+            guard HostControl.runsHost || paired != nil else { throw HostSettingsError("Pair a host in XcodeHomeRunner first.") }
+            guard case .runs(let report) = try await HostControl.reply(to: .runs, on: paired) else {
+                throw HostSettingsError("Update XcodeHomeRunner on the host to read run history.")
+            }
+            if json { return try HostControl.write(report) }
+            if let warning = report.warning { try FileHandle.standardError.write(contentsOf: Data((warning + "\n").utf8)) }
+            if report.runs.isEmpty { print("No runs yet.") }
+            for run in report.runs {
+                let runner = run.runner.map { " → " + $0 } ?? ""
+                let exit = run.exitCode.map { " (exit \($0))" } ?? ""
+                print("\(run.requestedAt.ISO8601Format())  \(run.state.rawValue)\(exit)  \(run.project)  \(run.title)  \(run.dashboard)\(runner)")
             }
         }
     }

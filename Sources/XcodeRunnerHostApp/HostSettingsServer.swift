@@ -99,6 +99,8 @@ final class HostSettingsRequestHandler: NSObject, HostSettingsBridgeProtocol {
             guard request.updatesRunnerRegistrations, case .github = reply else { return (reply, nil) }
             let followUp: FollowUp = { await settings.github.synchronizeSavedSelection() }
             return (reply, followUp)
+        case .runs:
+            return (.runs(await settings.operations.history.report()), nil)
         case .macs(let request):
             let answer = await settings.managedMacsRelay.answer(request, from: Self.commands, on: settings)
             // The limit is saved, and runners are registered for it after the answer.

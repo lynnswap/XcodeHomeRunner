@@ -208,7 +208,7 @@ final class Dashboard: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuIt
 
     @objc private func showHost(_ sender: Any?) {
         showWindow(nil)
-        content?.showOverview()
+        content?.showRuns()
     }
 
     @objc private func showHelp(_ sender: Any?) {
@@ -328,25 +328,30 @@ final class Dashboard: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuIt
     }
 }
 
+enum DashboardPage: Hashable {
+    case runs
+    case settings(HostPane)
+}
+
 /// The host ID invalidates the displayed controller when a command changes the pairing.
 private struct DashboardPane: Hashable {
     let host: HostPairing.ID
-    let pane: HostPane
+    let pane: DashboardPage
 }
 
 @MainActor @Observable
 final class DashboardWindowModel: PaneWindowModel {
     let pairing: PairedMacs
-    var pane: HostPane
+    var pane: DashboardPage
 
-    init(pairing: PairedMacs, pane: HostPane = .overview) {
+    init(pairing: PairedMacs, pane: HostPane? = nil) {
         self.pairing = pairing
-        self.pane = pane
+        self.pane = pane.map(DashboardPage.settings) ?? .runs
     }
 
-    var shownPane: HostPane {
-        if case .managedMac(let id) = pane, let host = pairing.dashboardHost,
-           !pairing.macsManaged(by: host.id).listedMacs.contains(where: { $0.id == id }) { return .overview }
+    var shownPane: DashboardPage {
+        if case .settings(.managedMac(let id)) = pane, let host = pairing.dashboardHost,
+           !pairing.macsManaged(by: host.id).listedMacs.contains(where: { $0.id == id }) { return .settings(.overview) }
         return pane
     }
 
@@ -358,19 +363,23 @@ final class DashboardWindowModel: PaneWindowModel {
         return [
             SidebarGroup(title: nil, rows: [
                 SidebarRow(
-                    pane: DashboardPane(host: host.id, pane: .overview), title: "Settings",
+                    pane: DashboardPane(host: host.id, pane: .runs), title: "Runs",
+                    subtitle: "All paired Macs", icon: .symbol("play.rectangle")
+                ),
+                SidebarRow(
+                    pane: DashboardPane(host: host.id, pane: .settings(.overview)), title: "Settings",
                     subtitle: answer?.report.stateTitle ?? connection.title, icon: HostPane.overview.icon,
                     status: answer.map { .init(symbol: $0.report.stateSymbol, color: $0.report.stateTint) }
                         ?? .init(symbol: connection.systemImage, color: connection.tint)
                 ),
             ]),
             SidebarGroup(title: "Runners", rows: [
-                SidebarRow(pane: DashboardPane(host: host.id, pane: .mac), title: host.name,
+                SidebarRow(pane: DashboardPane(host: host.id, pane: .settings(.mac)), title: host.name,
                            subtitle: answer?.report.runnerActivityTitle ?? connection.title, icon: HostPane.mac.icon),
             ] + managed.listedMacs.map { mac in
                 let status = answer == nil ? nil : managed.status(of: mac.id)
                 return SidebarRow(
-                    pane: DashboardPane(host: host.id, pane: .managedMac(mac.id)), title: mac.name,
+                    pane: DashboardPane(host: host.id, pane: .settings(.managedMac(mac.id))), title: mac.name,
                     subtitle: answer == nil ? connection.title : managed.runnerActivityTitle(of: mac), icon: HostPane.mac.icon,
                     status: status.map { .init(symbol: $0.systemImage, color: $0.tint) }
                 )
@@ -387,9 +396,10 @@ final class DashboardWindowModel: PaneWindowModel {
     var title: String {
         guard let host = pairing.dashboardHost else { return "Dashboard" }
         return switch shownPane {
-        case .overview: "Settings"
-        case .mac: host.name
-        case .managedMac(let id): pairing.macsManaged(by: host.id).listedMacs.first { $0.id == id }?.name ?? "Mac"
+        case .runs: "Runs"
+        case .settings(.overview): "Settings"
+        case .settings(.mac): host.name
+        case .settings(.managedMac(let id)): pairing.macsManaged(by: host.id).listedMacs.first { $0.id == id }?.name ?? "Mac"
         }
     }
 }
@@ -413,27 +423,31 @@ final class DashboardSplitViewController: PaneSplitViewController {
             return NoMacsViewController(pairing: pairing, canPairHost: canPairHost) { [weak self] in self?.showMacOnDashboard(nil) }
         }
         switch model.shownPane {
-        case .overview:
+        case .runs:
+            let controller = NSHostingController(rootView: RunsView(pairing: pairing, host: host))
+            controller.sizingOptions = []
+            return controller
+        case .settings(.overview):
             return OverviewViewController(model: OverviewModel(hosts: pairing, host: host) { [weak self] in self?.addRunner() })
-        case .mac:
-            return MacViewController(model: MacPaneModel(macs: pairing, id: host.id, removed: { [model] in model.pane = .overview }))
-        case .managedMac(let id):
+        case .settings(.mac):
+            return MacViewController(model: MacPaneModel(macs: pairing, id: host.id, removed: { [model] in model.pane = .runs }))
+        case .settings(.managedMac(let id)):
             return MacViewController(model: MacPaneModel(
-                macs: pairing.macsManaged(by: host.id), id: id, relay: (pairing, host.id), removed: { [model] in model.pane = .overview }
+                macs: pairing.macsManaged(by: host.id), id: id, relay: (pairing, host.id), removed: { [model] in model.pane = .runs }
             ))
         }
     }
 
-    func showOverview() { model.pane = .overview }
+    func showRuns() { model.pane = .runs }
 
     @objc func showMacOnDashboard(_ sender: Any?) {
         guard canPairHost(), !isAddingMac, pairing.macs.isEmpty else { return }
-        presentAddMacSheet(for: pairing) { [model] _ in model.pane = .overview }
+        presentAddMacSheet(for: pairing) { [model] _ in model.pane = .runs }
     }
 
     func addRunner() {
         guard !isAddingMac, let host = pairing.dashboardHost else { return }
-        presentAddMacSheet(for: pairing.macsManaged(by: host.id)) { [model] mac in model.pane = .managedMac(mac.id) }
+        presentAddMacSheet(for: pairing.macsManaged(by: host.id)) { [model] mac in model.pane = .settings(.managedMac(mac.id)) }
     }
 }
 

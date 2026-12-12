@@ -1764,6 +1764,7 @@ struct HostPairingTests {
         let lines = received.text.split(separator: "\n").map(String.init)
 
         #expect(status == 3)
+        #expect(await host.operations.history.report().runs.first?.startedAt != nil)
         // The working tree is sent as it is, without what Git ignores.
         #expect(lines.contains("files: ../changed ../committed ../link ../untracked "))
         #expect(lines.contains("link: committed"))
@@ -1996,6 +1997,74 @@ struct HostPairingTests {
         await host.management.shutDown()
     }
 
+    @Test func recoveryRetainsAnOlderSubmissionThatWasStillActive() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let dashboard = HostPairing(id: UUID(), name: "Laptop", key: Data())
+        let operation = RemoteOperation(repository: "App", name: "App", directory: "", command: .xcode(.init(.build)))
+        let now = Date.now
+        var records = (0...200).map { index in
+            HostRun(operation: operation, dashboard: dashboard, requestedAt: now.addingTimeInterval(-Double(index + 1)))
+        }
+        for index in 0..<200 {
+            records[index].finishedAt = records[index].requestedAt
+            records[index].state = .succeeded
+        }
+        try JSONEncoder().encode(records).write(to: root.appending(path: "RunHistory.json"))
+        let report = await RunHistory(root: root).report()
+        #expect(report.runs.count == 200)
+        #expect(report.runs.last?.id == records.last?.id)
+        #expect(report.runs.last?.state == .interrupted)
+    }
+
+    @Test func aLostFinalMessageLeavesTheTransferInterrupted() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let dashboard = HostPairing(id: UUID(), name: "Laptop", key: Data())
+        let operation = RemoteOperation(repository: "App", name: "App", directory: "", command: .xcode(.init(.build)))
+        let run = HostRun(operation: operation, dashboard: dashboard)
+        let history = RunHistory(root: root)
+        let send = history.tracking(run) { reply in
+            if case .operation(.finished) = reply { throw HostLinkError.timedOut }
+        }
+        try await send(.operation(.exited(0)))
+        await #expect(throws: HostLinkError.timedOut) { try await send(.operation(.finished())) }
+        history.interrupt(run.id)
+        #expect(await history.report().runs.first?.state == .interrupted)
+    }
+
+    @Test func aRetriedSubmissionReplacesTheInterruptedTransferInHistory() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let dashboard = HostPairing(id: UUID(), name: "Laptop", key: Data())
+        let submitted = Date.now.addingTimeInterval(-60)
+        let operation = RemoteOperation(repository: "Project", name: "Project", directory: "", command: .xcode(.init(.test)),
+                                        submission: .init(id: UUID(), requestedAt: submitted))
+        let run = HostRun(operation: operation, dashboard: dashboard)
+        let history = RunHistory(root: root)
+        let probe = history.tracking(run, tracksQueue: false) { _ in }
+        try await probe(.operation(.busy))
+        #expect(await history.report().runs.isEmpty)
+        history.begin(run)
+        history.record(.operation(.unavailable("Unavailable")), for: run.id)
+        history.begin(run)
+        history.record(.operation(.accepted(checkoutDirectory: "", outputDirectory: "", runner: "A")), for: run.id)
+        history.interrupt(run.id)
+        history.begin(HostRun(operation: operation, dashboard: dashboard))
+        history.record(.operation(.accepted(checkoutDirectory: "", outputDirectory: "", runner: "B")), for: run.id)
+        history.record(.operation(.exited(0)), for: run.id)
+        history.record(.operation(.finished()), for: run.id)
+        var earlier = operation
+        earlier.submission = .init(id: UUID(), requestedAt: submitted.addingTimeInterval(-30))
+        history.begin(HostRun(operation: earlier, dashboard: dashboard))
+        await history.flush()
+        let report = await RunHistory(root: root).report()
+        #expect(report.runs.map(\.state) == [.succeeded, .interrupted])
+        #expect(report.runs.first?.runner == "B")
+        #expect(report.runs.first?.requestedAt == submitted)
+    }
+
     @Test func aFailedAcceptanceReplyLeavesTheHeldSubmissionRetryable() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -2045,6 +2114,7 @@ struct HostPairingTests {
                     }
                     let remaining = try FileManager.default.contentsOfDirectory(atPath: directory.path).filter { $0.hasPrefix("waiter-") }
                     #expect(remaining == waiters)
+                    #expect(await host.operations.history.report().runs.map(\.state) == [.queued])
                 }
             }
         }
@@ -2211,6 +2281,22 @@ struct HostPairingTests {
             #expect(try await host.pool.status()?.waitingJobCount == 0)
             #expect(try await worker.pool.status()?.waitingJobCount == 0)
         }
+        let viewer = PairedMacs(store: MemorySecretStore(), name: "Viewer", role: .dashboard, browses: false)
+        let shared = try await pair(viewer, with: host.management)
+        try await waitUntil { host.management.ports[shared.id] != nil }
+        await viewer.checkStatus(of: shared.id, at: try local(host.management.ports[shared.id]))
+        guard case .runs(let report) = try await viewer.dashboardReply(.runs, from: shared) else {
+            throw HostLinkError.unexpectedReply
+        }
+        #expect(report.runs.map(\.runner) == ["Runner", "Managed", "Runner", "Managed"])
+        #expect(report.runs.allSatisfy {
+            $0.dashboard == "Dashboard" && $0.state == .failed && $0.exitCode == 3 && $0.startedAt != nil && $0.finishedAt != nil
+        })
+        #expect(report.runs.first?.target == "App")
+        #expect(await worker.operations.history.report().runs.isEmpty)
+        let restored = await RunHistory(root: host.installation.hostRoot).report()
+        #expect(restored.runs.map(\.id) == report.runs.map(\.id))
+        #expect(!String(decoding: try JSONEncoder().encode(report), as: UTF8.self).contains("host storage:"))
         await host.operations.timeline.flush()
         let timeline = try String(contentsOf: logs.appending(path: "github-job-timeline.jsonl"), encoding: .utf8)
         #expect(timeline.split(separator: "\n").contains {
