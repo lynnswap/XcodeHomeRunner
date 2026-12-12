@@ -288,8 +288,9 @@ extension VMImage {
                     continue
                 } catch {
                     // A failed boot or listener must not cancel another slot's assigned job.
-                    guard !Task.isCancelled else { return }
+                    if Task.isCancelled && error is CancellationError { return }
                     slot.failure = error.localizedDescription
+                    guard !Task.isCancelled else { return }
                     FileHandle.standardError.write(Data("VM \(slot.number): \(error.localizedDescription)\n".utf8))
                     do { try await Task.sleep(for: .seconds(15)) } catch { return }
                 }
@@ -318,7 +319,7 @@ extension VMImage {
                 }
             }
         } cleanup: {
-            var failures = [String]()
+            var failures = slots.compactMap { slot in slot.failure.map { "VM \(slot.number): \($0)" } }
             for slot in slots {
                 do {
                     try await retire(slot)
