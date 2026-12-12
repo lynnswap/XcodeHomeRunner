@@ -262,6 +262,31 @@ struct GitHubClientTests {
         #expect(await transport.requests.last?.url?.path == sets + "/1")
     }
 
+    @MainActor @Test func aPauseDuringCredentialRenewalStopsAcquisition() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let controls = PublicRunnerControls(installation: HostInstallation(homeDirectory: root))
+        let sets = "/_apis/runtime/runnerscalesets"
+        let id = UUID()
+        let session = #"{"sessionId":"\#(id)","messageQueueUrl":"https://example.com/queue","messageQueueAccessToken":"queue"}"#
+        let transport = GitHubTestTransport([
+            .init(path: "/actions/runner-registration", body: #"{"url":"https://example.com","token":"admin"}"#),
+            .init(path: sets, body: #"{"value":[{"id":1,"labels":[]}]}"#),
+            .init(path: sets + "/1/sessions", body: session),
+            .init(path: sets + "/1/acquirejobs", body: "", status: 401),
+            .init(path: sets + "/1/sessions/" + id.uuidString, body: session, beforeReply: {
+                await controls.apply(.init(id: UUID(), operation: .setPaused(true)))
+            }),
+        ])
+        let grant = GitHubRunnerScaleSet.Grant(repository: "example/Project", registrationToken: "test")
+        let set = try await GitHubRunnerScaleSet.connect(grant: grant, name: "runner", labels: [], owner: "runner",
+            sessionFile: root.appending(path: "session.json"), renewGrant: { grant }, transport: { try await transport.send($0) })
+        let acquired = try await set.acquire(1, stopped: { controls.isPaused })
+        #expect(controls.isPaused && !acquired)
+        #expect(await transport.requests.count == 5)
+    }
+
     @Test func aNewPublicScaleSetIsRemovedWhenOpeningItsSessionFails() async throws {
         let sets = "/_apis/runtime/runnerscalesets"
         let transport = GitHubTestTransport([
