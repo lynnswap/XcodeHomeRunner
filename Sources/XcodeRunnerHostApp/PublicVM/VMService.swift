@@ -1,0 +1,125 @@
+#if arch(arm64)
+import Darwin
+import Foundation
+import XcodeRunnerHostSupport
+import XcodeRunnerKit
+
+@available(macOS 27, *)
+extension VMImage {
+    func serve(repositoryID: Int) async throws {
+        let installation = HostInstallation()
+        guard !installation.isPaused() else { throw HostSettingsError("This Mac is paused.") }
+        let fd = open(installation.ownershipLock.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+        defer { close(fd) }
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+            throw HostSettingsError("Stop the native host before serving public VMs on this Mac.")
+        }
+        let store = KeychainSecretStore.managingHost(hostRoot: installation.hostRoot)
+        guard let data = try store.read(),
+              let manager = try JSONDecoder().decode(HostManagement.Record.self, from: data).manager else {
+            throw HostSettingsError("Pair this Mac with a managing host first.")
+        }
+        let pool = HostExecutionPool(directory: root.appending(path: "Pool"))
+        _ = try await pool.configure(maximumConcurrentJobs: 1)
+        let timeline = GitHubJobTimeline(logsDirectory: installation.logsDirectory)
+        let name = "xhr-public-\(manager.id.uuidString.lowercased())"
+        let request: @MainActor @Sendable (GitHubRunnerAccess) async throws -> HostLinkReply = { access in
+            try Task.checkCancellation()
+            guard !installation.isPaused() else { throw HostSettingsError("This Mac is paused.") }
+            return try await GitHubHostSettings.requestAdmission(from: manager, repositoryID: repositoryID, access: access)
+        }
+        let renew: @MainActor @Sendable () async throws -> GitHubRunnerScaleSet.Grant = {
+            guard case .runnerGrant(let grant) = try await request(.connectPublicVM) else { throw HostLinkError.unexpectedReply }
+            return grant
+        }
+
+        var activeSet: GitHubRunnerScaleSet?
+        try await Self.withCleanup {
+            while !Task.isCancelled && !installation.isPaused() {
+                try await withGuest { wire, listener in
+                    var dispatched = false
+                    // GitHub may withdraw an offer before acquisition. Nothing has entered the guest in that case.
+                    while !dispatched && !Task.isCancelled && !installation.isPaused() && wire.isWaiting {
+                        let grant = try await renew()
+                        let set = try await GitHubRunnerScaleSet.connect(
+                            grant: grant, name: name, labels: ["self-hosted", "macOS", "ARM64", "xcode-runnerkit-public"],
+                            owner: name, sessionFile: root.appending(path: "Session-\(repositoryID).json"), renewGrant: renew, serviceOwned: true
+                        )
+                        activeSet = set
+                        let trace = GitHubJobTimeline.Context(timeline: timeline, repositoryID: repositoryID, workload: .macOS,
+                                                              listener: .init(name: name))
+                        try await Self.withCleanup {
+                            print("Waiting for one public job in \(grant.repository).")
+                            try await set.listen(
+                                pool: pool, trace: trace, hasCapacity: { !installation.isPaused() && wire.isWaiting },
+                                isolatedGuest: true, workerIsRunning: { listener.workerStarted },
+                                whileAuthorized: { access in
+                                    guard wire.isWaiting else { throw HostSettingsError("The idle VM disconnected.") }
+                                    let check: GitHubRunnerAccess = access == .acceptJob ? .acceptPublicVMJob : .checkConnection
+                                    guard case .completed = try await request(check) else { throw HostLinkError.unexpectedReply }
+                                },
+                                begin: { try Task.checkCancellation() }, finish: {},
+                                run: { _, registered, launched in
+                                    dispatched = true
+                                    try await Self.dispatchJob(on: wire, set: set, name: name, registered: registered, launched: launched,
+                                                               retire: { try await listener.retire() }) {
+                                        guard case .completed = try await request(.acceptPublicVMJob) else { throw HostLinkError.unexpectedReply }
+                                    }
+                                }
+                            )
+                        } cleanup: {
+                            try await set.close()
+                        }
+                    }
+                }
+            }
+        } cleanup: {
+            try await activeSet?.removeScaleSet()
+        }
+    }
+
+    static func dispatchJob(
+        on wire: VMWire, set: GitHubRunnerScaleSet, name: String,
+        registered: (Int) -> Void, launched: () -> Void,
+        retire: @escaping @MainActor @Sendable () async throws -> Void, authorize: () async throws -> Void
+    ) async throws {
+        let configuration = try await set.configuration(name: name, workFolder: "_work")
+        registered(configuration.runner.id)
+        try await withCleanup {
+            try await authorize()
+            try await wire.send(VMTask.run(jit: configuration.encodedJITConfig))
+            launched()
+            // GitHub permits five days of execution in addition to listener startup and pickup.
+            let outcome = try await wire.receive(VMReport.self, timeout: .seconds(6 * 24 * 3600))
+            if let message = outcome.error {
+                let description = String(message.unicodeScalars.prefix(512).filter { !CharacterSet.controlCharacters.contains($0) })
+                throw HostSettingsError("The guest Actions listener could not start. \(description)")
+            }
+            guard outcome.exitStatus == 0 else {
+                throw HostSettingsError("The guest Actions listener failed.")
+            }
+        } cleanup: {
+            try await withCleanup {
+                try await retire()
+            } cleanup: {
+                try await set.removeRunner(configuration.runner.id)
+            }
+        }
+    }
+
+    static func withCleanup(
+        _ body: () async throws -> Void, cleanup: @escaping @MainActor () async throws -> Void
+    ) async throws {
+        let failure: (any Error)?
+        do { try await body(); failure = nil }
+        catch { failure = error }
+        do { try await Task { try await cleanup() }.value }
+        catch {
+            guard let failure else { throw error }
+            throw HostSettingsError("\(failure.localizedDescription) Cleanup failed: \(error.localizedDescription)")
+        }
+        if let failure { throw failure }
+    }
+}
+#endif

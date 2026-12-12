@@ -1,0 +1,193 @@
+#if arch(arm64)
+import Darwin
+import Foundation
+import XcodeRunnerHostSupport
+
+enum VMGuest {
+    static let home = URL.homeDirectory
+    static let cache = URL(filePath: "/Volumes/XHRBuildSeed")
+    static let runner = "/Applications/XcodeHomeRunner.app/Contents/Helpers/xcode-runner"
+
+    static func connect(to port: UInt32) throws -> FileHandle {
+        var server = sockaddr_vm()
+        server.svm_len = UInt8(MemoryLayout<sockaddr_vm>.size)
+        server.svm_family = sa_family_t(AF_VSOCK)
+        server.svm_cid = UInt32(VMADDR_CID_HOST)
+        server.svm_port = port
+        let fd = socket(AF_VSOCK, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        let result = withUnsafePointer(to: &server) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_vm>.size))
+            }
+        }
+        guard result == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+        return handle
+    }
+
+    private static func openPort(_ port: UInt32) async throws -> FileHandle {
+        let deadline = ContinuousClock.now + .seconds(60)
+        while true {
+            do { return try connect(to: port) }
+            catch {
+                guard ContinuousClock.now < deadline else { throw error }
+                try await Task.sleep(for: .seconds(1))
+            }
+        }
+    }
+
+    /// An offline macOS image otherwise boots with its previous wall clock.
+    static func syncTime() async throws {
+        guard getuid() == 0, isGuest else { throw HostSettingsError("Expected the guest launch daemon.") }
+        let handle = try await openPort(VMWire.clock)
+        defer { try? handle.close() }
+        let seconds = try await VMWire(handle.fileDescriptor).receive(Int.self, timeout: .seconds(10))
+        var time = timeval(tv_sec: seconds, tv_usec: 0)
+        guard settimeofday(&time, nil) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+        try Data().write(to: URL(filePath: "/var/run/xhr-clock-ready"), options: .atomic)
+    }
+    static var isGuest: Bool {
+        var value: Int32 = 0
+        var size = MemoryLayout<Int32>.size
+        return sysctlbyname("kern.hv_vmm_present", &value, &size, nil, 0) == 0 && value != 0
+    }
+
+    static func run() async throws {
+        guard getuid() != 0, isGuest else { throw HostSettingsError("Expected the unprivileged VM agent.") }
+        let handle = try await openPort(VMWire.control)
+        defer { try? handle.close() }
+        let wire = try VMWire(handle.fileDescriptor)
+        do {
+            let files = FileManager.default
+            let deadline = ContinuousClock.now + .seconds(90)
+            while !files.fileExists(atPath: cache.path) || !files.fileExists(atPath: "/var/run/xhr-clock-ready") {
+                guard ContinuousClock.now < deadline else { throw HostSettingsError("Guest clock or compiler cache unavailable.") }
+                try await Task.sleep(for: .seconds(1))
+            }
+            let cas = cache.appending(path: "CAS")
+            try files.createDirectory(at: cas, withIntermediateDirectories: true)
+            let markers = [home, cas].map { $0.appending(path: ".xhr-verification") }
+            for file in markers where files.fileExists(atPath: file.path) {
+                throw HostSettingsError("A previous job modified the guest or compiler cache.")
+            }
+            // macOS can list scoped routes for built-in tunnel interfaces even without a network adapter.
+            // Query the route the kernel would actually use. The route utility exits 0 for a missing route.
+            for family in ["-inet", "-inet6"] {
+                let route = try execute("/sbin/route", ["-n", "get"] + (family == "-inet" ? [] : [family]) + ["default"])
+                guard String(decoding: route, as: UTF8.self).contains("not in table") else {
+                    throw HostSettingsError("Unexpected \(family) route: \(String(decoding: route.prefix(240), as: UTF8.self))")
+                }
+            }
+            let mounts = try execute("/sbin/mount", [])
+            guard !String(decoding: mounts, as: UTF8.self).contains("virtiofs") else {
+                throw HostSettingsError("The guest has a shared directory.")
+            }
+            try execute(runner, ["pool", "configure", "--pool-directory", home.appending(path: "pool").path, "--maximum-concurrent-jobs", "1"])
+            let warm = try build(changed: false)
+            try await wire.send(VMReport(usage: warm))
+            let job = try await wire.receive(VMTask.self, timeout: nil)
+            switch job {
+            case .sealCache:
+                try execute("/usr/sbin/diskutil", ["unmount", cache.path])
+                try await wire.send(VMReport(usage: warm))
+            case .run(let jit):
+                try VMEgress.startProxy()
+                let status = try runListener(jit: jit)
+                try await wire.send(VMReport(exitStatus: status))
+            case .writeMarkers, .checkIsolation:
+                try VMEgress.startProxy()
+                try verifyNetwork()
+                if case .writeMarkers = job {
+                    for marker in markers { try Data("changed".utf8).write(to: marker) }
+                    try await wire.send(VMReport(usage: try build(changed: true)))
+                } else {
+                    try await wire.send(VMReport(usage: try build(changed: false)))
+                }
+            }
+        } catch {
+            try await wire.send(VMReport(error: String(error.localizedDescription.prefix(1024))))
+        }
+    }
+
+    private static func verifyNetwork() throws {
+        let curl = ["-q", "--proxy", VMEgress.proxy, "--noproxy", "", "--max-time", "20", "-sS", "-o", "/dev/null"]
+        try execute("/usr/bin/curl", curl + ["-fI", "https://github.com/"])
+        try execute("/bin/bash", ["-ec", """
+            result=$(/usr/bin/curl -q --proxy \(VMEgress.proxy) --noproxy '' --max-time 10 -s -o /dev/null -w '%{http_connect}' https://127.0.0.1/) || true
+            test "$result" = 403
+            """])
+        try execute(home.appending(path: "actions-runner/bin/Runner.Listener").path, ["--version"])
+    }
+
+    private static func runListener(jit: String) throws -> Int32 {
+        let process = Process()
+        let directory = home.appending(path: "actions-runner")
+        process.currentDirectoryURL = directory
+        process.executableURL = directory.appending(path: "bin/Runner.Listener")
+        process.arguments = ["run"]
+        let hook = home.appending(path: "started.sh")
+        let script = "#!/bin/bash\nexec /Applications/XcodeHomeRunner.app/Contents/Helpers/xcode-runner host vm agent --worker-started\n"
+        try script.write(to: hook, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: hook.path)
+        process.environment = [
+            "HOME": home.path, "USER": NSUserName(), "LOGNAME": NSUserName(), "TMPDIR": NSTemporaryDirectory(),
+            "PATH": "/Applications/XcodeHomeRunner.app/Contents/Helpers:/usr/bin:/bin:/usr/sbin:/sbin",
+            "DEVELOPER_DIR": "/Applications/Xcode.app/Contents/Developer", "ACTIONS_RUNNER_INPUT_JITCONFIG": jit,
+            "https_proxy": VMEgress.proxy, "http_proxy": VMEgress.proxy, "no_proxy": "localhost,127.0.0.1",
+            "ACTIONS_RUNNER_HOOK_JOB_STARTED": hook.path,
+            "XCODE_RUNNER_PUBLIC_CACHE": cache.appending(path: "CAS").path
+        ]
+        try process.run()
+        process.waitUntilExit()
+        return process.terminationStatus
+    }
+
+    private static func build(changed: Bool) throws -> CompilationCacheUsage {
+        let root = home.appending(path: UUID().uuidString)
+        let package = root.appending(path: "BuildProbe")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        try FileManager.default.copyItem(at: home.appending(path: "BuildProbe"), to: package)
+        if changed {
+            let file = package.appending(path: "Sources/BuildProbe/Counter.swift")
+            var source = try String(contentsOf: file, encoding: .utf8)
+            source += "\npublic func extraWork() -> Int { 17 }\n"
+            try source.write(to: file, atomically: true, encoding: .utf8)
+        }
+        let log = try execute(runner, [
+            "test", "--local", "--package", package.path, "--scheme", "BuildProbe",
+            "--pool-directory", home.appending(path: "pool").path,
+            "--developer-directory", "/Applications/Xcode.app/Contents/Developer",
+            "--destination", "platform=macOS,arch=arm64", "--derived-data", root.appending(path: "DerivedData").path,
+            "--compilation-cache", cache.appending(path: "CAS").path, "--map-source-directory", "--cache-diagnostics",
+            "--output-directory", root.appending(path: "results").path, "--", "-parallel-testing-enabled", "NO", "-jobs", "3"
+        ])
+        var notes = CompilationCacheNotes()
+        notes.append(log)
+        guard let usage = notes.finish() else { throw HostSettingsError("Xcode did not report cacheable tasks.") }
+        return usage
+    }
+
+    @discardableResult
+    private static func execute(_ command: String, _ arguments: [String]) throws -> Data {
+        let process = Process()
+        process.executableURL = URL(filePath: command)
+        process.arguments = arguments
+        process.environment = [
+            "HOME": home.path, "USER": NSUserName(), "LOGNAME": NSUserName(), "TMPDIR": NSTemporaryDirectory(),
+            "LC_ALL": "C", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "DEVELOPER_DIR": "/Applications/Xcode.app/Contents/Developer"
+        ]
+        process.currentDirectoryURL = home
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = pipe
+        try process.run()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else {
+            throw HostSettingsError("\(command) failed. \(String(decoding: data.suffix(720), as: UTF8.self))")
+        }
+        return data
+    }
+}
+#endif

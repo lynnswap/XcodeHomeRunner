@@ -9,6 +9,7 @@ package enum GitHubRunnerAccess: String, Codable, Sendable {
     case queuedJobs
     case checkConnection
     case acceptJob = "acceptPrivateJob"
+    case connectPublicVM, acceptPublicVMJob
 }
 
 /// One repository runner's GitHub scale set. An offer remains on GitHub until the host acquires it.
@@ -196,7 +197,7 @@ package struct GitHubRunnerScaleSet: Sendable {
 
     static func connect(
         grant: Grant, name: String, labels: [String], owner: String, sessionFile: URL, renewGrant: @escaping @Sendable () async throws -> Grant,
-        transport: @escaping GitHubClient.Transport = { try await URLSession.shared.data(for: $0) }
+        serviceOwned: Bool = false, transport: @escaping GitHubClient.Transport = { try await URLSession.shared.data(for: $0) }
     ) async throws -> Self {
         let credentials = try await credentials(repository: grant.repository, registrationToken: grant.registrationToken, transport: transport)
         let sets = credentials.url.appending(path: "_apis/runtime/runnerscalesets")
@@ -255,23 +256,38 @@ package struct GitHubRunnerScaleSet: Sendable {
             try await json(versioned(sessions), method: "POST", authorization: auth, body: body, transport: transport)
         }
         let session: Session
-        do { session = try await openSession() }
-        catch let conflict as GitHubError {
-            guard case .response(status: 409, message: _) = conflict else { throw conflict }
-            let saved: SavedSession
-            do { saved = try JSONDecoder().decode(SavedSession.self, from: Data(contentsOf: sessionFile)) }
-            catch CocoaError.fileReadNoSuchFile { throw conflict }
-            guard saved.set == id else { throw conflict }
-            do { try await delete(versioned(sessions.appending(path: saved.session.uuidString)), token: credentials.token, transport: transport) }
-            catch GitHubError.response(status: 404, message: _) { }
-            session = try await openSession()
-        }
-        do { try JSONEncoder().encode(SavedSession(set: id, session: session.sessionId)).write(to: sessionFile, options: .atomic) }
-        catch {
-            let original = error
-            do { try await delete(versioned(sessions.appending(path: session.sessionId.uuidString)), token: credentials.token, transport: transport) }
-            catch { throw HostSettingsError("\(original.localizedDescription) Could not close the new GitHub session: \(error.localizedDescription)") }
-            throw original
+        do {
+            do { session = try await openSession() }
+            catch let conflict as GitHubError {
+                guard case .response(status: 409, message: _) = conflict else { throw conflict }
+                let saved: SavedSession
+                do { saved = try JSONDecoder().decode(SavedSession.self, from: Data(contentsOf: sessionFile)) }
+                catch CocoaError.fileReadNoSuchFile { throw conflict }
+                guard saved.set == id else { throw conflict }
+                do { try await delete(versioned(sessions.appending(path: saved.session.uuidString)), token: credentials.token, transport: transport) }
+                catch GitHubError.response(status: 404, message: _) { }
+                session = try await openSession()
+            }
+            do { try JSONEncoder().encode(SavedSession(set: id, session: session.sessionId)).write(to: sessionFile, options: .atomic) }
+            catch {
+                let original = error
+                do { try await delete(versioned(sessions.appending(path: session.sessionId.uuidString)), token: credentials.token, transport: transport) }
+                catch { throw HostSettingsError("\(original.localizedDescription) Could not close the new GitHub session: \(error.localizedDescription)") }
+                throw original
+            }
+        } catch {
+            guard serviceOwned, existing == nil else { throw error }
+            let failure = error
+            do {
+                try await Task {
+                    try await delete(versioned(endpoint), token: credentials.token, transport: transport)
+                }.value
+            } catch GitHubError.response(status: 404, message: _) {
+                // The set was already removed.
+            } catch {
+                throw HostSettingsError("\(failure.localizedDescription) Could not remove the new scale set: \(error.localizedDescription)")
+            }
+            throw failure
         }
         let admin = Access(credentials) { _ in
             let grant = try await renewGrant()
@@ -319,6 +335,7 @@ package struct GitHubRunnerScaleSet: Sendable {
         trace context: GitHubJobTimeline.Context,
         hasCapacity: @escaping @MainActor @Sendable () -> Bool,
         jobCapacity: GitHubJobCapacity? = nil,
+        isolatedGuest: Bool = false,
         workerIsRunning: @escaping @MainActor @Sendable () throws -> Bool,
         whileAuthorized: @escaping @MainActor @Sendable (GitHubRunnerAccess) async throws -> Void,
         begin: @escaping @MainActor @Sendable () throws -> Void, finish: @escaping @MainActor @Sendable () -> Void,
@@ -333,7 +350,7 @@ package struct GitHubRunnerScaleSet: Sendable {
             $0.availableJobs = session.statistics?.totalAvailableJobs
         }
         defer { trace.record(.sessionStopped) }
-        let jobs = Jobs(pool: pool, set: self, trace: trace, workerIsRunning: workerIsRunning,
+        let jobs = Jobs(pool: pool, set: self, trace: trace, isolatedGuest: isolatedGuest, workerIsRunning: workerIsRunning,
                         authorize: { try await whileAuthorized(.acceptJob) }, begin: begin, finish: finish, run: run)
         jobs.capacity = jobCapacity
         try await withTaskCancellationHandler {
@@ -395,13 +412,17 @@ package struct GitHubRunnerScaleSet: Sendable {
                         try await Task.sleep(for: .seconds(2))
                     }
                 }
-                if let failure = jobs.failure { throw failure }
             } catch {
                 // A disconnected managing account stops admissions. A listener or network failure must not kill
                 // an accepted job while its runner still owns the checkout.
-                await jobs.drain(cancel: Task.isCancelled)
+                // A public guest cannot be trusted to report its own exit if the control plane is lost.
+                await jobs.drain(cancel: isolatedGuest || Task.isCancelled)
+                if isolatedGuest, let failure = jobs.failure {
+                    throw HostSettingsError("\(error.localizedDescription) \(failure.localizedDescription)")
+                }
                 throw error
             }
+            if let failure = jobs.failure { throw failure }
         } onCancel: {
             Task { @MainActor in await jobs.drain(cancel: true) }
         }
@@ -422,6 +443,7 @@ package struct GitHubRunnerScaleSet: Sendable {
         let pool: HostExecutionPool
         let set: GitHubRunnerScaleSet
         let trace: GitHubJobTimeline.Context
+        let isolatedGuest: Bool
         let workerIsRunning: @MainActor @Sendable () throws -> Bool
         let authorize: @MainActor @Sendable () async throws -> Void
         let begin: @MainActor @Sendable () throws -> Void
@@ -432,9 +454,43 @@ package struct GitHubRunnerScaleSet: Sendable {
         var failure: (any Error)?
         var holdsSlot = false
         var ended = false
-        private var request: Int64?
         private var admission: Admission?
         private var runnerID: Int?
+
+        // Zero is a placeholder. Only a UUID or a nonzero request can identify the same job across messages.
+        private struct JobIdentity {
+            var job: UUID?
+            var request: Int64?
+
+            init(job: UUID? = nil, request: Int64? = nil) {
+                self.job = job
+                self.request = request == 0 ? nil : request
+            }
+
+            init(_ event: Offer) {
+                self.init(job: event.details?.jobId, request: event.runnerRequestId)
+            }
+
+            var isEmpty: Bool { job == nil && request == nil }
+
+            func matches(_ other: Self) -> Bool {
+                if let job, let id = other.job { return job == id }
+                return request != nil && request == other.request
+            }
+
+            func supplemented(by other: Self, sameRunner: Bool = false) -> Self {
+                if sameRunner {
+                    // A runner-scoped start can supply the first real request ID for its earlier assignment.
+                    if let job, let id = other.job, job != id { return self }
+                    if let request, let id = other.request, request != id { return self }
+                } else if !matches(other) { return self }
+                return Self(job: job ?? other.job, request: request ?? other.request)
+            }
+        }
+
+        // A worker can pick up a different job from the one that prompted admission.
+        private var pending = JobIdentity()
+        private var workerJob = JobIdentity()
         private(set) var started = false
         private var wasAssigned = false
         private var pickupRead: Task<Void, Never>?
@@ -504,7 +560,7 @@ package struct GitHubRunnerScaleSet: Sendable {
             trace.record(.workerObserved) { $0.runnerID = runnerID }
         }
 
-        init(pool: HostExecutionPool, set: GitHubRunnerScaleSet, trace: GitHubJobTimeline.Context,
+        init(pool: HostExecutionPool, set: GitHubRunnerScaleSet, trace: GitHubJobTimeline.Context, isolatedGuest: Bool,
              workerIsRunning: @escaping @MainActor @Sendable () throws -> Bool,
              authorize: @escaping @MainActor @Sendable () async throws -> Void,
              begin: @escaping @MainActor @Sendable () throws -> Void, finish: @escaping @MainActor @Sendable () -> Void,
@@ -512,6 +568,7 @@ package struct GitHubRunnerScaleSet: Sendable {
             self.pool = pool
             self.set = set
             self.trace = trace
+            self.isolatedGuest = isolatedGuest
             self.workerIsRunning = workerIsRunning
             self.authorize = authorize
             self.begin = begin
@@ -532,19 +589,51 @@ package struct GitHubRunnerScaleSet: Sendable {
             let assigned = events.filter { $0.messageType == "JobAssigned" && outstanding($0.runnerRequestId, job: $0.details?.jobId) }
                 .min { age($0.details) < age($1.details) }
             if current != nil {
-                if request == nil { request = assigned?.runnerRequestId }
                 if assigned != nil || (statistics?.totalAssignedJobs ?? 0) > 0 { wasAssigned = true }
-                for event in events where event.messageType == "JobStarted" && ((runnerID != nil && event.runnerId == runnerID) || (request != nil && request != 0 && request == event.runnerRequestId)
-                        || (admission?.jobID != nil && admission?.jobID == event.details?.jobId)) {
-                    request = event.runnerRequestId
+                // A recovered session can learn the candidate after the hook. Only a matching start
+                // can promote an assignment without a runner ID to the worker's job.
+                if pending.isEmpty, let assigned,
+                   assigned.runnerId == nil || runnerID == nil || assigned.runnerId == runnerID {
+                    pending = JobIdentity(assigned)
+                }
+                for event in events where event.messageType == "JobAssigned" {
+                    if let id = event.runnerId, let runnerID, id != runnerID { continue }
+                    let identity = JobIdentity(event)
+                    pending = pending.supplemented(by: identity)
+                    let sameRunner = runnerID != nil && event.runnerId == runnerID
+                    workerJob = workerJob.supplemented(by: identity.supplemented(by: pending), sameRunner: sameRunner)
+                }
+                for event in events where event.messageType == "JobStarted" {
+                    let identity = JobIdentity(event)
+                    if let id = event.runnerId {
+                        guard id == runnerID else { continue }
+                    } else {
+                        // A completed assignment cannot trigger admission, but may identify a start
+                        // batched with its completion when recovering a session from a count alone.
+                        if workerJob.isEmpty, pending.isEmpty, let candidate = events.first(where: {
+                            $0.messageType == "JobAssigned" && $0.runnerId == nil && identity.matches(JobIdentity($0))
+                        }) {
+                            pending = JobIdentity(candidate)
+                        }
+                        guard (workerJob.isEmpty ? pending : workerJob).matches(identity) else { continue }
+                    }
+                    if !identity.isEmpty {
+                        workerJob = identity.supplemented(by: workerJob, sameRunner: event.runnerId != nil).supplemented(by: pending)
+                    }
                     started = true
                 }
-                // A completion naming our worker also confirms it ran, even if its start event was truncated.
-                if let runnerID, events.contains(where: { $0.messageType == "JobCompleted" && $0.runnerId == runnerID }) { started = true }
-                let withdrawn = request == 0 && admission?.jobID != nil
-                    ? admission?.jobID.map(completedJobs.contains) == true
-                    : request.map(completed.contains) == true
-                if !started, withdrawn { current?.cancel() }
+                for event in events where event.messageType == "JobCompleted" {
+                    if let id = event.runnerId {
+                        guard id == runnerID else { continue }
+                    } else {
+                        // The start hook alone never authorizes retirement using the original offer.
+                        guard workerJob.matches(JobIdentity(event)) else { continue }
+                    }
+                    started = true
+                    if isolatedGuest { current?.cancel() }
+                }
+                let withdrawn = events.contains { $0.messageType == "JobCompleted" && pending.matches(JobIdentity($0)) }
+                if !started, workerJob.isEmpty, withdrawn { current?.cancel() }
                 else if !started, !holdsSlot, statistics?.totalAssignedJobs == 0,
                         wasAssigned || statistics?.totalAvailableJobs == 0 { current?.cancel() }
                 return
@@ -596,7 +685,7 @@ package struct GitHubRunnerScaleSet: Sendable {
 
         private func start(_ id: Int64?, details: Offer.Details?, source: GitHubJobTimeline.AdmissionSource, pollID: UUID?) {
             let assigned = source == .assignment || source == .assignmentCount
-            request = id
+            pending = JobIdentity(job: details?.jobId, request: id)
             // An assigned runner can pick up a different job. Keep the evidence that caused admission.
             let turn = capacity?.takeDiscoveryTurn(for: trace.listener.name)
             let candidateID = capacity?.candidates[trace.listener.name]?.job.id
@@ -626,8 +715,9 @@ package struct GitHubRunnerScaleSet: Sendable {
                     }
                     outcome = Task.isCancelled ? .cancelled : .finished
                 } catch {
-                    if !Task.isCancelled { failure = error }
-                    outcome = Task.isCancelled || error is CancellationError ? .cancelled : .failed
+                    let cancelled = error is CancellationError || (error as? URLError)?.code == .cancelled
+                    if !Task.isCancelled || (isolatedGuest && !cancelled) { failure = error }
+                    outcome = failure == nil || error is CancellationError ? .cancelled : .failed
                 }
                 trace.record(.admissionEnded) {
                     identify(&$0)
@@ -887,6 +977,15 @@ package struct GitHubRunnerScaleSet: Sendable {
             }
         } catch GitHubError.response(status: 404, message: _) { }
         do { try FileManager.default.removeItem(at: sessionFile) } catch CocoaError.fileNoSuchFile { }
+    }
+
+    /// The dedicated VM service owns this set across all of its short-lived sessions.
+    func removeScaleSet() async throws {
+        do {
+            try await admin.perform { credentials in
+                try await Self.delete(Self.versioned(endpoint), token: credentials.token, transport: transport)
+            }
+        } catch GitHubError.response(status: 404, message: _) {}
     }
 
     private static func delete(_ url: URL, token: String, transport: GitHubClient.Transport) async throws {
