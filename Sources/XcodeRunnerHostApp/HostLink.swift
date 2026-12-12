@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import XcodeRunnerHostSupport
+import XcodeRunnerKit
 import Network
 import Security
 import Synchronization
@@ -48,7 +49,7 @@ enum HostLinkRequest: Codable, Sendable {
 /// Reads or changes a paired Mac's settings. The Mac answers with its settings afterwards.
 enum HostSettingsRequest: Codable, Sendable {
     case read
-    case configurePool(PoolSettingsDraft.Changes)
+    case configurePool(HostExecutionPool.ConfigurationUpdate)
     case saveStorage(directory: String)
     /// Saves the Xcode that the Mac's jobs use when they name none, as its `Contents/Developer` directory, or `nil`
     /// for the Xcode that `xcode-select` names.

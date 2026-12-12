@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import XcodeRunnerHostSupport
+import XcodeRunnerKit
 import Network
 import Observation
 
@@ -105,10 +106,10 @@ final class PairedMacSettings {
     /// - Parameter send: Sends the changes to the Mac named `macName` and returns the settings it answers with.
     /// - Returns: Whether the Mac saved a different job limit, so that its runner registrations need updating.
     func applyPoolConfiguration(
-        on macName: String, send: (PoolSettingsDraft.Changes) async throws -> HostSettingsReport
+        on macName: String, send: (HostExecutionPool.ConfigurationUpdate) async throws -> HostSettingsReport
     ) async -> Bool {
         guard let report, canApplyPoolConfiguration else { return false }
-        let changes: PoolSettingsDraft.Changes
+        let changes: HostExecutionPool.ConfigurationUpdate
         do {
             changes = try poolDraft.changes(isNewPool: report.isNewPool)
         } catch {

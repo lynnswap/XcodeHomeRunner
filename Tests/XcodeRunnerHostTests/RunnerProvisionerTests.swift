@@ -484,7 +484,7 @@ struct RunnerProvisionerTests {
                                    labels: ["self-hosted", "macOS", "ARM64", "xcode-runnerkit", "ios-simulator-26.5", "xcode-26.6"])
         // A custom Mac label saved before workload routing must not move legacy Simulator jobs into the check queue.
         try HostInstallation(homeDirectory: root).saveRunnerLabels([RunnerWorkload.checks.rawValue])
-        _ = try await base.configureHosted(maximumConcurrentJobs: 1, macOSJobs: 1, checkJobs: 3)
+        _ = try await base.configureHosted(.init(maximumConcurrentJobs: 1, macOSJobs: 1, checkJobs: 3))
         let first = try await provisioner.reconcile(repositories: [firstRepository], capacity: 1, token: "token")
         #expect(first.first?.registeredCount == 5 && first.first?.desiredCount == 5)
         _ = try await provisioner.reconcile(repositories: [firstRepository], capacity: 1, token: "token")

@@ -7,7 +7,7 @@ enum ManagedMacsRequest: Codable, Sendable {
     /// - Parameter refreshing: A Mac whose settings the host reads again first, because the dashboard shows its pane.
     case read(refreshing: HostPairing.ID?)
     case listRunners
-    case configurePool(PoolSettingsDraft.Changes, mac: HostPairing.ID)
+    case configurePool(HostExecutionPool.ConfigurationUpdate, mac: HostPairing.ID)
     case saveStorage(directory: String, mac: HostPairing.ID)
     case saveXcode(developerDirectory: String?, mac: HostPairing.ID)
     case saveBuildService(path: String?, mac: HostPairing.ID)

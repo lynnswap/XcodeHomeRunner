@@ -30,15 +30,16 @@ struct HostSettingsServiceTests {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let service = service(at: root)
-        _ = try await service.update(.pool(maximumConcurrentJobs: 4, simulatorRetention: .forever, macOSJobs: 1, checkJobs: 3))
-        let result = try await service.update(.pool(maximumConcurrentJobs: 3, simulatorRetention: nil))
+        _ = try await service.update(.pool(.init(maximumConcurrentJobs: 4, simulatorRetention: .forever, macOSJobs: 1, checkJobs: 3)))
+        let patch = try JSONDecoder().decode(HostSettingsUpdate.self, from: Data(#"{"scope":"pool","maximumConcurrentJobs":3,"checkJobs":0}"#.utf8))
+        let result = try await service.update(patch)
         #expect(result.state == "saved")
         let saved = try #require(try service.pool.configuration())
         #expect(saved.maximumConcurrentJobs == 3 && saved.simulatorRetention == .forever)
-        #expect(saved.macOSJobs == 1 && saved.checkJobs == 3)
+        #expect(saved.macOSJobs == 1 && saved.checkJobs == 0)
 
         await #expect(throws: (any Error).self) {
-            try await service.update(.pool(maximumConcurrentJobs: 8, simulatorRetention: .idleTimeout(minutes: 0)))
+            try await service.update(.pool(.init(maximumConcurrentJobs: 8, simulatorRetention: .idleTimeout(minutes: 0))))
         }
         #expect(try service.pool.configuration()?.maximumConcurrentJobs == 3)
     }

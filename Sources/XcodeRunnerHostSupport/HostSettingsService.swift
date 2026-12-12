@@ -34,7 +34,7 @@ extension HostJobOptions {
 }
 
 package enum HostSettingValue: Codable, Sendable, Equatable {
-    case null, bool(Bool), integer(Int), string(String), array([HostSettingValue]), object([String: HostSettingValue])
+    case null, bool(Bool), integer(Int), string(String), array([HostSettingValue]), retention(HostExecutionPool.SimulatorRetention)
 
     package init(from decoder: any Decoder) throws {
         let value = try decoder.singleValueContainer()
@@ -43,7 +43,7 @@ package enum HostSettingValue: Codable, Sendable, Equatable {
         else if let result = try? value.decode(Int.self) { self = .integer(result) }
         else if let result = try? value.decode(String.self) { self = .string(result) }
         else if let result = try? value.decode([HostSettingValue].self) { self = .array(result) }
-        else { self = .object(try value.decode([String: HostSettingValue].self)) }
+        else { self = .retention(try value.decode(HostExecutionPool.SimulatorRetention.self)) }
     }
 
     package func encode(to encoder: any Encoder) throws {
@@ -54,7 +54,7 @@ package enum HostSettingValue: Codable, Sendable, Equatable {
         case .integer(let value): try container.encode(value)
         case .string(let value): try container.encode(value)
         case .array(let value): try container.encode(value)
-        case .object(let value): try container.encode(value)
+        case .retention(let value): try container.encode(value)
         }
     }
 }
@@ -94,8 +94,8 @@ package struct HostSettingsUpdateResult: Codable, Sendable {
     package let errors: [String]
 }
 
-package enum HostSettingsUpdate: Codable, Sendable {
-    case pool(maximumConcurrentJobs: Int?, simulatorRetention: HostExecutionPool.SimulatorRetention?, macOSJobs: Int? = nil, checkJobs: Int? = nil)
+package enum HostSettingsUpdate: Decodable, Sendable {
+    case pool(HostExecutionPool.ConfigurationUpdate)
     case buildService(path: String?)
     /// - Parameter developerDirectory: An Xcode's `Contents/Developer` directory, or `nil` for the system selection.
     case xcode(developerDirectory: String?)
@@ -118,8 +118,8 @@ package enum HostSettingsUpdate: Codable, Sendable {
         }
     }
 
-    private enum CodingKeys: String, CodingKey, CaseIterable {
-        case scope, maximumConcurrentJobs, macOSJobs, checkJobs, simulatorRetention, path, developerDirectory, directory, selectedRepositoryIDs
+    private enum CodingKeys: String, CodingKey {
+        case scope, path, developerDirectory, directory, selectedRepositoryIDs
         case labels, paused
     }
     private struct AnyKey: CodingKey {
@@ -135,22 +135,20 @@ package enum HostSettingsUpdate: Codable, Sendable {
         let fields: Set<String>
         switch scope {
         case .pool:
-            fields = ["scope", "maximumConcurrentJobs", "macOSJobs", "checkJobs", "simulatorRetention"]
-            let maximum = try container.decodeIfPresent(Int.self, forKey: .maximumConcurrentJobs)
-            let macOS = try container.decodeIfPresent(Int.self, forKey: .macOSJobs)
-            let checks = try container.decodeIfPresent(Int.self, forKey: .checkJobs)
-            let retention = try container.decodeIfPresent(HostExecutionPool.SimulatorRetention.self, forKey: .simulatorRetention)
-            for key in [CodingKeys.maximumConcurrentJobs, .macOSJobs, .checkJobs, .simulatorRetention] where container.contains(key) {
-                if try container.decodeNil(forKey: key) { throw HostSettingsError("\(key.rawValue) cannot be null.") }
+            let update = try HostExecutionPool.ConfigurationUpdate(from: decoder)
+            let pool = try decoder.container(keyedBy: HostExecutionPool.ConfigurationUpdate.CodingKeys.self)
+            fields = Set(HostExecutionPool.ConfigurationUpdate.CodingKeys.allCases.map(\.rawValue) + ["scope"])
+            for key in pool.allKeys {
+                if try pool.decodeNil(forKey: key) { throw HostSettingsError("\(key.rawValue) cannot be null.") }
             }
-            if container.contains(.simulatorRetention) {
-                let nested = try container.superDecoder(forKey: .simulatorRetention).container(keyedBy: AnyKey.self)
-                let allowed = retention == .forever ? Set(["mode"]) : Set(["mode", "minutes"])
+            if pool.contains(.simulatorRetention) {
+                let nested = try pool.superDecoder(forKey: .simulatorRetention).container(keyedBy: AnyKey.self)
+                let allowed = update.simulatorRetention == .forever ? Set(["mode"]) : Set(["mode", "minutes"])
                 if let unknown = nested.allKeys.first(where: { !allowed.contains($0.stringValue) }) {
                     throw HostSettingsError("Unknown simulatorRetention field: \(unknown.stringValue)")
                 }
             }
-            self = .pool(maximumConcurrentJobs: maximum, simulatorRetention: retention, macOSJobs: macOS, checkJobs: checks)
+            self = .pool(update)
         case .buildService:
             fields = ["scope", "path"]
             guard container.contains(.path) else { throw HostSettingsError("Specify path, or null to clear the build service override.") }
@@ -184,35 +182,18 @@ package enum HostSettingsUpdate: Codable, Sendable {
         try validate()
     }
 
-    package func encode(to encoder: any Encoder) throws {
-        var container = encoder.container(keyedBy: CodingKeys.self)
-        try container.encode(scope, forKey: .scope)
-        switch self {
-        case .pool(let maximum, let retention, let macOS, let checks):
-            try container.encodeIfPresent(maximum, forKey: .maximumConcurrentJobs)
-            try container.encodeIfPresent(macOS, forKey: .macOSJobs)
-            try container.encodeIfPresent(checks, forKey: .checkJobs)
-            try container.encodeIfPresent(retention, forKey: .simulatorRetention)
-        case .buildService(let path):
-            try container.encode(path, forKey: .path)
-        case .xcode(let developerDirectory): try container.encode(developerDirectory, forKey: .developerDirectory)
-        case .storage(let directory): try container.encode(directory, forKey: .directory)
-        case .githubRepositories(let ids): try container.encode(ids, forKey: .selectedRepositoryIDs)
-        case .runnerLabels(let labels): try container.encode(labels, forKey: .labels)
-        case .paused(let isPaused): try container.encode(isPaused, forKey: .paused)
-        }
-    }
-
     private static func requireAbsolutePath(_ value: String) throws {
         guard value.hasPrefix("/") else { throw HostSettingsError("Enter an absolute filesystem path.") }
     }
 
     func validate() throws {
         switch self {
-        case .pool(let maximum, let retention, let macOS, let checks):
-            guard maximum != nil || macOS != nil || checks != nil || retention != nil else { throw HostSettingsError("Specify a pool setting to update.") }
-            if [maximum, macOS, checks].compactMap({ $0 }).contains(where: { $0 < 0 }) { throw HostSettingsError("Job limits must be zero or greater.") }
-            if let retention, case .idleTimeout(let minutes) = retention, minutes <= 0 {
+        case .pool(let update):
+            guard !update.isEmpty else { throw HostSettingsError("Specify a pool setting to update.") }
+            if [update.maximumConcurrentJobs, update.macOSJobs, update.checkJobs].compactMap({ $0 }).contains(where: { $0 < 0 }) {
+                throw HostSettingsError("Job limits must be zero or greater.")
+            }
+            if case .idleTimeout(let minutes) = update.simulatorRetention, minutes <= 0 {
                 throw HostSettingsError("Simulator idle timeout minutes must be positive.")
             }
         case .buildService(let path): if let path { try Self.requireAbsolutePath(path) }
@@ -238,37 +219,14 @@ package struct HostSettingsService: Sendable {
     private let hostRequest: @Sendable (HostSettingsBridgeRequest) async throws -> HostSettingsBridgeResponse
 
     package init(
-        installation: HostInstallation = .init(), pool: HostExecutionPool? = nil,
+        installation: HostInstallation = .init(),
         installedXcodes: @escaping @Sendable () -> [InstalledXcode] = InstalledXcode.installed,
         hostRequest: @escaping @Sendable (HostSettingsBridgeRequest) async throws -> HostSettingsBridgeResponse = HostSettingsBridge().request
     ) {
         self.installation = installation
-        self.pool = pool ?? HostExecutionPool(directory: installation.poolDirectory)
+        self.pool = HostExecutionPool(directory: installation.poolDirectory)
         self.installedXcodes = installedXcodes
         self.hostRequest = hostRequest
-    }
-
-    @discardableResult
-    package func saveDeveloperDirectory(_ url: URL?) throws -> URL? {
-        try installation.saveDeveloperDirectory(url)
-    }
-
-    @discardableResult
-    package func configurePool(
-        maximumConcurrentJobs: Int? = nil, simulatorRetention: HostExecutionPool.SimulatorRetention? = nil,
-        macOSJobs: Int? = nil, checkJobs: Int? = nil
-    ) async throws -> HostExecutionPool.Configuration {
-        try await pool.configureHosted(maximumConcurrentJobs: maximumConcurrentJobs, macOSJobs: macOSJobs,
-                                       checkJobs: checkJobs, simulatorRetention: simulatorRetention)
-    }
-
-    package func requestStorageDirectory(_ directory: URL) async throws -> URL {
-        try await installation.requestStorageDirectory(directory)
-    }
-
-    @discardableResult
-    package func saveBuildServiceExecutableURL(_ url: URL?) throws -> URL? {
-        try installation.saveBuildServiceExecutableURL(url)
     }
 
     package func getSettings(scope: HostSettingsScope? = nil) async -> HostSettingsSnapshot {
@@ -297,15 +255,15 @@ package struct HostSettingsService: Sendable {
         try update.validate()
         var errors: [String] = []
         switch update {
-        case .pool(let maximum, let retention, let macOS, let checks):
-            do { try await configurePool(maximumConcurrentJobs: maximum, simulatorRetention: retention, macOSJobs: macOS, checkJobs: checks) }
+        case .pool(let changes):
+            do { try await pool.configureHosted(changes) }
             catch let failure as HostExecutionPool.ConfigurationCleanupFailure { errors.append(failure.localizedDescription) }
         case .buildService(let path):
-            try saveBuildServiceExecutableURL(path.map { URL(filePath: $0) })
+            try installation.saveBuildServiceExecutableURL(path.map { URL(filePath: $0) })
         case .xcode(let developerDirectory):
-            try saveDeveloperDirectory(developerDirectory.map { URL(filePath: $0) })
+            try installation.saveDeveloperDirectory(developerDirectory.map { URL(filePath: $0) })
         case .storage(let directory):
-            _ = try await requestStorageDirectory(URL(filePath: directory))
+            _ = try await installation.requestStorageDirectory(URL(filePath: directory))
         case .githubRepositories(let ids):
             switch try await hostRequest(.updateRepositories(ids)) {
             case .repositories(let saved, let synchronizationError):
@@ -337,20 +295,20 @@ package struct HostSettingsService: Sendable {
         var maximum = count("maximumConcurrentJobs", defaultValue: HostInstallation.defaultMaximumConcurrentJobs)
         var macOS = count("macOSJobs")
         var checks = count("checkJobs")
+        let defaultTimeout = HostSettingValue.retention(.idleTimeout(minutes: 20))
         var retention = HostSetting(
-            key: "simulatorRetention", scope: .pool, type: "object", defaultValue: .object(["mode": .string("idleTimeout"), "minutes": .integer(20)]),
-            constraints: ["minutesMinimum": .integer(1)],
-            choices: [.init(value: .object(["mode": .string("forever")]), label: "Keep idle Simulators indefinitely"), .init(value: .object(["mode": .string("idleTimeout"), "minutes": .integer(20)]), label: "Delete after idle minutes")],
-            appliesAt: "nextSimulatorLeaseOrMaintenance"
+            key: "simulatorRetention", scope: .pool, type: "object", defaultValue: defaultTimeout,
+            constraints: ["minutesMinimum": .integer(1)], choices: [], appliesAt: "nextSimulatorLeaseOrMaintenance"
         )
+        var timeout = defaultTimeout
         do {
             let configuration = try pool.configuration()
             macOS.value = configuration.map { .integer($0.macOSJobs ?? 0) } ?? .null
             checks.value = configuration.map { .integer($0.checkJobs ?? 0) } ?? .null
             maximum.value = configuration.map { .integer($0.maximumConcurrentJobs) } ?? .null
-            retention.value = try configuration.map { try Self.value($0.simulatorRetention) } ?? .null
-            if let configuration, case .idleTimeout(let minutes) = configuration.simulatorRetention {
-                retention.choices[1] = .init(value: .object(["mode": .string("idleTimeout"), "minutes": .integer(minutes)]), label: "Delete after idle minutes")
+            retention.value = configuration.map { .retention($0.simulatorRetention) } ?? .null
+            if let configuration, case .idleTimeout = configuration.simulatorRetention {
+                timeout = .retention(configuration.simulatorRetention)
             }
         } catch {
             maximum.readError = error.localizedDescription
@@ -358,6 +316,10 @@ package struct HostSettingsService: Sendable {
             checks.readError = error.localizedDescription
             retention.readError = error.localizedDescription
         }
+        retention.choices = [
+            .init(value: .retention(.forever), label: "Keep idle Simulators indefinitely"),
+            .init(value: timeout, label: "Delete after idle minutes"),
+        ]
         return [maximum, macOS, checks, retention]
     }
 
@@ -453,9 +415,5 @@ package struct HostSettingsService: Sendable {
             defaultValue: .array([]), constraints: ["uniqueItems": .bool(true)],
             choices: settings.choices.map { .init(value: .integer($0.id), label: $0.fullName) }, appliesAt: "repositorySynchronization", editable: editable
         )
-    }
-
-    private static func value(_ value: some Encodable) throws -> HostSettingValue {
-        try JSONDecoder().decode(HostSettingValue.self, from: JSONEncoder().encode(value))
     }
 }
