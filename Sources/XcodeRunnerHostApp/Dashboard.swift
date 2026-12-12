@@ -3,6 +3,7 @@ import NavigationStackController
 import Observation
 import ServiceManagement
 import SwiftUI
+import XcodeRunnerHostSupport
 
 /// The app opened without a host: a menu bar item and a window that show the host paired with this Mac.
 ///
@@ -358,6 +359,15 @@ final class DashboardWindowModel: PaneWindowModel {
     // AppKit reattaches both hosting views during a transition. Only the settled page starts network requests.
     fileprivate(set) var isNavigating = false
     var runnerInventory: (host: UUID, macs: [RunnerMacStatus])?
+
+    func showRunners(_ report: ManagedMacsReport, on host: UUID) throws {
+        guard let macs = report.runnerMacs else {
+            throw HostSettingsError("Update XcodeHomeRunner on the host to read runner availability.")
+        }
+        // Earlier hosts numbered the report before polling. A settings read can overtake the slot reply.
+        pairing.macsManaged(by: host).show(report)
+        runnerInventory = (host, macs.filter { $0.publicVM == nil })
+    }
 
     func inventory(for host: UUID) -> [RunnerMacStatus]? {
         guard pane == .runners, let runnerInventory, runnerInventory.host == host else { return nil }

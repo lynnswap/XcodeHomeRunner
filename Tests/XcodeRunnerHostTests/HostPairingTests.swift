@@ -1162,7 +1162,14 @@ struct HostPairingTests {
         await dashboard.checkStatus(of: shown.id, at: hostEndpoint)
         #expect(pane.draft?.runnerLabels == "old")
         let native = try #require(pane.report)
+        var slowPoll = host.managedMacsRelay.report(for: shown.id, on: host)
         let priorCapacity = await host.managedMacs.readRunnerSlots()
+        slowPoll.runnerMacs = [try #require(slowPoll.runnerMacs?.first)] + priorCapacity
+        await dashboard.checkStatus(of: shown.id, at: hostEndpoint)
+        model.pane = .runners
+        try model.showRunners(slowPoll, on: shown.id)
+        #expect(model.inventory(for: shown.id)?.last == priorCapacity.last)
+        model.pane = .settings(.managedMac(mac.id))
 
         // The VM service uses only the outbound pairing. It never advertises a native host.
         let (server, endpoint) = try await listener(key: mac.pairing.symmetricKey, identity: mac.id.uuidString) {
@@ -1193,7 +1200,9 @@ struct HostPairingTests {
             return
         }
         model.pane = .runners
-        model.runnerInventory = (shown.id, try #require(inventory.runnerMacs))
+        try model.showRunners(slowPoll, on: shown.id)
+        #expect(model.inventory(for: shown.id)?.last?.publicVM == pane.publicVM)
+        try model.showRunners(inventory, on: shown.id)
         let status = try #require(inventory.runnerMacs?.last)
         #expect(status.publicVM == pane.publicVM)
         #expect(status.slots.available == 0 && status.slots.workloads == nil)
@@ -1214,7 +1223,7 @@ struct HostPairingTests {
         _ = await runner.answer(.saveRunnerLabels(["new"]))
         await host.managedMacs.checkStatus(of: mac.id, at: nativeEndpoint)
         await dashboard.checkStatus(of: shown.id, at: hostEndpoint)
-        #expect(!managed.show(inventory))
+        try model.showRunners(inventory, on: shown.id)
         #expect(model.inventory(for: shown.id)?.last?.publicVM == nil)
         #expect(pane.draft?.runnerLabels == "new")
         #expect(!pane.hasEdits)
