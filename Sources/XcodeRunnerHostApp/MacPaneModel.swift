@@ -277,7 +277,7 @@ final class MacPaneModel: PaneSaving {
 
     func editPublicStorage(_ path: String, target: PublicRunnerChange.Target) {
         guard publicVM?.target == target else { return }
-        storageEdit = (target, path)
+        storageEdit = path == publicVM?.details?.storage?.directory.path ? nil : (target, path)
         storageFailure = nil
     }
 

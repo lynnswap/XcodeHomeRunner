@@ -1169,6 +1169,9 @@ struct HostPairingTests {
         #expect(throws: HostSettingsError.self) { try storage.request(alias.appending(path: "New").path) }
         let aliased = try VMStorage(initial: alias, record: root.appending(path: "alias.json"))
         #expect(throws: HostSettingsError.self) { try aliased.request(source.appending(path: "New").path) }
+        try files.removeItem(at: alias)
+        try files.createSymbolicLink(at: alias, withDestinationURL: root)
+        #expect(aliased.directory == source.resolvingSymlinksInPath())
         try storage.request(destination.path)
         let resumed = try VMStorage(initial: source, record: record)
         #expect(resumed.directory.path == source.path)

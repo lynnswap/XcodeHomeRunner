@@ -17,9 +17,10 @@ final class VMStorage {
     private struct Location: Codable, Equatable, Sendable {
         let directory: URL
         let volume: String
+        let inode: UInt64?
 
         init(_ url: URL, new: Bool = false) throws {
-            directory = url.standardizedFileURL
+            directory = new ? url.standardizedFileURL : url.standardizedFileURL.resolvingSymlinksInPath()
             let existing = new ? directory.deletingLastPathComponent() : directory
             var info = statfs()
             guard statfs(existing.path, &info) == 0 else {
@@ -42,11 +43,18 @@ final class VMStorage {
                 parent.deleteLastPathComponent()
             }
             volume = uuid
+            if new { inode = nil }
+            else {
+                var identity = stat()
+                guard lstat(directory.path, &identity) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+                inode = identity.st_ino
+            }
         }
 
         func check(new: Bool = false) throws {
-            guard try Self(directory, new: new).volume == volume else {
-                throw HostSettingsError("The selected volume for \(directory.path) is no longer mounted.")
+            let current = try Self(directory, new: new)
+            guard current.volume == volume, inode == nil || current.inode == inode else {
+                throw HostSettingsError("The selected folder or volume for \(directory.path) is no longer mounted.")
             }
         }
     }
@@ -161,7 +169,7 @@ final class VMStorage {
             try await verify(destination, lock)
             try Task.checkCancellation()
             try checkCopy()
-            try save(Selection(active: target))
+            try save(Selection(active: Location(destination)))
         } catch {
             var message = "Could not move VM storage to \(destination.path). \(error.localizedDescription)"
             if let created {
