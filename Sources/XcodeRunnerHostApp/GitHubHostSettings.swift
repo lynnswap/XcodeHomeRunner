@@ -59,7 +59,11 @@ final class GitHubHostSettings {
     /// This Mac's pairing with a managing host, which then registers this Mac's runners instead.
     @ObservationIgnored weak var management: HostManagement?
     private var pairedProvisioners: [HostPairing.ID: RunnerProvisioner] = [:]
-    private var configuration = GitHubHostConfiguration()
+    private var configuration = GitHubHostConfiguration() {
+        didSet {
+            if oldValue.repositories != configuration.repositories { updateRepositoryChoices() }
+        }
+    }
     private var connectionTask: Task<Void, Never>?
     private var synchronizationTask: Task<Void, Never>?
     var selectedRepositoryIDs: Set<Int> = []
@@ -73,7 +77,10 @@ final class GitHubHostSettings {
             }
         }
     }
-    private(set) var repositories: [GitHubRepository] = []
+    private(set) var repositories: [GitHubRepository] = [] {
+        didSet { if oldValue != repositories { updateRepositoryChoices() } }
+    }
+    private(set) var selectableRepositories: [GitHubRepository] = []
     /// The installations of the app that GitHub listed with the repositories.
     private var installations: [GitHubInstallation] = []
     private(set) var runnerStatuses: [RepositoryRunnerStatus] = []
@@ -117,16 +124,17 @@ final class GitHubHostSettings {
         )
         do {
             configuration = try GitHubHostConfiguration.load(from: record)
+            updateRepositoryChoices()
             selectedRepositoryIDs = Set(configuration.repositories.map(\.id))
         } catch {
             errorMessage = "Could not read GitHub settings: \(error.localizedDescription)"
         }
     }
 
-    var selectableRepositories: [GitHubRepository] {
+    private func updateRepositoryChoices() {
         var combined: [Int: GitHubRepository] = [:]
         for repository in configuration.repositories + repositories { combined[repository.id] = repository }
-        return combined.values.sorted { $0.fullName.localizedStandardCompare($1.fullName) == .orderedAscending }
+        selectableRepositories = combined.values.sorted { $0.fullName.localizedStandardCompare($1.fullName) == .orderedAscending }
     }
 
     func compilationCacheRepositoryID(for name: String?) async -> Int? {
