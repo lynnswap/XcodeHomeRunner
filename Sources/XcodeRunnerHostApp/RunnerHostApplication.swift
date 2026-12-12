@@ -644,7 +644,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
                     while !Task.isCancelled {
                         await settings.github.preparePackageAccess()
                         guard !Task.isCancelled else { break }
-                        if !settings.isSaving { await settings.github.synchronize() }
+                        if !settings.isApplyingPoolConfiguration { await settings.github.synchronize() }
                         do { try await Task.sleep(for: .seconds(300)) }
                         catch { break }
                     }
@@ -870,7 +870,7 @@ private final class RunnerHost: NSObject, NSApplicationDelegate {
 
     private func updatePoolMenuItem() {
         dashboardItem?.isHidden = !canOpenDashboard
-        if let counts = settings.jobCounts {
+        if let counts = settings.poolStatus?.jobCounts(including: settings.additionalPoolStatus) {
             poolMenuItem?.title = "\(counts.active) running · Limit \(counts.limit)"
         } else {
             poolMenuItem?.title = settings.poolError == nil ? "Execution pool not configured" : "Execution pool unavailable"

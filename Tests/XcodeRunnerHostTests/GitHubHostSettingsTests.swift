@@ -380,9 +380,9 @@ struct GitHubHostSettingsTests {
         let model = HostSettingsModel(installation: installation)
         model.github.storageIsReady = true
         await model.refreshPoolStatus()
-        model.poolDraft.capacityInput = "24"
+        model.runnerDraft.pool.capacityInput = "24"
         await model.applyPoolConfiguration()
-        #expect(model.saveError == nil)
+        #expect(model.runnerDraft.errors[.pool] == nil)
         #expect(model.poolStatus?.configuration.maximumConcurrentJobs == 24)
         #expect(model.github.errorMessage?.contains("Sign in") == true)
         #expect(try GitHubHostConfiguration.load(from: record).repositories == [repository])

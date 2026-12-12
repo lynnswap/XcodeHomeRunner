@@ -162,51 +162,12 @@ final class MacPaneModel: PaneSaving {
         }
     }
 
-    // MARK: Runner labels
+    var draft: RunnerSettingsDraft? { thisMac?.runnerDraft ?? paired?.runnerDraft }
 
-    /// The labels being edited for the Mac's runners, separated by commas.
-    var runnerLabelsInput: String {
-        get { thisMac?.runnerLabelsInput ?? paired?.runnerLabelsInput ?? "" }
-        set {
-            thisMac?.runnerLabelsInput = newValue
-            paired?.runnerLabelsInput = newValue
-        }
+    /// A field waits for earlier writes in the same Save and stays disabled until its own write finishes.
+    func isSaving(_ field: RunnerSetting) -> Bool {
+        draft?.save.pending.contains(field) == true || (thisMac?.writes ?? paired?.writes)?.contains(field) == true
     }
-
-    var isSavingRunnerLabels: Bool {
-        runnerSave?.pending.contains(.runnerLabels) == true || thisMac?.isSavingRunnerLabels ?? paired?.isSavingRunnerLabels ?? false
-    }
-    // A value can be saved once it is edited, and after a failure, when saving the same value again can repair what
-    // failed.
-
-    var canSaveRunnerLabels: Bool {
-        guard let report, !isSavingRunnerLabels else { return false }
-        return RunnerLabels.parse(runnerLabelsInput) != report.runnerLabels || runnerLabelsError != nil
-    }
-    var runnerLabelsError: String? { thisMac?.runnerLabelsError ?? paired?.runnerLabelsError }
-
-    // MARK: Xcode execution
-
-    /// The job limit and Simulator retention being edited.
-    var poolDraft: PoolSettingsDraft {
-        get { thisMac?.poolDraft ?? paired?.poolDraft ?? PoolSettingsDraft() }
-        set {
-            thisMac?.poolDraft = newValue
-            paired?.poolDraft = newValue
-        }
-    }
-
-    var isApplyingPoolConfiguration: Bool {
-        runnerSave?.pending.contains(.pool) == true || thisMac?.isSaving ?? paired?.isSaving ?? false
-    }
-    /// A pool without saved settings takes the ones shown.
-    var canApplyPoolConfiguration: Bool {
-        guard let report, thisMac?.canApplyPoolConfiguration ?? paired?.canApplyPoolConfiguration ?? false else { return false }
-        let failed = report.poolError != nil || poolConfigurationError != nil || report.configurationCleanupError != nil
-            || report.simulatorPoolError != nil
-        return report.isNewPool || poolDraft.isEdited || failed
-    }
-    var poolConfigurationError: String? { thisMac?.saveError ?? paired?.saveError }
 
     // MARK: Xcode
 
@@ -233,18 +194,6 @@ final class MacPaneModel: PaneSaving {
         return choices
     }
 
-    /// The chosen Xcode, or `nil` for the one that `xcode-select` names.
-    var selectedXcode: XcodeChoice.ID? {
-        get {
-            let input = thisMac?.xcodeSelectionInput ?? paired?.xcodeSelectionInput ?? ""
-            return input.isEmpty ? nil : input
-        }
-        set {
-            thisMac?.xcodeSelectionInput = newValue ?? ""
-            paired?.xcodeSelectionInput = newValue ?? ""
-        }
-    }
-
     /// The saved Xcode, as its choice names it.
     private var savedXcode: XcodeChoice.ID? { report?.savedDeveloperDirectory?.path(percentEncoded: false) }
 
@@ -254,45 +203,21 @@ final class MacPaneModel: PaneSaving {
         return developerDirectory.hasSuffix(inApplication) ? String(developerDirectory.dropLast(inApplication.count)) : nil
     }
 
-    var isSavingXcode: Bool { runnerSave?.pending.contains(.xcode) == true || thisMac?.isSavingXcode ?? paired?.isSavingXcode ?? false }
-    var canSaveXcodeSelection: Bool {
-        !isSavingXcode && (selectedXcode != savedXcode || report?.xcodeError != nil || xcodeSaveError != nil)
-    }
     /// Why jobs that name no Xcode fail: the saved Xcode is no longer on the Mac.
     var savedXcodeProblem: String? {
         guard report?.savedXcodeIsMissing == true, let savedXcode else { return nil }
         let location = Self.xcodeApplication(at: savedXcode) ?? savedXcode
         return "The saved Xcode at \(location) is no longer installed on \(mac.object). Jobs that name no Xcode fail until another one is saved."
     }
-    var xcodeSaveError: String? { thisMac?.xcodeSaveError ?? paired?.xcodeSaveError }
 
     // MARK: Build service
 
-    /// The path of the build service's executable, or an empty string to save none.
-    var buildServiceInput: String {
-        get { thisMac?.buildServiceInput ?? paired?.buildServiceInput ?? "" }
-        set {
-            thisMac?.buildServiceInput = newValue
-            paired?.buildServiceInput = newValue
-        }
-    }
-
-    /// The saved build service, as its input shows it.
     private var savedBuildService: String { report?.savedBuildService?.path(percentEncoded: false) ?? "" }
 
-    var isSavingBuildService: Bool {
-        runnerSave?.pending.contains(.buildService) == true || thisMac?.isSavingBuildService ?? paired?.isSavingBuildService ?? false
-    }
-    /// Whether the Mac reports its build service, so that the pane can show and save it.
-    var showsBuildService: Bool { report?.reportsBuildService == true }
-    /// A path that could not be read is not the one shown, so only an edit replaces it.
-    var canSaveBuildService: Bool { showsBuildService && !isSavingBuildService && buildServiceInput != savedBuildService }
-    /// Why the jobs that use the saved build service fail: no file is at its path on the Mac.
     var savedBuildServiceProblem: String? {
         guard report?.savedBuildServiceIsMissing == true else { return nil }
         return "No file is at \(savedBuildService) on \(mac.object). Jobs that name no build service fail until another one is saved."
     }
-    var buildServiceSaveError: String? { thisMac?.buildServiceSaveError ?? paired?.buildServiceSaveError }
 
     func chooseBuildService() {
         guard let thisMac else { return }
@@ -301,24 +226,8 @@ final class MacPaneModel: PaneSaving {
 
     // MARK: Storage
 
-    var storageDirectoryInput: String {
-        get { thisMac?.storageDirectoryInput ?? paired?.storageDirectoryInput ?? "" }
-        set {
-            thisMac?.storageDirectoryInput = newValue
-            paired?.storageDirectoryInput = newValue
-        }
-    }
+    var canEditStorageDirectory: Bool { report?.canEditStorage == true && !isSaving(.storage) }
 
-    var isSavingStorage: Bool {
-        runnerSave?.pending.contains(.storage) == true || thisMac?.isSavingStorage ?? paired?.isSavingStorage ?? false
-    }
-    var canEditStorageDirectory: Bool { report?.canEditStorage == true && !isSavingStorage }
-    var canSaveStorageDirectory: Bool {
-        guard canEditStorageDirectory, let report else { return false }
-        return storageDirectoryInput != report.savedStorageDirectory?.path(percentEncoded: false) ?? ""
-            || report.storageError != nil || storageSaveError != nil
-    }
-    var storageSaveError: String? { thisMac?.storageSaveError ?? paired?.storageSaveError }
     /// Whether a panel can choose the storage folder and the build service. Another Mac's files are not shown in a
     /// panel on this Mac.
     var canChooseFiles: Bool { thisMac != nil }
@@ -341,47 +250,38 @@ final class MacPaneModel: PaneSaving {
 
     // MARK: Saving
 
-    private var runnerSave: SettingsSave<RunnerSetting>? { thisMac?.runnerSave ?? paired?.runnerSave }
+    var saveProgress: (completed: Int, total: Int)? { draft?.save.progress }
 
-    var saveProgress: (completed: Int, total: Int)? { runnerSave?.progress }
-
-    /// A Mac that does not answer shows no values, so it has none to save. While the Mac cannot apply an edited job
-    /// limit or Simulator retention, as while it registers runners, Save waits, so that it saves every edit.
-    var canSave: Bool {
-        guard let report, !isSaving else { return false }
-        if report.isNewPool || poolDraft.isEdited, !canApplyPoolConfiguration { return false }
-        return canSaveRunnerLabels || canApplyPoolConfiguration || canSaveXcodeSelection || canSaveBuildService
-            || canSaveStorageDirectory
+    private var fieldsToSave: [RunnerSetting] {
+        guard let report, let draft, !isSaving else { return [] }
+        var fields = draft.editedFields(in: report)
+        if report.isNewPool { fields.insert(.pool) }
+        if fields.contains(.pool), !report.canApplyPoolConfiguration || isSaving(.pool) { return [] }
+        let retryPool = report.poolError != nil || draft.errors[.pool] != nil
+            || report.configurationCleanupError != nil || report.simulatorPoolError != nil
+        if retryPool, report.canApplyPoolConfiguration { fields.insert(.pool) }
+        if draft.errors[.runnerLabels] != nil { fields.insert(.runnerLabels) }
+        if report.xcodeError != nil || draft.errors[.xcode] != nil { fields.insert(.xcode) }
+        if report.storageError != nil || draft.errors[.storage] != nil { fields.insert(.storage) }
+        if !report.canEditStorage { fields.remove(.storage) }
+        // The limit comes first because saving labels can start runner registration.
+        return RunnerSetting.allCases.filter { fields.contains($0) && !isSaving($0) }
     }
 
+    var canSave: Bool { !fieldsToSave.isEmpty }
+
     var hasEdits: Bool {
-        guard let report else { return false }
-        return RunnerLabels.parse(runnerLabelsInput) != report.runnerLabels || poolDraft.isEdited
-            || selectedXcode != savedXcode || showsBuildService && buildServiceInput != savedBuildService
-            || storageDirectoryInput != report.savedStorageDirectory?.path(percentEncoded: false) ?? ""
+        guard let report, let draft else { return false }
+        return !draft.editedFields(in: report).isEmpty
     }
 
     func revert() {
         guard let report else { return }
-        runnerLabelsInput = RunnerLabels.text(report.runnerLabels)
-        poolDraft.revert()
-        selectedXcode = savedXcode
-        buildServiceInput = savedBuildService
-        storageDirectoryInput = report.savedStorageDirectory?.path(percentEncoded: false) ?? ""
+        draft?.revert(to: report)
     }
 
-    /// Saves the values that can be saved now, one after the other, because the Mac applies one change at a time.
-    /// Each input takes edits again once its value is saved.
     func save() {
-        guard canSave, let runnerSave else { return }
-        var fields: [RunnerSetting] = []
-        // The limit comes first because saving labels can start runner registration.
-        if canApplyPoolConfiguration { fields.append(.pool) }
-        if canSaveRunnerLabels { fields.append(.runnerLabels) }
-        if canSaveXcodeSelection { fields.append(.xcode) }
-        if canSaveBuildService { fields.append(.buildService) }
-        if canSaveStorageDirectory { fields.append(.storage) }
-        runnerSave.start(fields) { [source, registrationsChanged] field in
+        draft?.save.start(fieldsToSave) { [source, registrationsChanged] field in
             switch (source, field) {
             case (.thisMac(let settings), .pool): await settings.applyPoolConfiguration()
             case (.thisMac(let settings), .runnerLabels): await settings.saveRunnerLabelsInput()

@@ -79,7 +79,7 @@ final class OverviewModel: PaneSaving {
     /// changes the runners that it registers.
     var isWaitingForGitHub: Bool {
         switch source {
-        case .thisMac(let settings): settings.isSaving
+        case .thisMac(let settings): settings.isApplyingPoolConfiguration
         case .host(let hosts, let host): hosts.settings(of: host.id)?.isChangingGitHub ?? false
         }
     }
