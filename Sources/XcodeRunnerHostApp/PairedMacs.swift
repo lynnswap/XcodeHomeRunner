@@ -26,20 +26,19 @@ final class PairedMacSettings {
     private(set) var publicVM: PublicRunnerStatus?
     @ObservationIgnored private var publicExpiry: Task<Void, Never>?
     @ObservationIgnored private var pendingChange: (
-        change: PublicRunnerChange, session: UUID, repository: Int, reply: AsyncStream<PublicRunnerChange.Receipt>.Continuation
+        change: PublicRunnerChange, target: PublicRunnerChange.Target, reply: AsyncStream<PublicRunnerChange.Receipt>.Continuation
     )?
 
     var awaitingPublicChange: Bool { pendingChange != nil }
 
-    func requestPublicChange(_ operation: PublicRunnerChange.Operation) async throws {
-        guard let vm = publicVM, vm.state != .offline, vm.details?.isPaused != nil,
-              let session = vm.details?.hostSample.clock?.session else {
-            throw HostSettingsError("Connect an updated public runner before changing its settings.")
+    func requestPublicChange(_ operation: PublicRunnerChange.Operation, target: PublicRunnerChange.Target) async throws {
+        guard publicVM?.target == target, publicVM?.state != .offline else {
+            throw HostSettingsError("The public runner changed or went offline. Check its settings before trying again.")
         }
         guard !awaitingPublicChange else { throw HostSettingsError("Another change is being saved on this runner.") }
         let change = PublicRunnerChange(id: UUID(), operation: operation)
         let (answers, reply) = AsyncStream<PublicRunnerChange.Receipt>.makeStream()
-        pendingChange = (change, session, vm.repositoryID, reply)
+        pendingChange = (change, target, reply)
         defer { reply.finish(); pendingChange = nil }
         let receipt = try await HostLink.within(PairedMacs.settingsInterval * 6) {
             var iterator = answers.makeAsyncIterator()
@@ -51,8 +50,7 @@ final class PairedMacSettings {
 
     func publicRunnerReply() -> HostLinkReply {
         guard let pendingChange else { return .completed }
-        guard pendingChange.session == publicVM?.details?.hostSample.clock?.session,
-              pendingChange.repository == publicVM?.repositoryID else {
+        guard pendingChange.target == publicVM?.target else {
             pendingChange.reply.yield(.init(id: pendingChange.change.id, error: "The public service restarted. Check its settings."))
             return .completed
         }
@@ -1065,12 +1063,13 @@ final class PairedMacs: MacList {
     func setPaused(_ isPaused: Bool, of id: HostPairing.ID) async {
         guard let mac = mac(id), let settings = settings[id] else { return }
         await settings.setPaused(isPaused, on: mac.name) { isPaused in
-            if settings.publicVM != nil {
-                try await settings.requestPublicChange(.setPaused(isPaused))
-            } else {
-                settings.show(try await self.requestSettings(.setPaused(isPaused), from: mac))
-            }
+            settings.show(try await self.requestSettings(.setPaused(isPaused), from: mac))
         }
+    }
+
+    func changePublic(_ operation: PublicRunnerChange.Operation, target: PublicRunnerChange.Target, of id: HostPairing.ID) async throws {
+        guard let settings = settings[id] else { throw HostLinkError.unreachable("The Mac is no longer paired.") }
+        try await settings.requestPublicChange(operation, target: target)
     }
 
     func restart(_ id: HostPairing.ID) async {
@@ -1403,7 +1402,7 @@ extension HostLinkRequest {
             switch request {
             case .read(refreshing: nil), .discover, .pair, .confirmCode, .cancelPairing: HostLink.requestTimeout
             case .read, .listRunners: HostLink.requestTimeout * 3
-            case .configurePool, .saveStorage, .saveXcode, .saveBuildService, .saveRunnerLabels, .setPaused, .restart,
+            case .changePublic, .configurePool, .saveStorage, .saveXcode, .saveBuildService, .saveRunnerLabels, .setPaused, .restart,
                  .remove:
                 PairedMacs.changeTimeout
             }

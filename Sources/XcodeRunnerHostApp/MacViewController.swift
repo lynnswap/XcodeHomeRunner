@@ -70,8 +70,8 @@ private struct PublicRunnerSections: View {
                     ErrorText(message)
                 }
             }
-            if let paused = vm.details?.isPaused {
-                Toggle("Take new jobs", isOn: Binding(get: { !paused }, set: { model.setPaused(!$0) }))
+            if let paused = vm.details?.isPaused, let target = vm.target {
+                Toggle("Take new jobs", isOn: Binding(get: { !paused }, set: { model.setPublicPaused(!$0, target: target) }))
                     .disabled(model.isChangingPause || vm.state == .offline)
                     .accessibilityIdentifier("take-new-jobs")
                 if paused {

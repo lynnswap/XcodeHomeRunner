@@ -862,8 +862,12 @@ struct HostControl: AsyncParsableCommand {
         over bridge: HostSettingsBridge = .init(),
         _ request: (HostPairing.ID) throws -> ManagedMacsRequest
     ) async throws -> ManagedMacsReport.Mac {
-        let id = try await managedID(mac, on: host, over: bridge)
-        guard case .macs(let report) = try await reply(to: .macs(request(id)), on: host, over: bridge),
+        let (id, publicVM) = try await managedRunner(mac, on: host, over: bridge)
+        var change = try request(id)
+        if let target = publicVM?.target, case .setPaused(let paused, _) = change {
+            change = .changePublic(.setPaused(paused), target: target, mac: id)
+        }
+        guard case .macs(let report) = try await reply(to: .macs(change), on: host, over: bridge),
               var answered = report.macs.first(where: { $0.id == id }) else { throw unexpectedAnswer }
         answered.publicVM = report.runnerMacs?.first { $0.id == id }?.publicVM
         return answered
@@ -873,6 +877,12 @@ struct HostControl: AsyncParsableCommand {
         _ mac: String, on host: PairedMac?,
         over bridge: HostSettingsBridge = .init()
     ) async throws -> HostPairing.ID {
+        try await managedRunner(mac, on: host, over: bridge).0
+    }
+
+    @MainActor private static func managedRunner(
+        _ mac: String, on host: PairedMac?, over bridge: HostSettingsBridge
+    ) async throws -> (HostPairing.ID, PublicRunnerStatus?) {
         guard case .macs(let list) = try await reply(to: .macs(.read(refreshing: nil)), on: host, over: bridge) else {
             throw unexpectedAnswer
         }
@@ -884,7 +894,7 @@ struct HostControl: AsyncParsableCommand {
         guard named.count == 1 else {
             throw HostSettingsError("The host manages \(named.count) Macs named \(mac). Pass the ID of one.")
         }
-        return match.id
+        return (match.id, list.runnerMacs?.first { $0.id == match.id }?.publicVM)
     }
 
     /// Signs the host out or reloads its repositories, and prints its answer. The host reports what went wrong with

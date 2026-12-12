@@ -7,6 +7,7 @@ enum ManagedMacsRequest: Codable, Sendable {
     /// - Parameter refreshing: A Mac whose settings the host reads again first, because the dashboard shows its pane.
     case read(refreshing: HostPairing.ID?)
     case listRunners
+    case changePublic(PublicRunnerChange.Operation, target: PublicRunnerChange.Target, mac: HostPairing.ID)
     case configurePool(HostExecutionPool.ConfigurationUpdate, mac: HostPairing.ID)
     case saveStorage(directory: String, mac: HostPairing.ID)
     case saveXcode(developerDirectory: String?, mac: HostPairing.ID)
@@ -132,6 +133,11 @@ struct RunnerSlots: Codable, Equatable, Sendable {
 
 /// One edit travels back with the next authenticated VM report. Its receipt confirms the write on the runner.
 struct PublicRunnerChange: Codable, Sendable {
+    struct Target: Codable, Equatable, Sendable {
+        let session: UUID
+        let repository: Int
+    }
+
     enum Operation: Codable, Sendable {
         case setPaused(Bool)
     }
@@ -170,6 +176,11 @@ struct PublicRunnerStatus: Codable, Equatable, Sendable {
         let macOS: String?
         let xcode: String?
         let preflight: CompilationCacheUsage
+    }
+
+    var target: PublicRunnerChange.Target? {
+        guard details?.isPaused != nil, let session = details?.hostSample.clock?.session else { return nil }
+        return .init(session: session, repository: repositoryID)
     }
 
     var repositoryTitle: String { repository ?? "Repository \(repositoryID)" }
@@ -329,12 +340,10 @@ final class ManagedMacsRelay {
             case .saveRunnerLabels(let labels, let mac):
                 try await relay(.saveRunnerLabels(labels), to: mac)
                 registrationsChanged = true
+            case .changePublic(let operation, let target, let mac):
+                try await macs.changePublic(operation, target: target, of: mac)
             case .setPaused(let isPaused, let mac):
-                if let settings = macs.settings(of: mac), settings.publicVM != nil {
-                    try await settings.requestPublicChange(.setPaused(isPaused))
-                } else {
-                    try await relay(.setPaused(isPaused), to: mac)
-                }
+                try await relay(.setPaused(isPaused), to: mac)
             case .restart(let mac):
                 try await relay(.restart, to: mac)
             case .remove(let mac):

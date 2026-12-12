@@ -1236,8 +1236,13 @@ struct HostPairingTests {
         await activity.value
         // The service polls its manager as it would during a real job. Only an acknowledged change updates the toggle.
         let controls = PublicRunnerControls(installation: runner.installation)
+        let target = try #require(pane.publicVM?.target)
+        let stale = PublicRunnerChange.Target(session: UUID(), repository: target.repository)
+        await managed.setPublicPaused(true, target: stale, of: mac.id)
+        #expect(pane.pauseError != nil)
+        #expect(host.managedMacs.settings(of: mac.id)?.awaitingPublicChange == false)
         for paused in [true, false] {
-            let task = Task { await managed.setPaused(paused, of: mac.id) }
+            let task = Task { await managed.setPublicPaused(paused, target: target, of: mac.id) }
             defer { task.cancel() }
             try await waitUntil { host.managedMacs.settings(of: mac.id)?.awaitingPublicChange == true }
             let poll = HostLinkRequest.publicRunnerReport(repositoryID: repository.id, state: .running, details: details, activity: [])
