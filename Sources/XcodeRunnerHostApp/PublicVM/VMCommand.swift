@@ -58,7 +58,7 @@ struct VMCommand: AsyncParsableCommand {
         @OptionGroup var options: Options
         @Option(help: "GitHub ID of a selected public repository.") var repositoryID: Int
         @MainActor func run() async throws {
-            try await options.perform { image in try await image.serve(repositoryID: repositoryID) }
+            try await VMImage.serve(initial: URL(filePath: options.image, directoryHint: .isDirectory), repositoryID: repositoryID)
         }
     }
 

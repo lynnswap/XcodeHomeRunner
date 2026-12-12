@@ -140,6 +140,7 @@ struct PublicRunnerChange: Codable, Sendable {
 
     enum Operation: Codable, Sendable {
         case setPaused(Bool)
+        case saveStorage(directory: String)
     }
 
     struct Receipt: Codable, Equatable, Sendable {
@@ -169,6 +170,15 @@ struct PublicRunnerStatus: Codable, Equatable, Sendable {
         let hostSample: RunnerMetricSample
         var isPaused: Bool?
         var receipt: PublicRunnerChange.Receipt?
+        var storage: Storage?
+    }
+
+    struct Storage: Codable, Equatable, Sendable {
+        let directory: URL
+        let pending: URL?
+        let volumes: [RunnerVolume]?
+        let copying: Bool
+        let error: String?
     }
 
     /// Captured by the trusted guest during preflight, before a workflow enters the VM.

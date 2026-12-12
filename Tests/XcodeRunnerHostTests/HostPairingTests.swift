@@ -1150,6 +1150,71 @@ struct HostPairingTests {
         #expect(!macs.isDiscovering)
     }
 
+    @Test func publicStorageSwitchesOnlyAfterVerifyingTheCopiedTemplate() async throws {
+        let files = FileManager.default
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? files.removeItem(at: root) }
+        let source = root.appending(path: "Original", directoryHint: .isDirectory)
+        let destination = root.appending(path: "New storage", directoryHint: .isDirectory)
+        let record = root.appending(path: "settings.json")
+        try files.createDirectory(at: source, withIntermediateDirectories: true)
+        let template = ["HardwareModel", "MachineID", "AuxiliaryStorage", "System.asif", "Cache.asif"]
+        for name in template + [".xhr-transient-vm", "Session-7.json", "VM.lock"] {
+            try Data(name.utf8).write(to: source.appending(path: name))
+        }
+        let storage = try VMStorage(initial: source, record: record)
+        #expect(!files.fileExists(atPath: record.path))
+        #expect(throws: (any Error).self) { try storage.request(root.path) }
+        let alias = root.appending(path: "Template alias")
+        try files.createSymbolicLink(at: alias, withDestinationURL: source)
+        #expect(throws: HostSettingsError.self) { try storage.request(alias.appending(path: "New").path) }
+        let aliased = try VMStorage(initial: alias, record: root.appending(path: "alias.json"))
+        #expect(throws: HostSettingsError.self) { try aliased.request(source.appending(path: "New").path) }
+        try files.removeItem(at: alias)
+        try files.createSymbolicLink(at: alias, withDestinationURL: root)
+        #expect(aliased.directory == source.resolvingSymlinksInPath())
+        try storage.request(destination.path)
+        let resumed = try VMStorage(initial: source, record: record)
+        #expect(resumed.directory.path == source.path)
+        let interrupted = root.appending(path: "interrupted.json")
+        await resumed.moveIfNeeded { (copy: URL, _: FileHandle) async throws in
+            try files.copyItem(at: record, to: interrupted)
+            #expect(resumed.directory.path == source.path)
+            #expect(try files.contentsOfDirectory(atPath: copy.path).sorted() == (template + ["VM.lock"]).sorted())
+            for name in template {
+                #expect(try Data(contentsOf: copy.appending(path: name)) == Data(name.utf8))
+            }
+        }
+        #expect(resumed.status(volumes: nil).error == nil)
+        #expect(resumed.directory.path == destination.path)
+        #expect(try Data(contentsOf: source.appending(path: "System.asif")) == Data("System.asif".utf8))
+        let locked = root.appending(path: "locked.json")
+        try files.copyItem(at: interrupted, to: locked)
+        let maintenance = try VMStorage.lock(destination)
+        let blocked = try VMStorage(initial: source, record: locked)
+        await blocked.moveIfNeeded { _, _ in Issue.record("A locked template was replaced.") }
+        #expect(blocked.directory.path == source.path)
+        #expect(try Data(contentsOf: destination.appending(path: "System.asif")) == Data("System.asif".utf8))
+        #expect(throws: HostSettingsError.self) { _ = try VMStorage.lock(destination) }
+        try maintenance.close()
+        let disposable = destination.appending(path: ".xhr-transient-vm")
+        try files.createDirectory(at: disposable, withIntermediateDirectories: false)
+        let recovery = try VMStorage(initial: source, record: interrupted)
+        try Data("partial".utf8).write(to: destination.appending(path: "System.asif"), options: .atomic)
+        await recovery.moveIfNeeded { (copy: URL, _: FileHandle) async throws in
+            #expect(try Data(contentsOf: copy.appending(path: "System.asif")) == Data("System.asif".utf8))
+        }
+        #expect(recovery.directory.path == destination.path)
+        #expect(!files.fileExists(atPath: disposable.path))
+        try resumed.request(root.appending(path: "Failed").path)
+        await resumed.moveIfNeeded { _, _ in throw HostSettingsError("Verification failed.") }
+        let restarted = try VMStorage(initial: source, record: record)
+        #expect(restarted.directory.path == destination.path)
+        #expect(restarted.pending == nil)
+        #expect(!files.fileExists(atPath: root.appending(path: "Failed").path))
+        #expect(restarted.status(volumes: nil).error?.contains("Verification failed.") == true)
+    }
+
     @Test func publicVMReportsReachBothSidebarsWithoutOfferingNativeSlots() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -1218,6 +1283,8 @@ struct HostPairingTests {
             cpuCount: 6, memoryBytes: 12 * 1024 * 1024 * 1024, volumeFreeBytes: 50_000_000_000,
             guest: .init(macOS: "27.2.1", xcode: "27.3", preflight: usage), hostSample: latest, isPaused: false
         )
+        let storage = try VMStorage(initial: runner.installation.hostRoot, record: root.appending(path: "vm.json"))
+        details.storage = storage.status(volumes: [])
         let update = HostLinkRequest.publicRunnerReport(
             repositoryID: repository.id, state: .running, details: details, activity: [first, latest]
         )
@@ -1235,7 +1302,7 @@ struct HostPairingTests {
         activity.cancel()
         await activity.value
         // The service polls its manager as it would during a real job. Only an acknowledged change updates the toggle.
-        let controls = PublicRunnerControls(installation: runner.installation)
+        let controls = PublicRunnerControls(installation: runner.installation, storage: storage)
         let target = try #require(pane.publicVM?.target)
         let stale = PublicRunnerChange.Target(session: UUID(), repository: target.repository)
         await managed.setPublicPaused(true, target: stale, of: mac.id)
@@ -1269,6 +1336,34 @@ struct HostPairingTests {
             #expect(pane.publicVM?.state == (paused ? .finishing : .running))
             #expect(!pane.isChangingPause && pane.pauseError == nil)
         }
+        let newFolder = root.appending(path: "NewVM").path
+        #expect(pane.showsSave && !pane.hasEdits)
+        pane.editPublicStorage(newFolder, target: target)
+        let reopened = MacPaneModel(macs: managed, id: mac.id, relay: (dashboard, shown.id), removed: {})
+        #expect(reopened.publicStoragePath == newFolder && reopened.canSave)
+        #expect(pane.canSave)
+        pane.revert()
+        #expect(pane.publicStoragePath == runner.installation.hostRoot.path)
+        pane.editPublicStorage(newFolder, target: target)
+        pane.save()
+        try await waitUntil { host.managedMacs.settings(of: mac.id)?.awaitingPublicChange == true }
+        let poll = HostLinkRequest.publicRunnerReport(repositoryID: repository.id, state: .running, details: details, activity: [])
+        guard case .publicRunnerChange(let edit) = try await HostLink.send(
+            poll, to: endpoint, key: mac.pairing.symmetricKey, identity: mac.id.uuidString
+        ) else {
+            Issue.record("Missing VM storage request.")
+            return
+        }
+        controls.apply(edit)
+        #expect(throws: PublicRunnerControls.Paused.self) { try controls.checkAdmission() }
+        #expect(controls.reportedState(.running) == .finishing)
+        details.receipt = controls.receipt
+        details.storage = storage.status(volumes: [])
+        let receipt = HostLinkRequest.publicRunnerReport(repositoryID: repository.id, state: .finishing, details: details, activity: [])
+        _ = try await HostLink.send(receipt, to: endpoint, key: mac.pairing.symmetricKey, identity: mac.id.uuidString)
+        try await waitUntil { !pane.isSaving }
+        #expect(pane.publicVM?.details?.storage?.pending?.path == newFolder)
+        #expect(!pane.canEditPublicStorage && !pane.hasEdits)
         let hostModel = HostWindowModel(settings: host)
         #expect(hostModel.sidebarGroups.last?.title == "Public Runners")
         #expect(hostModel.sidebarGroups.last?.rows.map(\.title) == [mac.name])
