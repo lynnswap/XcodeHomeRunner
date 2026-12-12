@@ -339,6 +339,12 @@ final class GitHubHostSettings {
 
     var savedRepositoryIDs: Set<Int> { Set(configuration.repositories.map(\.id)) }
 
+    var selectedPublicRepositories: [GitHubRepository] {
+        guard account != nil else { return [] }
+        let selected = savedRepositoryIDs
+        return repositories.filter { selected.contains($0.id) && RepositoryScope($0) == .publicRunners }
+    }
+
     var repositorySettings: HostGitHubRepositorySettings {
         HostGitHubRepositorySettings(
             selectedRepositoryIDs: savedRepositoryIDs.sorted(),

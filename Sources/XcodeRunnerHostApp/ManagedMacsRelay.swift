@@ -135,7 +135,7 @@ struct RunnerSlots: Codable, Equatable, Sendable {
 struct PublicRunnerChange: Codable, Sendable {
     struct Target: Codable, Equatable, Sendable {
         let session: UUID
-        let repository: Int
+        let repository: Int?
     }
 
     enum Operation: Codable, Sendable {
@@ -158,7 +158,8 @@ struct PublicRunnerStatus: Codable, Equatable, Sendable {
     static let label = "xcode-runnerkit-public"
     static let supportedVMCounts = 1...2
 
-    let repositoryID: Int
+    /// Only pinned installations have a fixed repository. Pools list their current repositories in details.
+    let repositoryID: Int?
     let repository: String?
     var state: RunnerServiceState
     var details: Details?
@@ -174,6 +175,13 @@ struct PublicRunnerStatus: Codable, Equatable, Sendable {
         var storage: Storage?
         var vmCount: Int?
         var slots: [Slot]?
+        var repositories: [Repository]?
+    }
+
+    struct Repository: Codable, Equatable, Sendable, Identifiable {
+        let id: Int
+        let fullName: String
+        let error: String?
     }
 
     struct Slot: Codable, Equatable, Sendable, Identifiable {
@@ -181,6 +189,7 @@ struct PublicRunnerStatus: Codable, Equatable, Sendable {
         let state: RunnerServiceState
         let guest: Guest?
         let error: String?
+        var repository: String?
         var id: Int { number }
     }
 
@@ -204,7 +213,12 @@ struct PublicRunnerStatus: Codable, Equatable, Sendable {
         return .init(session: session, repository: repositoryID)
     }
 
-    var repositoryTitle: String { repository ?? "Repository \(repositoryID)" }
+    var repositoryTitle: String {
+        if let repository { return repository }
+        if let repositoryID { return "Repository \(repositoryID)" }
+        guard let repositories = details?.repositories, let first = repositories.first else { return "No repositories" }
+        return repositories.count == 1 ? first.fullName : "\(repositories.count) repositories"
+    }
 }
 
 extension RunnerServiceState {
