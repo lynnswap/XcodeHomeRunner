@@ -158,6 +158,9 @@ struct ActionsView: View {
                     } else {
                         Button("Private Repositories") { model.pane = .settings(.repositories(.privateRunners)) }
                         Button("Public Repositories") { model.pane = .settings(.repositories(.publicRunners)) }
+                        if report?.repositories(in: .other).isEmpty == false {
+                            Button("Other Repositories") { model.pane = .settings(.overview) }
+                        }
                     }
                 }
             } else if source == nil {

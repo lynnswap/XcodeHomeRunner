@@ -37,7 +37,8 @@ struct OverviewView: View {
                     account(github).disabled(model.isWaitingForGitHub)
                 }
                 if github.managerName == nil {
-                    if model.scope != .other || !model.repositories.isEmpty || !unlisted(github).isEmpty {
+                    if github.accountLogin != nil || !github.runnerStatuses.isEmpty,
+                       model.scope != .other || !model.repositories.isEmpty || !unlisted(github).isEmpty {
                         repositories(github).disabled(model.isWaitingForGitHub)
                     } else if let error = github.errorMessage, github.accountLogin != nil {
                         ErrorText(error)
@@ -142,7 +143,7 @@ struct OverviewView: View {
         let statuses = Dictionary(github.runnerStatuses.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let choices = github.repositories(in: model.scope)
         let selection = model.selection
-        let filtered = !isSignedIn ? choices : choices.filter {
+        let filtered = !isSignedIn ? choices.filter { statuses[$0.id] != nil } : choices.filter {
             (!selectedOnly || selection.contains($0.id)) && (query.isEmpty || $0.fullName.localizedStandardContains(query))
         }
         return Section {
