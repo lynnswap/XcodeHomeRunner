@@ -24,6 +24,9 @@ final class PairedMacSettings {
     private var nativeReport: HostSettingsReport?
     var report: HostSettingsReport? { readAt == nil ? nil : nativeReport }
     private(set) var publicVM: PublicRunnerStatus?
+    var storageEdit: (target: PublicRunnerChange.Target, path: String)?
+    var savingPublicStorage = false
+    var storageFailure: String?
     @ObservationIgnored private var publicExpiry: Task<Void, Never>?
     @ObservationIgnored private var pendingChange: (
         change: PublicRunnerChange, target: PublicRunnerChange.Target, reply: AsyncStream<PublicRunnerChange.Receipt>.Continuation
@@ -97,6 +100,11 @@ final class PairedMacSettings {
     func show(publicVM: PublicRunnerStatus?, activity: [RunnerMetricSample] = [], expiresAfter lifetime: Duration? = nil) {
         publicExpiry?.cancel()
         self.publicVM = publicVM
+        if let edit = storageEdit, edit.target != publicVM?.target || edit.path == publicVM?.details?.storage?.directory.path
+            || edit.path == publicVM?.details?.storage?.pending?.path {
+            storageEdit = nil
+            storageFailure = nil
+        }
         readAt = nil
         guard let publicVM else { return }
         if let sample = publicVM.details?.hostSample {

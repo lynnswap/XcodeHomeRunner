@@ -1339,6 +1339,8 @@ struct HostPairingTests {
         let newFolder = root.appending(path: "NewVM").path
         #expect(pane.showsSave && !pane.hasEdits)
         pane.editPublicStorage(newFolder, target: target)
+        let reopened = MacPaneModel(macs: managed, id: mac.id, relay: (dashboard, shown.id), removed: {})
+        #expect(reopened.publicStoragePath == newFolder && reopened.canSave)
         #expect(pane.canSave)
         pane.revert()
         #expect(pane.publicStoragePath == runner.installation.hostRoot.path)

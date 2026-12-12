@@ -72,6 +72,7 @@ extension VMImage {
         let controls = PublicRunnerControls(installation: installation, storage: storage)
         try storage.checkActive()
         var image = try VMImage(root: storage.directory)
+        try image.discardInterruptedGuest()
         let timeline = GitHubJobTimeline(logsDirectory: installation.logsDirectory)
         let name = "xhr-public-\(manager.id.uuidString.lowercased())"
         // Session recovery follows the scale set across moves, even if a restart interrupted a drain.

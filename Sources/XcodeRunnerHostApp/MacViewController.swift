@@ -107,8 +107,6 @@ private struct PublicRunnerSections: View {
                     }
                     if let error = model.storageSaveError ?? storage.error { ErrorText(error) }
                 }
-                .onChange(of: storage.directory, initial: true) { model.reconcilePublicStorage() }
-                .onChange(of: storage.pending) { model.reconcilePublicStorage() }
             }
             Section {
                 if let guest = details.guest {
