@@ -110,7 +110,7 @@ struct Host: AsyncParsableCommand {
 
             mutating func run() async throws {
                 let installation = HostInstallation()
-                let executable = try HostSettingsService(installation: installation).saveBuildServiceExecutableURL(path.map {
+                let executable = try installation.saveBuildServiceExecutableURL(path.map {
                     URL(filePath: $0, relativeTo: .currentDirectory())
                 })
                 try reportBuildService(installation, executable: executable, json: json)

@@ -87,6 +87,31 @@ public struct HostExecutionPool: Sendable {
         }
     }
 
+    /// A partial update. A missing limit keeps the saved value, including when another client just changed it.
+    package struct ConfigurationUpdate: Codable, Equatable, Sendable {
+        package enum CodingKeys: String, CodingKey, CaseIterable {
+            case maximumConcurrentJobs, simulatorRetention, macOSJobs, checkJobs
+        }
+
+        package let maximumConcurrentJobs: Int?
+        package let simulatorRetention: SimulatorRetention?
+        package let macOSJobs: Int?
+        package let checkJobs: Int?
+
+        package init(
+            maximumConcurrentJobs: Int? = nil, simulatorRetention: SimulatorRetention? = nil,
+            macOSJobs: Int? = nil, checkJobs: Int? = nil
+        ) {
+            self.maximumConcurrentJobs = maximumConcurrentJobs
+            self.simulatorRetention = simulatorRetention
+            self.macOSJobs = macOSJobs
+            self.checkJobs = checkJobs
+        }
+
+        package var changesLimits: Bool { maximumConcurrentJobs != nil || macOSJobs != nil || checkJobs != nil }
+        package var isEmpty: Bool { !changesLimits && simulatorRetention == nil }
+    }
+
     /// Settings shared by every client of this execution pool.
     public struct Configuration: Sendable, Equatable, Codable {
         public var maximumConcurrentJobs: Int
@@ -242,23 +267,18 @@ public struct HostExecutionPool: Sendable {
     public func configure(
         maximumConcurrentJobs: Int? = nil, simulatorRetention: SimulatorRetention? = nil
     ) async throws -> Configuration {
-        try await configure(
-            maximumConcurrentJobs: maximumConcurrentJobs, simulatorRetention: simulatorRetention,
-            executableURL: URL(filePath: "/usr/bin/xcrun")
-        )
+        try await configure(.init(maximumConcurrentJobs: maximumConcurrentJobs, simulatorRetention: simulatorRetention))
     }
 
     @discardableResult
-    package func configureHosted(maximumConcurrentJobs: Int? = nil, macOSJobs: Int? = nil, checkJobs: Int? = nil,
-                                 simulatorRetention: SimulatorRetention? = nil, defaultMaximum: Int? = nil) async throws -> Configuration {
-        try await configure(maximumConcurrentJobs: maximumConcurrentJobs, simulatorRetention: simulatorRetention,
-                            executableURL: URL(filePath: "/usr/bin/xcrun"), macOSJobs: macOSJobs, checkJobs: checkJobs, hosted: true, defaultMaximum: defaultMaximum)
+    package func configureHosted(_ update: ConfigurationUpdate = .init(), defaultMaximum: Int? = nil) async throws -> Configuration {
+        try await configure(update, hosted: true, defaultMaximum: defaultMaximum)
     }
 
     @discardableResult
     func configure(
-        maximumConcurrentJobs: Int? = nil, simulatorRetention: SimulatorRetention? = nil, executableURL: URL,
-        macOSJobs: Int? = nil, checkJobs: Int? = nil, hosted: Bool = false, defaultMaximum: Int? = nil
+        _ update: ConfigurationUpdate, executableURL: URL = URL(filePath: "/usr/bin/xcrun"),
+        hosted: Bool = false, defaultMaximum: Int? = nil
     ) async throws -> Configuration {
         try Task.checkCancellation()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -267,16 +287,16 @@ public struct HostExecutionPool: Sendable {
         do {
             try await Self.lock(coordinator)
             let current = try configuration()
-            guard let capacity = maximumConcurrentJobs ?? current?.maximumConcurrentJobs ?? defaultMaximum else {
+            guard let capacity = update.maximumConcurrentJobs ?? current?.maximumConcurrentJobs ?? defaultMaximum else {
                 throw ConfigurationError.notConfigured(directory: directory)
             }
             saved = Configuration(
                 maximumConcurrentJobs: capacity,
-                simulatorRetention: try simulatorRetention ?? current?.simulatorRetention
+                simulatorRetention: try update.simulatorRetention ?? current?.simulatorRetention
                     ?? legacySimulatorRetention() ?? .idleTimeout(minutes: 20)
             )
-            saved.macOSJobs = macOSJobs ?? current?.macOSJobs ?? (hosted ? 0 : nil)
-            saved.checkJobs = checkJobs ?? current?.checkJobs ?? (hosted ? 0 : nil)
+            saved.macOSJobs = update.macOSJobs ?? current?.macOSJobs ?? (hosted ? 0 : nil)
+            saved.checkJobs = update.checkJobs ?? current?.checkJobs ?? (hosted ? 0 : nil)
             try saved.validate()
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.sortedKeys]

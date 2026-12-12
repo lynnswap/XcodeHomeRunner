@@ -74,9 +74,10 @@ struct HostControl: AsyncParsableCommand {
             let retention: HostExecutionPool.SimulatorRetention? = simulatorRetention.map {
                 $0 == "forever" ? .forever : .idleTimeout(minutes: Int($0) ?? 0)
             }
-            if maximumJobs != nil || macOSJobs != nil || checkJobs != nil || retention != nil {
-                requests.append(.configurePool(.init(maximumConcurrentJobs: maximumJobs, simulatorRetention: retention, macOSJobs: macOSJobs, checkJobs: checkJobs)))
-            }
+            let update = HostExecutionPool.ConfigurationUpdate(
+                maximumConcurrentJobs: maximumJobs, simulatorRetention: retention, macOSJobs: macOSJobs, checkJobs: checkJobs
+            )
+            if !update.isEmpty { requests.append(.configurePool(update)) }
             if let xcode { requests.append(.saveXcode(developerDirectory: xcode == "system" ? nil : xcode)) }
             if let buildService { requests.append(.saveBuildService(path: buildService == "none" ? nil : buildService)) }
             if let storage { requests.append(.saveStorage(directory: storage)) }

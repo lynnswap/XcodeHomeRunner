@@ -66,7 +66,7 @@ struct HostSettingsTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let host = model(at: root)
         let base = host.pool
-        _ = try await base.configureHosted(maximumConcurrentJobs: 1, macOSJobs: 1, checkJobs: 3)
+        _ = try await base.configureHosted(.init(maximumConcurrentJobs: 1, macOSJobs: 1, checkJobs: 3))
         let macOS = RunnerWorkload.macOS.pool(in: base)
         let checks = RunnerWorkload.checks.pool(in: base)
         try await base.withSlot {
@@ -74,7 +74,7 @@ struct HostSettingsTests {
             try await macOS.withSlot {
                 #expect(try await macOS.reserveAvailableSlot() == nil)
                 try await checks.withSlot {
-                    _ = try await base.configureHosted(checkJobs: 0)
+                    _ = try await base.configureHosted(.init(checkJobs: 0))
                     #expect(try await checks.status()?.activeJobCount == 1)
                     #expect(try await checks.reserveAvailableSlot() == nil)
                 }

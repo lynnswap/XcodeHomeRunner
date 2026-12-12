@@ -1580,7 +1580,7 @@ struct HostPairingTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let (host, _, shown, endpoint, directory) = try await hostAndCheckout(at: root)
         host.hostState = .running
-        try await host.pool.configureHosted(maximumConcurrentJobs: 1, checkJobs: 1)
+        try await host.pool.configureHosted(.init(maximumConcurrentJobs: 1, checkJobs: 1))
         try git("switch", "-c", "feature", in: directory)
         try git("remote", "add", "origin", "https://github.com/owner/project.git", in: directory)
         try Data("""
@@ -1681,7 +1681,7 @@ struct HostPairingTests {
 
         // Without a separate checks pool, the workflow uses the main pool's slot.
         #expect(try await run("pull_request") == "dashboard-xcode-runnerkit-simulator-slot-0")
-        try await host.pool.configureHosted(maximumConcurrentJobs: 1, checkJobs: 2)
+        try await host.pool.configureHosted(.init(maximumConcurrentJobs: 1, checkJobs: 2))
         let checks = RunnerWorkload.checks.pool(in: host.pool)
         let occupied = try #require(try await checks.reserveAvailableSlot())
         try await occupied.withDescriptor { _ in
@@ -2311,7 +2311,7 @@ struct HostPairingTests {
         try FileManager.default.createDirectory(at: storage.directory, withIntermediateDirectories: true)
         _ = try host.installation.initializeStorage()
         let pool = host.pool
-        try await pool.configureHosted(maximumConcurrentJobs: 2, macOSJobs: 3, checkJobs: 1)
+        try await pool.configureHosted(.init(maximumConcurrentJobs: 2, macOSJobs: 3, checkJobs: 1))
         try await pool.withSlot {
             var waiters: [HostExecutionPool.WaitingJob] = []
             for _ in 0..<12 { waiters.append(try await pool.enqueue(requestedAt: Date())) }

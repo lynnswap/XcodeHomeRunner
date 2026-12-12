@@ -95,15 +95,6 @@ enum RunnerLabels {
 
 /// A job limit and Simulator retention being edited, for this Mac or for a Mac paired with it.
 struct PoolSettingsDraft: Equatable {
-    /// The edited settings. A setting that matches the saved one is `nil`, so Save leaves its saved value as it is.
-    struct Changes: Codable, Equatable, Sendable {
-        var maximumConcurrentJobs: Int?
-        var simulatorRetention: HostExecutionPool.SimulatorRetention?
-        var macOSJobs: Int?
-        var checkJobs: Int?
-        var changesLimits: Bool { maximumConcurrentJobs != nil || macOSJobs != nil || checkJobs != nil }
-    }
-
     /// The saved settings that the inputs were last updated from.
     private(set) var base = HostExecutionPool.Configuration(maximumConcurrentJobs: HostInstallation.defaultMaximumConcurrentJobs)
     var capacityInput = String(HostInstallation.defaultMaximumConcurrentJobs)
@@ -145,7 +136,7 @@ struct PoolSettingsDraft: Equatable {
     /// The edited settings, or the error that the settings window shows for an invalid input.
     ///
     /// - Parameter isNewPool: Whether every setting is included, because the pool has none saved.
-    func changes(isNewPool: Bool) throws(HostSettingsError) -> Changes {
+    func changes(isNewPool: Bool) throws(HostSettingsError) -> HostExecutionPool.ConfigurationUpdate {
         guard let capacity = Int(capacityInput), capacity >= 0, let macOS = Int(macOSInput), macOS >= 0,
               let checks = Int(checksInput), checks >= 0 else {
             throw HostSettingsError("Enter a whole number of zero or more for each job limit.")
@@ -159,7 +150,7 @@ struct PoolSettingsDraft: Equatable {
             }
             retention = .idleTimeout(minutes: minutes)
         }
-        return Changes(
+        return .init(
             maximumConcurrentJobs: isNewPool || capacity != base.maximumConcurrentJobs ? capacity : nil,
             simulatorRetention: isNewPool || retention != base.simulatorRetention ? retention : nil,
             macOSJobs: macOS != (base.macOSJobs ?? 0) ? macOS : nil,
@@ -420,7 +411,7 @@ final class HostSettingsModel: HostSettingsDisplay {
     /// Answers a dashboard's requests about the Macs that this host manages.
     let managedMacsRelay = ManagedMacsRelay()
     let simulatorRuntimes = SimulatorRuntimeManager()
-    let settingsService: HostSettingsService
+    private let listInstalledXcodes: @Sendable () -> [InstalledXcode]
     /// Runs the builds and tests that dashboards send to this Mac.
     let operations: RemoteOperations
     private(set) var resourceHistory = RunnerMetricHistory()
@@ -545,7 +536,7 @@ final class HostSettingsModel: HostSettingsDisplay {
         self.isPaused = installation.isPaused()
         // Reading status leaves an unconfigured pool unchanged.
         self.pool = HostExecutionPool(directory: installation.poolDirectory)
-        self.settingsService = HostSettingsService(installation: installation, pool: pool, installedXcodes: installedXcodes)
+        self.listInstalledXcodes = installedXcodes
         let hostManagement = management ?? HostManagement(
             store: KeychainSecretStore.managingHost(hostRoot: installation.hostRoot), name: HostPane.macName
         )
@@ -704,7 +695,7 @@ final class HostSettingsModel: HostSettingsDisplay {
         isSavingStorage = true
         defer { isSavingStorage = false }
         do {
-            let directory = try await settingsService.requestStorageDirectory(URL(filePath: path))
+            let directory = try await installation.requestStorageDirectory(URL(filePath: path))
             savedStorageDirectory = directory
             if storageDirectoryInput == previous { storageDirectoryInput = directory.path(percentEncoded: false) }
             return directory
@@ -796,7 +787,7 @@ final class HostSettingsModel: HostSettingsDisplay {
             !FileManager.default.fileExists(atPath: $0.path(percentEncoded: false))
         } ?? false
         if let xcodesListedAt, xcodesListedAt.duration(to: .now) < Self.xcodeListLifetime { return }
-        installedXcodes = settingsService.installedXcodes()
+        installedXcodes = listInstalledXcodes()
         xcodesListedAt = .now
     }
 
@@ -819,7 +810,7 @@ final class HostSettingsModel: HostSettingsDisplay {
         isSavingXcode = true
         defer { isSavingXcode = false }
         do {
-            savedDeveloperDirectory = try settingsService.saveDeveloperDirectory(path.map { URL(filePath: $0) })
+            savedDeveloperDirectory = try installation.saveDeveloperDirectory(path.map { URL(filePath: $0) })
             if xcodeSelectionInput == previous { xcodeSelectionInput = savedDeveloperDirectory?.path(percentEncoded: false) ?? "" }
             refreshXcodes()
         } catch {
@@ -862,7 +853,7 @@ final class HostSettingsModel: HostSettingsDisplay {
         isSavingBuildService = true
         defer { isSavingBuildService = false }
         do {
-            savedBuildService = try settingsService.saveBuildServiceExecutableURL(path.map { URL(filePath: $0) })
+            savedBuildService = try installation.saveBuildServiceExecutableURL(path.map { URL(filePath: $0) })
             if buildServiceInput == previous { buildServiceInput = savedBuildService?.path(percentEncoded: false) ?? "" }
             refreshBuildService()
         } catch {
@@ -977,7 +968,7 @@ final class HostSettingsModel: HostSettingsDisplay {
 
     func applyPoolConfiguration() async {
         guard canApplyPoolConfiguration else { return }
-        let changes: PoolSettingsDraft.Changes
+        let changes: HostExecutionPool.ConfigurationUpdate
         do {
             changes = try poolDraft.changes(isNewPool: isNewPool)
         } catch {
@@ -1022,7 +1013,7 @@ final class HostSettingsModel: HostSettingsDisplay {
 
     /// Applies a paired Mac's changes. Runners for a changed limit are registered afterwards: by the managing host, or
     /// by this Mac after a dashboard's change.
-    private func applyPairedMacChanges(_ changes: PoolSettingsDraft.Changes) async throws(HostSettingsError) {
+    private func applyPairedMacChanges(_ changes: HostExecutionPool.ConfigurationUpdate) async throws(HostSettingsError) {
         guard canApplyPoolConfiguration else {
             throw HostSettingsError("\(HostPane.macName) cannot apply these settings now. Try again in a moment.")
         }
@@ -1074,12 +1065,9 @@ final class HostSettingsModel: HostSettingsDisplay {
         _ = try await saveStorageDirectory(directory)
     }
 
-    private func savePoolConfiguration(_ changes: PoolSettingsDraft.Changes) async throws -> HostExecutionPool.Configuration {
+    private func savePoolConfiguration(_ changes: HostExecutionPool.ConfigurationUpdate) async throws -> HostExecutionPool.Configuration {
         do {
-            let saved = try await settingsService.configurePool(
-                maximumConcurrentJobs: changes.maximumConcurrentJobs, simulatorRetention: changes.simulatorRetention,
-                macOSJobs: changes.macOSJobs, checkJobs: changes.checkJobs
-            )
+            let saved = try await pool.configureHosted(changes)
             configurationCleanupError = nil
             return saved
         } catch let failure as HostExecutionPool.ConfigurationCleanupFailure {

@@ -305,7 +305,7 @@ struct SimulatorPoolTests {
         let fixture = try Fixture()
         defer { fixture.remove() }
         let pool = HostExecutionPool(directory: fixture.root.appending(path: "execution"))
-        try await pool.configure(maximumConcurrentJobs: 2, simulatorRetention: .forever, executableURL: fixture.root.appending(path: "simctl"))
+        try await pool.configure(.init(maximumConcurrentJobs: 2, simulatorRetention: .forever), executableURL: fixture.root.appending(path: "simctl"))
         var runner = fixture.runner
         runner.executionPool = pool
 
@@ -330,7 +330,7 @@ struct SimulatorPoolTests {
         let fixture = try Fixture()
         defer { fixture.remove() }
         let pool = HostExecutionPool(directory: fixture.root.appending(path: "execution"))
-        try await pool.configure(maximumConcurrentJobs: 2, executableURL: fixture.root.appending(path: "simctl"))
+        try await pool.configure(.init(maximumConcurrentJobs: 2), executableURL: fixture.root.appending(path: "simctl"))
         try Data("2".utf8).write(to: fixture.root.appending(path: "device-limit"))
         let gate = fixture.root.appending(path: "payload-gate")
         try Data().write(to: gate)
@@ -366,7 +366,7 @@ struct SimulatorPoolTests {
         defer { fixture.remove() }
         let pool = HostExecutionPool(directory: fixture.root.appending(path: "execution"))
         let simctl = fixture.root.appending(path: "simctl")
-        try await pool.configure(maximumConcurrentJobs: 3, executableURL: simctl)
+        try await pool.configure(.init(maximumConcurrentJobs: 3), executableURL: simctl)
         var runner = fixture.runner
         runner.executionPool = pool
         runner.simulatorPool = nil
@@ -386,7 +386,7 @@ struct SimulatorPoolTests {
         defer { operations.forEach { $0.cancel() } }
         for index in 0..<3 { try await waitForFile(fixture.root.appending(path: "started-active-\(index)")) }
 
-        try await pool.configure(maximumConcurrentJobs: 1, executableURL: simctl)
+        try await pool.configure(.init(maximumConcurrentJobs: 1), executableURL: simctl)
 
         #expect(try await pool.status()?.configuration.maximumConcurrentJobs == 1)
         #expect(try fixture.devices().count == 3)
@@ -400,7 +400,7 @@ struct SimulatorPoolTests {
         let fixture = try Fixture()
         defer { fixture.remove() }
         let pool = HostExecutionPool(directory: fixture.root.appending(path: "execution"))
-        try await pool.configure(maximumConcurrentJobs: 1, executableURL: fixture.root.appending(path: "simctl"))
+        try await pool.configure(.init(maximumConcurrentJobs: 1), executableURL: fixture.root.appending(path: "simctl"))
         try Data("1".utf8).write(to: fixture.root.appending(path: "device-limit"))
         var runner = fixture.runner
         runner.executionPool = pool
@@ -435,7 +435,7 @@ struct SimulatorPoolTests {
         try Data().write(to: fixture.root.appending(path: "fail-delete"))
 
         do {
-            try await pool.configure(maximumConcurrentJobs: 1, executableURL: simctl)
+            try await pool.configure(.init(maximumConcurrentJobs: 1), executableURL: simctl)
             Issue.record("Configuring the limit hid a Simulator deletion failure.")
         } catch let failure as HostExecutionPool.ConfigurationCleanupFailure {
             #expect(failure.savedConfiguration.maximumConcurrentJobs == 1)
@@ -453,7 +453,7 @@ struct SimulatorPoolTests {
         let fixture = try Fixture()
         defer { fixture.remove() }
         let pool = HostExecutionPool(directory: fixture.root.appending(path: "execution"))
-        try await pool.configure(maximumConcurrentJobs: 1, executableURL: fixture.root.appending(path: "simctl"))
+        try await pool.configure(.init(maximumConcurrentJobs: 1), executableURL: fixture.root.appending(path: "simctl"))
         let oldXcode = fixture.root.appending(path: "OldXcode")
         let currentXcode = fixture.root.appending(path: "CurrentXcode")
         for directory in [oldXcode, currentXcode] {
@@ -480,7 +480,7 @@ struct SimulatorPoolTests {
         defer { fixture.remove() }
         let pool = HostExecutionPool(directory: fixture.root.appending(path: "execution"))
         let simctl = fixture.root.appending(path: "simctl")
-        try await pool.configure(maximumConcurrentJobs: 3, executableURL: simctl)
+        try await pool.configure(.init(maximumConcurrentJobs: 3), executableURL: simctl)
         var runner = fixture.runner
         runner.executionPool = pool
         for index in 0..<3 {
@@ -492,7 +492,7 @@ struct SimulatorPoolTests {
         }
         #expect(try fixture.devices().count == 3)
 
-        try await pool.configure(maximumConcurrentJobs: 1, executableURL: simctl)
+        try await pool.configure(.init(maximumConcurrentJobs: 1), executableURL: simctl)
 
         #expect(try fixture.devices().count == 1)
     }
@@ -501,7 +501,7 @@ struct SimulatorPoolTests {
         let fixture = try Fixture()
         defer { fixture.remove() }
         let pool = HostExecutionPool(directory: fixture.root.appending(path: "execution"))
-        try await pool.configure(maximumConcurrentJobs: 1, executableURL: fixture.root.appending(path: "simctl"))
+        try await pool.configure(.init(maximumConcurrentJobs: 1), executableURL: fixture.root.appending(path: "simctl"))
         try Data("1".utf8).write(to: fixture.root.appending(path: "device-limit"))
         var runner = fixture.runner
         runner.executionPool = pool
@@ -559,7 +559,7 @@ struct SimulatorPoolTests {
         let clock = Clock()
         let pool = HostExecutionPool(directory: fixture.root.appending(path: "execution"))
         let simctl = fixture.root.appending(path: "simctl")
-        try await pool.configure(maximumConcurrentJobs: 2, simulatorRetention: .forever, executableURL: simctl)
+        try await pool.configure(.init(maximumConcurrentJobs: 2, simulatorRetention: .forever), executableURL: simctl)
         var runner = fixture.runner(clock: clock)
         runner.executionPool = pool
         let first = try await runner.run(.test, request: fixture.request("first"))
@@ -569,7 +569,7 @@ struct SimulatorPoolTests {
         let second = try await runner.run(.test, request: fixture.request("reused"))
         #expect(second.simulatorIdentifier == first.simulatorIdentifier)
 
-        try await pool.configure(simulatorRetention: .idleTimeout(minutes: 5), executableURL: simctl)
+        try await pool.configure(.init(simulatorRetention: .idleTimeout(minutes: 5)), executableURL: simctl)
         clock.advance(by: 5 * 60)
         let third = try await runner.run(.test, request: fixture.request("expired"))
 
@@ -628,7 +628,7 @@ struct SimulatorPoolTests {
         defer { fixture.remove() }
         let clock = Clock()
         let pool = HostExecutionPool(directory: fixture.root.appending(path: "execution"))
-        try await pool.configure(maximumConcurrentJobs: 2, executableURL: fixture.root.appending(path: "simctl"))
+        try await pool.configure(.init(maximumConcurrentJobs: 2), executableURL: fixture.root.appending(path: "simctl"))
         var runner = fixture.runner(clock: clock)
         runner.executionPool = pool
         let selectedRunner = runner
